@@ -1,8 +1,6 @@
 # LappyTools
 
-**LappyTools** is a modular Windows UI and desktop shell customizer framework written in Rust and built on [**Rune** (`anomalyco/rune`)](https://github.com/anomalyco/rune) — a 120 Hz GPU-rendered native UI framework with analytic spring motion and deterministic headless agent tooling.
-
-As its first step, LappyTools ships **`lappy-taskbar`**: a **Hybrid Windows Taskbar Customizer** that combines native Win32/DWM taskbar styling (`Clear`, `Blur`, `Acrylic`, `Solid`, custom tint, opacity, corner radius, and specular borders) with a GPU-accelerated Rune Studio UI, live interactive `backdrop_blur` preview, and optional Rune desktop overlay bars.
+**LappyTools** is a modular Windows UI and desktop shell customizer framework written in Rust and built on [**Rune** (`anomalyco/rune`)](https://github.com/anomalyco/rune) & **`rune-fx`** — a 120 Hz GPU-rendered native UI and optical shader framework with analytic spring motion and deterministic headless agent tooling.
 
 ---
 
@@ -10,77 +8,67 @@ As its first step, LappyTools ships **`lappy-taskbar`**: a **Hybrid Windows Task
 
 ```text
 LappyTools/
-├── Cargo.toml                 # Workspace root, Rune rev pin & crates.io vendor patches
+├── Cargo.toml                 # Workspace root, Rune + rune-fx rev pin & crates.io vendor patches
 ├── .cargo/config.toml         # Windows GNU/UCRT dlltool configuration for Rune
+├── run-studio.bat             # One-click Windows desktop launcher for LappyTools Studio
+├── assets/
+│   └── wallpapers/            # Bundled looping MP4 (cyber-neon-loop.mp4) & GIF (synthwave-pulse.gif)
 ├── crates/
-│   ├── lappy-core/            # Core CustomizerModule trait, color tokens & apply telemetry
-│   ├── lappy-win32/           # Safe Win32 (SetWindowCompositionAttribute) & DWM taskbar APIs
-│   └── lappy-taskbar/         # Taskbar Customizer engine, presets & hybrid overlay model
+│   ├── lappy-core/            # CustomizerModule trait, RgbaColor, ThemeAccent & LiquidGlassConfig
+│   ├── lappy-win32/           # Win32 Taskbar & Start Menu WCA/DWM, SetWindowRgn & SPI_SETDESKWALLPAPER
+│   ├── lappy-taskbar/         # Taskbar & Start Menu Liquid Glass engine, presets & overlay model
+│   └── lappy-wallpaper/       # Linux-style Wallpaper Switcher (Shaders, GIF, MP4, Images & Transitions)
 ├── apps/
-│   └── lappy-taskbar/         # Rune desktop Studio app + live preview + GPU overlay bar
+│   └── lappy-taskbar/         # Modular Rune Studio app:
+│       └── src/
+│           ├── main.rs        # Single-instance background daemon, GIF streamer & Win11 enforcer
+│           ├── state.rs       # Modular state (StudioTab, LiveWidgets, MediaWallpaperRuntime)
+│           ├── compositor.rs  # rune-fx GPU Compositor (Fx::lens Liquid Glass & Shader Wallpapers)
+│           └── ui.rs          # Design-system UI (Sidebar rail + Live Stage + 4 Contextual Tabs)
 └── docs/
     ├── ARCHITECTURE.md        # Framework design, crate graph & lifecycle contracts
-    ├── TASKBAR_SPEC.md        # Win32/DWM protocol, presets & UI element specification
+    ├── TASKBAR_SPEC.md        # Liquid Glass optics, Win32/DWM protocol & Wallpaper Switcher spec
     └── ROADMAP.md             # Multi-phase roadmap for the Windows UI customizer suite
 ```
 
-See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md), [`docs/TASKBAR_SPEC.md`](docs/TASKBAR_SPEC.md), and [`docs/ROADMAP.md`](docs/ROADMAP.md) for detailed documentation.
-
 ---
 
-## Features (Phase 1: Taskbar Customizer)
+## Key Capabilities
 
-- **5 Backdrop Composition Modes**:
-  - **Native**: Stock Windows Explorer DWM backdrop (`ACCENT_DISABLED`).
-  - **Clear**: Full transparent taskbar (`ACCENT_ENABLE_TRANSPARENTGRADIENT`) with optional subtle tint.
-  - **Blur**: Classic Aero Gaussian blur behind the taskbar (`ACCENT_ENABLE_BLURBEHIND`).
-  - **Acrylic**: Frosted Windows 10/11 Acrylic blur (`ACCENT_ENABLE_ACRYLICBLURBEHIND`) with safe alpha clamping and custom ABGR tint.
-  - **Solid**: Opaque custom color bar (`ACCENT_ENABLE_GRADIENT`).
-- **Fine-Grained Appearance Controls**:
-  - **6 Curated Accent Palettes**: Obsidian, Cyber Cyan, Royal Blue, Emerald Glass, Sunset Amber, and Violet Pulse.
-  - **Continuous Sliders**: Tint Opacity (`0–100%`), Backdrop Blur $\sigma$ (`0–32 pt`), Corner Radius (`0–24 pt`), and Floating Dock Margin (`0–16 pt`).
-  - **Specular Border & Multi-Monitor Support**: Toggle top hairline border (`DWMWA_BORDER_COLOR`) and secondary display taskbar (`Shell_SecondaryTrayWnd`) styling.
-- **Hybrid Rune GPU Overlay Mode**:
-  - Preview and toggle custom Rune-rendered desktop edge overlays (`Off`, `Top Pill`, `Bottom Dock`, `Compact HUD`) powered by Rune's `El::backdrop_blur`.
-- **6 One-Click Presets**:
-  - *Acrylic Cyber*, *Crystal Clear*, *Aero Glass*, *Emerald Float*, *Obsidian Solid*, and *Windows Default*.
+### 1. Optical **Liquid Glass** for Start Menu & Taskbar (`rune-fx` + Win32/DWM)
+- **Thin-Surface Optical Lens (`Fx::lens`)**: Superellipse bevel refraction (`n = 1.5`), chromatic RGB dispersion along high-curvature edges, sky fresnel specular rim highlights, and dual-filter pyramid frost blur with compressive sRGB saturation lift.
+- **Native Windows 11 Start Menu & Taskbar Hooks**: Applies `SetWindowCompositionAttribute`, `DwmSetWindowAttribute` (`DWMWA_SYSTEMBACKDROP_TYPE`, `DWMWA_WINDOW_CORNER_PREFERENCE`, `DWMWA_BORDER_COLOR`), and DPI-aware `CreateRoundRectRgn` / `SetWindowRgn` across `Shell_TrayWnd`, `Shell_SecondaryTrayWnd`, and `StartMenuExperienceHost` (`Windows.UI.Core.CoreWindow`).
+
+### 2. Linux-Style Wallpaper Switcher & Live Wallpapers (`lappy-wallpaper`)
+- **4 Media & Procedural Sources**:
+  - **120 Hz GPU Shaders (`rune-fx`)**: *Aurora Borealis*, *Cyber Mesh Dusk*, *Liquid Chrome*, *Fluted Glass Prism*, and *Solar Plasma*.
+  - **Looping `.MP4` Video Wallpapers**: Hardware-accelerated via Rune's Windows Media Foundation + DXVA D3D11/D3D12 zero-copy `Player`.
+  - **Animated `.GIF` Live Wallpapers**: Frame-accurate background decoder streaming into `rune::Pixels` + OS desktop sync.
+  - **Windows 11 HD & Custom Images**: Auto-discovers `C:\Windows\Web\Wallpaper` themes and supports native file picking (`GetOpenFileNameW`) or drag-and-drop onto the Studio window.
+- **Smooth Transitions (`swww` / `hyprpaper` inspired)**: Choose between *Dissolve Crossfade* (`El::dissolve()`), *Zoom Morph*, *Slide Push*, and *Instant* transitions.
+
+### 3. Background Daemon & Single-Instance Lifecycle
+- Built with `rune::single_instance("com.lappytools.studio")` and `App::keep_running()`: closing the Studio window hides it to the background while keeping your Taskbar/Start Menu Liquid Glass, desktop overlay bar, and live wallpaper running. Re-running `.\run-studio.bat` immediately brings the Studio window back to the foreground.
 
 ---
 
 ## Quickstart & Commands
 
-### 1. Run the Taskbar Customizer Studio (Interactive Desktop Window)
-Run from your own terminal or double-click [`run-studio.bat`](run-studio.bat):
+### 1. Launch the Interactive Desktop Studio
+Run from your terminal or double-click [`run-studio.bat`](run-studio.bat):
 ```powershell
 .\run-studio.bat
-# Or via Cargo directly:
-cargo run -p lappy-taskbar-app
 ```
 
-### 2. Run Automated Tests (Core + Win32 Packing + Rune UI Hit-Testing)
+### 2. Run Automated Tests
 ```powershell
 cargo test --workspace
 ```
 
-### 3. Headless Snapshot & Element Tree Inspection (Rune Agent Tooling)
-Every Rune app can render headlessly to PNG and dump its element tree without opening an OS window or modifying the live desktop:
-
+### 3. Headless Snapshot & Element Tree Inspection
 ```powershell
-# Render default Acrylic Cyber studio scene at 2x Retina scale
-cargo run -p lappy-taskbar-app -- --snap taskbar-acrylic.png --scale 2
-
-# Render other built-in scenes (clear, blur, solid, light, overlay)
-cargo run -p lappy-taskbar-app -- --snap taskbar-clear.png --scene clear --scale 2
-cargo run -p lappy-taskbar-app -- --snap taskbar-overlay.png --scene overlay --scale 2
-
-# Dump the full accessibility & layout element tree as JSON
+cargo run -p lappy-taskbar-app -- --snap studio-liquid-glass.png --scene liquid-glass --scale 2
+cargo run -p lappy-taskbar-app -- --snap studio-glass-tab.png --scene glass-tab --scale 2
+cargo run -p lappy-taskbar-app -- --snap studio-wallpapers.png --scene wallpapers-tab --scale 2
 cargo run -p lappy-taskbar-app -- --tree tree.json
 ```
-
----
-
-## Windows Build Prerequisites
-
-Per [Rune's Windows documentation](https://github.com/anomalyco/rune):
-- **MSVC Toolchain (`x86_64-pc-windows-msvc`)**: Requires Visual Studio C++ Build Tools.
-- **GNU Toolchain (`x86_64-pc-windows-gnu`)**: Requires MSYS2 `mingw-w64-ucrt-x86_64-binutils` (`C:\msys64\ucrt64\bin` on `PATH`), which is pre-configured in `.cargo/config.toml`.

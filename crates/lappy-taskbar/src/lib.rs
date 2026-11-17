@@ -1,17 +1,19 @@
-//! Hybrid Windows Taskbar Customizer module for **LappyTools**.
+//! Hybrid Windows Taskbar & Start Menu Customizer module for **LappyTools**.
 //!
-//! Combines native Win32/DWM taskbar styling (`Shell_TrayWnd` / `Shell_SecondaryTrayWnd`)
-//! with configuration for Rune's GPU-rendered desktop overlay bars.
+//! Combines native Win32/DWM taskbar and Start Menu styling (`Shell_TrayWnd`,
+//! `Shell_SecondaryTrayWnd`, `Windows.UI.Core.CoreWindow`) with **Liquid Glass**
+//! (`rune_fx::LensParams`) and Rune GPU overlay bar configuration.
 
 use lappy_core::{
-    ACCENT_PALETTE, ApplyReport, CustomizerModule, RgbaColor, ThemeAccent, accent_by_index,
+    ACCENT_PALETTE, ApplyReport, CustomizerModule, LiquidGlassConfig, RgbaColor, ThemeAccent,
+    accent_by_index,
 };
 use lappy_win32::{
     AccentState, DWMWA_COLOR_DEFAULT, DWMWA_COLOR_NONE, DwmCornerPreference, TaskbarBackendMode,
     Win32TaskbarSpec, apply_taskbar_spec,
 };
 
-/// Composition backdrop mode for the Windows taskbar and Rune preview surface.
+/// Composition backdrop mode for the Windows Taskbar, Start Menu, and Rune surfaces.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum BackdropKind {
     /// Stock Windows Explorer taskbar (`ACCENT_DISABLED`).
@@ -21,19 +23,22 @@ pub enum BackdropKind {
     /// Classic DWM Aero Gaussian blur (`ACCENT_ENABLE_BLURBEHIND`).
     Blur,
     /// Frosted Acrylic blur with noise & tint (`ACCENT_ENABLE_ACRYLICBLURBEHIND`).
-    #[default]
     Acrylic,
+    /// Optical **Liquid Glass** (superellipse bevel refraction, chromatic dispersion & frosted pyramid blur).
+    #[default]
+    LiquidGlass,
     /// Opaque solid fill (`ACCENT_ENABLE_GRADIENT`).
     Solid,
 }
 
 impl BackdropKind {
     /// Ordered list of all backdrop modes for segmented UI controls.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Native,
         Self::Clear,
         Self::Blur,
         Self::Acrylic,
+        Self::LiquidGlass,
         Self::Solid,
     ];
 
@@ -45,6 +50,7 @@ impl BackdropKind {
             Self::Clear => "Clear",
             Self::Blur => "Blur",
             Self::Acrylic => "Acrylic",
+            Self::LiquidGlass => "Liquid Glass",
             Self::Solid => "Solid",
         }
     }
@@ -57,6 +63,7 @@ impl BackdropKind {
             Self::Clear => "Crystal-clear transparent surface",
             Self::Blur => "DWM Aero Gaussian glass blur",
             Self::Acrylic => "Frosted Acrylic blur with tint",
+            Self::LiquidGlass => "Optical bevel refraction, dispersion & frost",
             Self::Solid => "Opaque high-contrast surface",
         }
     }
@@ -68,7 +75,7 @@ impl BackdropKind {
             Self::Native => AccentState::Disabled,
             Self::Clear => AccentState::EnableTransparentGradient,
             Self::Blur => AccentState::EnableBlurBehind,
-            Self::Acrylic => AccentState::EnableAcrylicBlurBehind,
+            Self::Acrylic | Self::LiquidGlass => AccentState::EnableAcrylicBlurBehind,
             Self::Solid => AccentState::EnableGradient,
         }
     }
@@ -80,7 +87,7 @@ impl BackdropKind {
             Self::Native => 6.0,
             Self::Clear | Self::Solid => 0.0,
             Self::Blur => configured_sigma.clamp(2.0, 24.0),
-            Self::Acrylic => configured_sigma.clamp(4.0, 32.0),
+            Self::Acrylic | Self::LiquidGlass => configured_sigma.clamp(4.0, 32.0),
         }
     }
 }
@@ -89,9 +96,9 @@ impl BackdropKind {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum OverlayBarMode {
     /// Only style the native Windows taskbar; no secondary Rune overlay bar.
-    #[default]
     Off,
     /// Floating frosted status pill anchored to the top display edge.
+    #[default]
     TopPill,
     /// Custom Rune dock bar anchored to the bottom edge.
     BottomDock,
@@ -118,7 +125,7 @@ impl OverlayBarMode {
     }
 }
 
-/// Complete declarative state for the Taskbar Customizer.
+/// Complete declarative state for the Taskbar & Start Menu Customizer.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TaskbarConfig {
     pub backdrop: BackdropKind,
@@ -139,21 +146,41 @@ pub struct TaskbarConfig {
     pub overlay_mode: OverlayBarMode,
     /// Whether changes in the Studio automatically apply to the live Windows taskbar.
     pub auto_apply: bool,
+    /// Optical Liquid Glass parameters for Start Menu and Taskbar.
+    pub glass: LiquidGlassConfig,
 }
 
 impl Default for TaskbarConfig {
     fn default() -> Self {
-        Self::preset_acrylic_cyber()
+        Self::preset_liquid_glass()
     }
 }
 
 impl TaskbarConfig {
-    /// Default **Acrylic Cyber** preset.
+    /// Flagship **Liquid Glass** preset (optical bevel refraction + Start Menu Liquid Glass).
+    #[must_use]
+    pub const fn preset_liquid_glass() -> Self {
+        Self {
+            backdrop: BackdropKind::LiquidGlass,
+            accent_index: 1, // Cyber Cyan
+            tint_opacity: 0.36,
+            blur_sigma: 18.0,
+            corner_radius: 16.0,
+            floating_margin: 6.0,
+            show_border: true,
+            secondary_monitors: true,
+            overlay_mode: OverlayBarMode::TopPill,
+            auto_apply: true,
+            glass: LiquidGlassConfig::preset_vision_regular(),
+        }
+    }
+
+    /// **Acrylic Cyber** preset.
     #[must_use]
     pub const fn preset_acrylic_cyber() -> Self {
         Self {
             backdrop: BackdropKind::Acrylic,
-            accent_index: 1, // Cyber Cyan
+            accent_index: 1,
             tint_opacity: 0.58,
             blur_sigma: 16.0,
             corner_radius: 14.0,
@@ -162,6 +189,10 @@ impl TaskbarConfig {
             secondary_monitors: true,
             overlay_mode: OverlayBarMode::TopPill,
             auto_apply: true,
+            glass: LiquidGlassConfig {
+                enabled: false,
+                ..LiquidGlassConfig::preset_vision_regular()
+            },
         }
     }
 
@@ -179,23 +210,29 @@ impl TaskbarConfig {
             secondary_monitors: true,
             overlay_mode: OverlayBarMode::Off,
             auto_apply: true,
+            glass: LiquidGlassConfig {
+                enabled: false,
+                show_start_menu_on_stage: false,
+                ..LiquidGlassConfig::preset_vision_regular()
+            },
         }
     }
 
-    /// **Aero Glass** preset (classic DWM Gaussian blur with royal blue tint).
+    /// **Crystal Prism Lens** preset (unfrosted high-dispersion Liquid Glass).
     #[must_use]
-    pub const fn preset_aero_glass() -> Self {
+    pub const fn preset_crystal_prism() -> Self {
         Self {
-            backdrop: BackdropKind::Blur,
+            backdrop: BackdropKind::LiquidGlass,
             accent_index: 2, // Royal Blue
-            tint_opacity: 0.42,
-            blur_sigma: 10.0,
-            corner_radius: 10.0,
-            floating_margin: 4.0,
+            tint_opacity: 0.24,
+            blur_sigma: 8.0,
+            corner_radius: 18.0,
+            floating_margin: 8.0,
             show_border: true,
             secondary_monitors: true,
             overlay_mode: OverlayBarMode::TopPill,
             auto_apply: true,
+            glass: LiquidGlassConfig::preset_crystal_lens(),
         }
     }
 
@@ -203,9 +240,9 @@ impl TaskbarConfig {
     #[must_use]
     pub const fn preset_emerald_float() -> Self {
         Self {
-            backdrop: BackdropKind::Acrylic,
+            backdrop: BackdropKind::LiquidGlass,
             accent_index: 3, // Emerald Glass
-            tint_opacity: 0.64,
+            tint_opacity: 0.52,
             blur_sigma: 20.0,
             corner_radius: 18.0,
             floating_margin: 10.0,
@@ -213,23 +250,7 @@ impl TaskbarConfig {
             secondary_monitors: true,
             overlay_mode: OverlayBarMode::BottomDock,
             auto_apply: true,
-        }
-    }
-
-    /// **Obsidian Solid** preset (high-contrast opaque bar with violet border accent).
-    #[must_use]
-    pub const fn preset_obsidian_solid() -> Self {
-        Self {
-            backdrop: BackdropKind::Solid,
-            accent_index: 5, // Violet Pulse
-            tint_opacity: 0.95,
-            blur_sigma: 0.0,
-            corner_radius: 8.0,
-            floating_margin: 2.0,
-            show_border: true,
-            secondary_monitors: true,
-            overlay_mode: OverlayBarMode::CompactHud,
-            auto_apply: true,
+            glass: LiquidGlassConfig::preset_vision_regular(),
         }
     }
 
@@ -247,6 +268,12 @@ impl TaskbarConfig {
             secondary_monitors: true,
             overlay_mode: OverlayBarMode::Off,
             auto_apply: true,
+            glass: LiquidGlassConfig {
+                enabled: false,
+                style_start_menu: false,
+                show_start_menu_on_stage: false,
+                ..LiquidGlassConfig::preset_vision_regular()
+            },
         }
     }
 
@@ -263,9 +290,10 @@ impl TaskbarConfig {
         match self.backdrop {
             BackdropKind::Native => base.with_alpha(0.75),
             BackdropKind::Solid => base.with_alpha(1.0),
-            BackdropKind::Clear | BackdropKind::Blur | BackdropKind::Acrylic => {
-                base.with_alpha(self.tint_opacity)
-            }
+            BackdropKind::Clear
+            | BackdropKind::Blur
+            | BackdropKind::Acrylic
+            | BackdropKind::LiquidGlass => base.with_alpha(self.tint_opacity),
         }
     }
 
@@ -287,14 +315,23 @@ impl TaskbarConfig {
             DwmCornerPreference::from_radius_pt(self.corner_radius)
         };
 
+        let is_liquid = self.backdrop == BackdropKind::LiquidGlass || self.glass.enabled;
+        let accent_state = if is_liquid && self.glass.frost < 0.35 {
+            AccentState::EnableBlurBehind
+        } else {
+            self.backdrop.to_accent_state()
+        };
+
         Win32TaskbarSpec {
-            accent_state: self.backdrop.to_accent_state(),
+            accent_state,
             tint,
             corner_preference,
             corner_radius_pt: self.corner_radius,
             floating_margin_pt: self.floating_margin,
             border_colorref,
             include_secondary_monitors: self.secondary_monitors,
+            style_start_menu: self.glass.style_start_menu,
+            liquid_glass_mode: is_liquid,
         }
     }
 }
@@ -308,13 +345,13 @@ pub struct TaskbarPreset {
     pub build: fn() -> TaskbarConfig,
 }
 
-/// The 6 built-in Taskbar Customizer presets.
+/// The 6 built-in Taskbar & Start Menu Customizer presets.
 pub const PRESETS: [TaskbarPreset; 6] = [
     TaskbarPreset {
-        id: "acrylic-cyber",
-        name: "Acrylic Cyber",
-        tag: "Frosted 16pt + Top Pill",
-        build: TaskbarConfig::preset_acrylic_cyber,
+        id: "liquid-glass",
+        name: "Liquid Glass",
+        tag: "Refractive lens + Start Menu",
+        build: TaskbarConfig::preset_liquid_glass,
     },
     TaskbarPreset {
         id: "crystal-clear",
@@ -323,22 +360,22 @@ pub const PRESETS: [TaskbarPreset; 6] = [
         build: TaskbarConfig::preset_crystal_clear,
     },
     TaskbarPreset {
-        id: "aero-glass",
-        name: "Aero Glass",
-        tag: "DWM Gaussian blur",
-        build: TaskbarConfig::preset_aero_glass,
+        id: "crystal-prism",
+        name: "Crystal Prism",
+        tag: "High-dispersion clear glass",
+        build: TaskbarConfig::preset_crystal_prism,
     },
     TaskbarPreset {
         id: "emerald-dock",
         name: "Emerald Float",
-        tag: "Rounded 18pt dock",
+        tag: "Rounded 18pt glass dock",
         build: TaskbarConfig::preset_emerald_float,
     },
     TaskbarPreset {
-        id: "obsidian-solid",
-        name: "Obsidian Solid",
-        tag: "Opaque violet edge",
-        build: TaskbarConfig::preset_obsidian_solid,
+        id: "acrylic-cyber",
+        name: "Acrylic Cyber",
+        tag: "Frosted 16pt + Top Pill",
+        build: TaskbarConfig::preset_acrylic_cyber,
     },
     TaskbarPreset {
         id: "windows-native",
@@ -348,7 +385,7 @@ pub const PRESETS: [TaskbarPreset; 6] = [
     },
 ];
 
-/// Stateful Taskbar Customizer module implementing [`CustomizerModule`].
+/// Stateful Taskbar & Start Menu Customizer module implementing [`CustomizerModule`].
 pub struct TaskbarModule {
     pub config: TaskbarConfig,
     pub active_preset_id: Option<&'static str>,
@@ -382,6 +419,7 @@ impl TaskbarModule {
             let preserve_auto = self.config.auto_apply;
             self.config = (preset.build)();
             self.config.auto_apply = preserve_auto;
+            self.config.glass.enabled = self.config.backdrop == BackdropKind::LiquidGlass;
             self.active_preset_id = Some(preset.id);
             if self.backend_mode == TaskbarBackendMode::Simulated {
                 let spec = self.config.to_win32_spec();
@@ -408,11 +446,11 @@ impl CustomizerModule for TaskbarModule {
     }
 
     fn name(&self) -> &'static str {
-        "Taskbar Customizer"
+        "Taskbar & Start Menu"
     }
 
     fn description(&self) -> &'static str {
-        "Hybrid Win32 taskbar composition styler (Clear, Blur, Acrylic, Solid) + Rune GPU overlay bar"
+        "Liquid Glass optical refraction + Win32/DWM Taskbar & Start Menu customizer"
     }
 
     fn is_enabled(&self) -> bool {
@@ -445,7 +483,8 @@ mod tests {
     #[test]
     fn presets_produce_expected_win32_specs() {
         let mut module = TaskbarModule::new(TaskbarBackendMode::Simulated);
-        assert_eq!(module.config.backdrop, BackdropKind::Acrylic);
+        assert_eq!(module.config.backdrop, BackdropKind::LiquidGlass);
+        assert!(module.config.glass.enabled);
 
         let report = module.apply().unwrap();
         assert_eq!(module.apply_count, 1);

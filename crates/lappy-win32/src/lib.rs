@@ -5,6 +5,8 @@
 //! Also supports a deterministic [`TaskbarBackendMode::Simulated`] mode so headless Rune renders
 //! (`--snap`, `--tree`) and `cargo test` never mutate the host desktop unexpectedly.
 
+pub mod wallpaper;
+
 use lappy_core::{ApplyReport, RgbaColor};
 
 /// `WINDOWCOMPOSITIONATTRIB::WCA_ACCENT_POLICY` constant (`19`).
@@ -133,7 +135,7 @@ pub struct WindowCompositionAttribData {
     pub cb_data: usize,
 }
 
-/// Low-level specification of the Win32/DWM attributes to apply to taskbar windows.
+/// Low-level specification of the Win32/DWM attributes to apply to taskbar and Start Menu windows.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Win32TaskbarSpec {
     pub accent_state: AccentState,
@@ -143,6 +145,8 @@ pub struct Win32TaskbarSpec {
     pub floating_margin_pt: f32,
     pub border_colorref: u32,
     pub include_secondary_monitors: bool,
+    pub style_start_menu: bool,
+    pub liquid_glass_mode: bool,
 }
 
 /// Controls whether taskbar operations call live Win32 APIs or run in deterministic simulation mode.
@@ -511,16 +515,96 @@ mod win32_imp {
             };
         }
 
+        if spec.style_start_menu {
+            let start_hwnds = discover_start_menu_hwnds();
+            for hwnd in start_hwnds {
+                let mut start_policy = policy;
+                let mut data = WindowCompositionAttribData {
+                    attrib: WCA_ACCENT_POLICY,
+                    pv_data: &raw mut start_policy,
+                    cb_data: size_of::<AccentPolicy>(),
+                };
+                // SAFETY: `hwnd` is a valid Start Menu / Search window handle.
+                let ok = unsafe { set_wca(hwnd, &raw mut data) };
+                if ok != 0 {
+                    applied_count += 1;
+                }
+
+                let corner_pref = DwmCornerPreference::Round as u32;
+                let _ = unsafe {
+                    DwmSetWindowAttribute(
+                        hwnd,
+                        DWMWA_WINDOW_CORNER_PREFERENCE,
+                        (&raw const corner_pref).cast::<c_void>(),
+                        size_of::<u32>() as u32,
+                    )
+                };
+
+                let border_color = spec.border_colorref;
+                let _ = unsafe {
+                    DwmSetWindowAttribute(
+                        hwnd,
+                        DWMWA_BORDER_COLOR,
+                        (&raw const border_color).cast::<c_void>(),
+                        size_of::<u32>() as u32,
+                    )
+                };
+
+                if spec.liquid_glass_mode {
+                    let backdrop_type: u32 = 3; // DWMSBT_TRANSIENTWINDOW (Acrylic/Glass)
+                    let _ = unsafe {
+                        DwmSetWindowAttribute(
+                            hwnd,
+                            DWMWA_SYSTEMBACKDROP_TYPE,
+                            (&raw const backdrop_type).cast::<c_void>(),
+                            size_of::<u32>() as u32,
+                        )
+                    };
+                }
+            }
+        }
+
         Ok(ApplyReport {
             module_id: "taskbar",
             windows_affected: applied_count,
             simulated: false,
             abgr_color: policy.gradient_color,
             summary: format!(
-                "Applied {:?} (ABGR 0x{:08X}) to {} taskbar(s)",
+                "Applied {:?} (ABGR 0x{:08X}) to {} shell surface(s)",
                 spec.accent_state, policy.gradient_color, applied_count
             ),
         })
+    }
+
+    /// Discovers Windows 11 Start Menu (`Windows.UI.Core.CoreWindow` / `XamlExplorerHostIslandWindow`) handles.
+    fn discover_start_menu_hwnds() -> Vec<HWND> {
+        const CORE_WINDOW: &[u16] = &[
+            b'W' as u16, b'i' as u16, b'n' as u16, b'd' as u16, b'o' as u16, b'w' as u16,
+            b's' as u16, b'.' as u16, b'U' as u16, b'I' as u16, b'.' as u16, b'C' as u16,
+            b'o' as u16, b'r' as u16, b'e' as u16, b'.' as u16, b'C' as u16, b'o' as u16,
+            b'r' as u16, b'e' as u16, b'W' as u16, b'i' as u16, b'n' as u16, b'd' as u16,
+            b'o' as u16, b'w' as u16, 0,
+        ];
+        const START_TITLE: &[u16] = &[
+            b'S' as u16, b't' as u16, b'a' as u16, b'r' as u16, b't' as u16, 0,
+        ];
+        const SEARCH_TITLE: &[u16] = &[
+            b'S' as u16, b'e' as u16, b'a' as u16, b'r' as u16, b'c' as u16, b'h' as u16, 0,
+        ];
+
+        let mut hwnds = Vec::new();
+        // SAFETY: Valid null-terminated UTF-16 class and title strings.
+        unsafe {
+            let start = FindWindowW(CORE_WINDOW.as_ptr(), START_TITLE.as_ptr());
+            if !start.is_null() {
+                hwnds.push(start);
+            }
+            let search = FindWindowW(CORE_WINDOW.as_ptr(), SEARCH_TITLE.as_ptr());
+            if !search.is_null() {
+                hwnds.push(search);
+            }
+        }
+        hwnds
     }
 
     fn apply_taskbar_region(hwnd: HWND, spec: &Win32TaskbarSpec) {
@@ -678,6 +762,8 @@ mod tests {
             floating_margin_pt: 6.0,
             border_colorref: 0x0030_2010,
             include_secondary_monitors: true,
+            style_start_menu: true,
+            liquid_glass_mode: true,
         };
         let report = apply_taskbar_spec(&spec, TaskbarBackendMode::Simulated).unwrap();
         assert!(report.simulated);
