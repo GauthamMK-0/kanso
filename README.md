@@ -50,7 +50,10 @@ See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md), [`docs/TASKBAR_SPEC.md`](doc
 ## Quickstart & Commands
 
 ### 1. Run the Taskbar Customizer Studio (Interactive Desktop Window)
+Run from your own terminal or double-click [`run-studio.bat`](run-studio.bat):
 ```powershell
+.\run-studio.bat
+# Or via Cargo directly:
 cargo run -p lappy-taskbar-app
 ```
 

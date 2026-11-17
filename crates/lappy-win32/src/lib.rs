@@ -16,6 +16,9 @@ pub const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
 /// `DWMWA_BORDER_COLOR` (`34`, Windows 11 Build 22000+).
 pub const DWMWA_BORDER_COLOR: u32 = 34;
 
+/// `DWMWA_SYSTEMBACKDROP_TYPE` (`38`, Windows 11 Build 22621+).
+pub const DWMWA_SYSTEMBACKDROP_TYPE: u32 = 38;
+
 /// Special DWM `COLORREF` value (`0xFFFFFFFE`) that suppresses the window border completely.
 pub const DWMWA_COLOR_NONE: u32 = 0xFFFF_FFFE;
 
@@ -131,11 +134,13 @@ pub struct WindowCompositionAttribData {
 }
 
 /// Low-level specification of the Win32/DWM attributes to apply to taskbar windows.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Win32TaskbarSpec {
     pub accent_state: AccentState,
     pub tint: RgbaColor,
     pub corner_preference: DwmCornerPreference,
+    pub corner_radius_pt: f32,
+    pub floating_margin_pt: f32,
     pub border_colorref: u32,
     pub include_secondary_monitors: bool,
 }
@@ -321,10 +326,11 @@ impl SystemTelemetrySampler {
 mod win32_imp {
     use super::*;
     use std::ffi::c_void;
-    use std::mem::{ MaybeUninit, size_of };
+    use std::mem::{MaybeUninit, size_of};
     use std::ptr::null_mut;
-    use windows_sys::Win32::Foundation::{BOOL, FILETIME, HWND, SYSTEMTIME};
+    use windows_sys::Win32::Foundation::{BOOL, FILETIME, HWND, RECT, SYSTEMTIME};
     use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
+    use windows_sys::Win32::Graphics::Gdi::{CreateRoundRectRgn, SetWindowRgn};
     use windows_sys::Win32::System::LibraryLoader::{
         GetModuleHandleW, GetProcAddress, LoadLibraryW,
     };
@@ -332,8 +338,9 @@ mod win32_imp {
         GetLocalTime, GlobalMemoryStatusEx, MEMORYSTATUSEX,
     };
     use windows_sys::Win32::System::Threading::GetSystemTimes;
+    use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        FindWindowExW, FindWindowW, GetForegroundWindow, GetWindowTextW,
+        FindWindowExW, FindWindowW, GetForegroundWindow, GetWindowRect, GetWindowTextW,
     };
 
     type SetWindowCompositionAttributeFn =
@@ -478,6 +485,9 @@ mod win32_imp {
                 applied_count += 1;
             }
 
+            // Apply RoundedTB-style window region clipping when corner_radius or floating_margin > 0
+            apply_taskbar_region(hwnd, spec);
+
             let corner_pref = spec.corner_preference as u32;
             // SAFETY: `DwmSetWindowAttribute` reads `size_of::<u32>()` bytes from `corner_pref`.
             let _ = unsafe {
@@ -511,6 +521,49 @@ mod win32_imp {
                 spec.accent_state, policy.gradient_color, applied_count
             ),
         })
+    }
+
+    fn apply_taskbar_region(hwnd: HWND, spec: &Win32TaskbarSpec) {
+        // SAFETY: `hwnd` is a valid taskbar window handle.
+        unsafe {
+            if spec.accent_state == AccentState::Disabled
+                || (spec.corner_radius_pt <= 0.5 && spec.floating_margin_pt <= 0.5)
+            {
+                let _ = SetWindowRgn(hwnd, null_mut(), 1);
+                return;
+            }
+
+            let mut rect = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            if GetWindowRect(hwnd, &raw mut rect) == 0 {
+                return;
+            }
+            let width = rect.right - rect.left;
+            let height = rect.bottom - rect.top;
+            if width <= 0 || height <= 0 {
+                return;
+            }
+
+            let dpi = GetDpiForWindow(hwnd);
+            let scale = if dpi > 0 { dpi as f32 / 96.0 } else { 1.0 };
+            let margin_px = (spec.floating_margin_pt * scale).round() as i32;
+            let diameter_px = (spec.corner_radius_pt * 2.0 * scale).round() as i32;
+
+            let x1 = margin_px.clamp(0, width / 4);
+            let y1 = (margin_px / 2).clamp(0, height / 4);
+            let x2 = (width - x1).max(x1 + 1);
+            let y2 = (height - y1).max(y1 + 1);
+
+            let hrgn = CreateRoundRectRgn(x1, y1, x2, y2, diameter_px, diameter_px);
+            if !hrgn.is_null() {
+                // Note: Once `SetWindowRgn` succeeds, the OS owns `hrgn`; we must not call `DeleteObject`.
+                let _ = SetWindowRgn(hwnd, hrgn, 1);
+            }
+        }
     }
 
     fn filetime_to_u64(ft: FILETIME) -> u64 {
@@ -621,6 +674,8 @@ mod tests {
             accent_state: AccentState::EnableAcrylicBlurBehind,
             tint: RgbaColor::new(16, 32, 48, 160),
             corner_preference: DwmCornerPreference::from_radius_pt(14.0),
+            corner_radius_pt: 14.0,
+            floating_margin_pt: 6.0,
             border_colorref: 0x0030_2010,
             include_secondary_monitors: true,
         };

@@ -161,7 +161,7 @@ impl TaskbarConfig {
             show_border: true,
             secondary_monitors: true,
             overlay_mode: OverlayBarMode::TopPill,
-            auto_apply: false,
+            auto_apply: true,
         }
     }
 
@@ -178,7 +178,7 @@ impl TaskbarConfig {
             show_border: false,
             secondary_monitors: true,
             overlay_mode: OverlayBarMode::Off,
-            auto_apply: false,
+            auto_apply: true,
         }
     }
 
@@ -195,7 +195,7 @@ impl TaskbarConfig {
             show_border: true,
             secondary_monitors: true,
             overlay_mode: OverlayBarMode::TopPill,
-            auto_apply: false,
+            auto_apply: true,
         }
     }
 
@@ -212,7 +212,7 @@ impl TaskbarConfig {
             show_border: true,
             secondary_monitors: true,
             overlay_mode: OverlayBarMode::BottomDock,
-            auto_apply: false,
+            auto_apply: true,
         }
     }
 
@@ -229,7 +229,7 @@ impl TaskbarConfig {
             show_border: true,
             secondary_monitors: true,
             overlay_mode: OverlayBarMode::CompactHud,
-            auto_apply: false,
+            auto_apply: true,
         }
     }
 
@@ -246,7 +246,7 @@ impl TaskbarConfig {
             show_border: true,
             secondary_monitors: true,
             overlay_mode: OverlayBarMode::Off,
-            auto_apply: false,
+            auto_apply: true,
         }
     }
 
@@ -291,6 +291,8 @@ impl TaskbarConfig {
             accent_state: self.backdrop.to_accent_state(),
             tint,
             corner_preference,
+            corner_radius_pt: self.corner_radius,
+            floating_margin_pt: self.floating_margin,
             border_colorref,
             include_secondary_monitors: self.secondary_monitors,
         }

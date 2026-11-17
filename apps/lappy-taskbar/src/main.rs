@@ -7,9 +7,13 @@
 //! - Headless scenes: `--scene acrylic | clear | blur | solid | light | overlay`
 //! - Element tree JSON: `cargo run -p lappy-taskbar-app -- --tree`
 
+use std::sync::{Arc, Mutex};
 use lappy_core::{ACCENT_PALETTE, CustomizerModule};
 use lappy_taskbar::{BackdropKind, OverlayBarMode, PRESETS, TaskbarConfig, TaskbarModule};
-use lappy_win32::{SystemMetricsSnapshot, SystemTelemetrySampler, TaskbarBackendMode};
+use lappy_win32::{
+    SystemMetricsSnapshot, SystemTelemetrySampler, TaskbarBackendMode, Win32TaskbarSpec,
+    apply_taskbar_spec,
+};
 use rune::tok::{self, Theme, motion, radius, space, type_};
 use rune::{
     Align, App, AppSpec, Color, Cx, Drag, El, Live, LiveText, OverlayHandle, OverlaySpec, Phase,
@@ -85,6 +89,7 @@ struct AppState {
     module: TaskbarModule,
     widgets: LiveWidgets,
     overlay_handle: Option<OverlayHandle<OverlayState>>,
+    shared_win32_spec: Arc<Mutex<Option<Win32TaskbarSpec>>>,
 }
 
 impl Default for AppState {
@@ -121,6 +126,7 @@ impl Default for AppState {
             module,
             widgets: LiveWidgets::default(),
             overlay_handle: None,
+            shared_win32_spec: Arc::new(Mutex::new(None)),
         }
     }
 }
@@ -161,11 +167,17 @@ impl AppState {
 
     fn apply_all(&mut self) {
         let _ = self.module.apply();
+        if let Ok(mut guard) = self.shared_win32_spec.lock() {
+            *guard = Some(self.module.config.to_win32_spec());
+        }
         self.sync_overlay();
     }
 
     fn reset_all(&mut self) {
         let _ = self.module.restore_default();
+        if let Ok(mut guard) = self.shared_win32_spec.lock() {
+            *guard = None;
+        }
         self.sync_overlay();
     }
 
@@ -1575,14 +1587,27 @@ fn main() {
     });
 
     let shared_widgets = LiveWidgets::default();
+    let shared_win32_spec: Arc<Mutex<Option<Win32TaskbarSpec>>> = Arc::new(Mutex::new(None));
     if !is_headless {
         let producer_widgets = shared_widgets.clone();
+        let enforcer_spec = shared_win32_spec.clone();
         std::thread::spawn(move || {
             let mut sampler = SystemTelemetrySampler::new();
+            let mut tick: u32 = 0;
             loop {
-                let snap = sampler.sample_live();
-                producer_widgets.publish(&snap);
-                std::thread::sleep(std::time::Duration::from_millis(750));
+                // Re-assert Windows 11 taskbar composition + rounded region every 150ms
+                // so Explorer redraws never overwrite the active taskbar customization.
+                if let Ok(guard) = enforcer_spec.lock()
+                    && let Some(spec) = *guard
+                {
+                    let _ = apply_taskbar_spec(&spec, TaskbarBackendMode::LiveWin32);
+                }
+                if tick.is_multiple_of(5) {
+                    let snap = sampler.sample_live();
+                    producer_widgets.publish(&snap);
+                }
+                tick = tick.wrapping_add(1);
+                std::thread::sleep(std::time::Duration::from_millis(150));
             }
         });
     }
@@ -1635,6 +1660,7 @@ fn main() {
         let mut state = AppState {
             widgets: shared_widgets,
             overlay_handle: Some(overlay_handle),
+            shared_win32_spec,
             ..AppState::default()
         };
         if !is_headless {
