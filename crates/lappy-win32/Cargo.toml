@@ -1,0 +1,15 @@
+[package]
+name = "lappy-win32"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Safe Win32 and DWM taskbar composition backend for LappyTools"
+
+[dependencies]
+lappy-core.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys.workspace = true
+
+[lints]
+workspace = true

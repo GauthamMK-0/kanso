@@ -1,0 +1,19 @@
+[package]
+name = "lappy-taskbar-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Rune GPU desktop Studio and hybrid overlay host for the LappyTools Taskbar Customizer"
+
+[[bin]]
+name = "lappy-taskbar"
+path = "src/main.rs"
+
+[dependencies]
+lappy-core.workspace = true
+lappy-win32.workspace = true
+lappy-taskbar.workspace = true
+rune.workspace = true
+
+[lints]
+workspace = true

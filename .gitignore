@@ -1,0 +1,14 @@
+# Rust / Cargo build artifacts
+/target/
+**/*.rs.bk
+
+# IDE & OS metadata
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store
+
+# Temporary snapshots & test outputs
+*.snap.png
+/artifacts/
+/tmp/
