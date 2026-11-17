@@ -14,6 +14,11 @@ The Taskbar Customizer operates in a **Hybrid** architecture combining two compl
 2. **Rune GPU Overlay Layer (`apps/lappy-taskbar`)**:
    - Supplements or replaces regions of the desktop edge with a 120 Hz GPU-rendered Rune bar (`OverlayBarMode`: `Off`, `TopPill`, `BottomDock`, `CompactHud`).
    - Uses Rune's dual-filter kawase pyramid `El::backdrop_blur(sigma)`, OKLCH color interpolation, and analytic springs (`Spring::new(duration, bounce)`).
+   - **Live System Widgets (`rune::LiveText` & `rune::Live`)**:
+     - `active_window`: Foreground window title sampled via Win32 `GetForegroundWindow` + `GetWindowTextW`, rendered with `.truncate_fade()`.
+     - `cpu_ram_short` / `cpu_ram_detailed`: Real-time delta CPU load (`GetSystemTimes`) and physical RAM usage (`GlobalMemoryStatusEx`) with tabular numerals (`'tnum' 1`).
+     - `cpu_bar_rect` / `ram_bar_rect`: Spring-smoothed (`Spring::new(0.24, 0.0)`) `Live<[f32; 4]>` progress bars that animate without view rebuilds.
+     - `clock_hm` / `clock_hms`: Local wall-clock time (`GetLocalTime`) bound via `LiveText`.
 
 ---
 

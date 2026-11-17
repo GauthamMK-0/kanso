@@ -9,16 +9,67 @@
 
 use lappy_core::{ACCENT_PALETTE, CustomizerModule};
 use lappy_taskbar::{BackdropKind, OverlayBarMode, PRESETS, TaskbarConfig, TaskbarModule};
-use lappy_win32::TaskbarBackendMode;
+use lappy_win32::{SystemMetricsSnapshot, SystemTelemetrySampler, TaskbarBackendMode};
 use rune::tok::{self, Theme, motion, radius, space, type_};
 use rune::{
-    Align, App, AppSpec, Color, Cx, Drag, El, OverlayHandle, OverlaySpec, Phase, ScreenEdge,
-    ScrollSpec, Spring, TextStyle, col, el, oklch, oklcha, row, text,
+    Align, App, AppSpec, Color, Cx, Drag, El, Live, LiveText, OverlayHandle, OverlaySpec, Phase,
+    ScreenEdge, ScrollSpec, Spring, TextStyle, col, el, oklch, oklcha, row, text,
 };
 
-#[derive(Clone, Debug, Default)]
+const METER_TRACK_W: f32 = 38.0;
+const METER_TRACK_H: f32 = 4.0;
+
+/// Shared `rune::LiveText` and `rune::Live` handles bound across both the Studio preview
+/// and the live desktop `App::overlay` bar. Equal values never wake or rebuild views.
+#[derive(Clone)]
+struct LiveWidgets {
+    active_window: LiveText,
+    cpu_ram_short: LiveText,
+    cpu_ram_detailed: LiveText,
+    clock_hm: LiveText,
+    clock_hms: LiveText,
+    cpu_bar_rect: Live<[f32; 4]>,
+    ram_bar_rect: Live<[f32; 4]>,
+}
+
+impl Default for LiveWidgets {
+    fn default() -> Self {
+        let snap = SystemMetricsSnapshot::deterministic_default();
+        let cpu_w = (snap.cpu_usage_pct / 100.0 * METER_TRACK_W).clamp(2.0, METER_TRACK_W);
+        let ram_w = (snap.memory_load_pct as f32 / 100.0 * METER_TRACK_W).clamp(2.0, METER_TRACK_W);
+        Self {
+            active_window: LiveText::new(format!("WS 1 · {}", snap.active_window_title)),
+            cpu_ram_short: LiveText::new(snap.format_cpu_ram_short()),
+            cpu_ram_detailed: LiveText::new(snap.format_cpu_ram_detailed()),
+            clock_hm: LiveText::new(snap.clock_hm),
+            clock_hms: LiveText::new(snap.clock_hms),
+            cpu_bar_rect: Live::new([0.0, 0.0, cpu_w, METER_TRACK_H]),
+            ram_bar_rect: Live::new([0.0, 0.0, ram_w, METER_TRACK_H]),
+        }
+    }
+}
+
+impl LiveWidgets {
+    fn publish(&self, snap: &SystemMetricsSnapshot) {
+        self.active_window
+            .set(format!("WS 1 · {}", snap.active_window_title));
+        self.cpu_ram_short.set(snap.format_cpu_ram_short());
+        self.cpu_ram_detailed.set(snap.format_cpu_ram_detailed());
+        self.clock_hm.set(snap.clock_hm.as_str());
+        self.clock_hms.set(snap.clock_hms.as_str());
+
+        let cpu_w = (snap.cpu_usage_pct / 100.0 * METER_TRACK_W).clamp(2.0, METER_TRACK_W);
+        let ram_w =
+            (snap.memory_load_pct as f32 / 100.0 * METER_TRACK_W).clamp(2.0, METER_TRACK_W);
+        self.cpu_bar_rect.set([0.0, 0.0, cpu_w, METER_TRACK_H]);
+        self.ram_bar_rect.set([0.0, 0.0, ram_w, METER_TRACK_H]);
+    }
+}
+
+#[derive(Clone, Default)]
 struct OverlayState {
     config: TaskbarConfig,
+    widgets: LiveWidgets,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -32,6 +83,7 @@ enum StudioAppearance {
 struct AppState {
     appearance: StudioAppearance,
     module: TaskbarModule,
+    widgets: LiveWidgets,
     overlay_handle: Option<OverlayHandle<OverlayState>>,
 }
 
@@ -67,6 +119,7 @@ impl Default for AppState {
         Self {
             appearance: StudioAppearance::Dark,
             module,
+            widgets: LiveWidgets::default(),
             overlay_handle: None,
         }
     }
@@ -85,21 +138,21 @@ impl AppState {
             OverlayBarMode::TopPill => {
                 handle.place(ScreenEdge::Top, 10.0);
                 handle.set_align(Align::Center, 0.0);
-                handle.resize((440.0, 34.0));
+                handle.resize((540.0, 34.0));
                 handle.update(move |st, _| st.config = cfg);
                 handle.show();
             }
             OverlayBarMode::BottomDock => {
                 handle.place(ScreenEdge::Bottom, cfg.floating_margin.max(8.0));
                 handle.set_align(Align::Center, 0.0);
-                handle.resize((480.0, 38.0));
+                handle.resize((560.0, 38.0));
                 handle.update(move |st, _| st.config = cfg);
                 handle.show();
             }
             OverlayBarMode::CompactHud => {
                 handle.place(ScreenEdge::Top, 12.0);
                 handle.set_align(Align::End, 16.0);
-                handle.resize((220.0, 34.0));
+                handle.resize((270.0, 34.0));
                 handle.update(move |st, _| st.config = cfg);
                 handle.show();
             }
@@ -496,8 +549,10 @@ fn live_desktop_preview(s: &AppState, p: Paint) -> El {
                         .color(Color::WHITE.alpha(0.9)),
                 )
                 .child(
-                    text("17:45")
-                        .font(TextStyle::new(10.5, 600.0))
+                    text("88:88")
+                        .key("preview-clock-hm")
+                        .live_text(&s.widgets.clock_hm)
+                        .font(TextStyle::new(10.5, 600.0).features("'tnum' 1"))
                         .color(Color::WHITE),
                 ),
         );
@@ -517,11 +572,11 @@ fn live_desktop_preview(s: &AppState, p: Paint) -> El {
         let overlay_el = match cfg.overlay_mode {
             OverlayBarMode::TopPill => row()
                 .key("preview-overlay-pill")
-                .pin(Some(64.0), Some(10.0), Some(64.0), None)
-                .h(26.0)
-                .radius(13.0)
+                .pin(Some(24.0), Some(10.0), Some(24.0), None)
+                .h(28.0)
+                .radius(14.0)
                 .backdrop_blur(sigma.max(10.0))
-                .fill(bar_fill.alpha(0.75))
+                .fill(bar_fill.alpha(0.76))
                 .border(p.hair, p.accent.alpha(0.55))
                 .px(12.0)
                 .center_y()
@@ -532,45 +587,100 @@ fn live_desktop_preview(s: &AppState, p: Paint) -> El {
                         .center_y()
                         .child(el().size(6.0, 6.0).radius(3.0).fill(p.accent))
                         .child(
-                            text("WS 1 · LappyTools")
-                                .font(TextStyle::new(10.0, 600.0))
-                                .color(Color::WHITE),
+                            el().w(140.0).child(
+                                text("WS 1 · LappyTools Studio          ")
+                                    .key("preview-live-window")
+                                    .live_text(&s.widgets.active_window)
+                                    .truncate_fade()
+                                    .font(TextStyle::new(10.0, 600.0))
+                                    .color(Color::WHITE),
+                            ),
                         ),
                 )
                 .child(
-                    text("CPU 4% · 120Hz")
-                        .font(TextStyle::new(10.0, 500.0))
-                        .color(Color::WHITE.alpha(0.85)),
+                    row()
+                        .gap(8.0)
+                        .center_y()
+                        .child(
+                            text("CPU 99% · RAM 99%")
+                                .key("preview-live-metrics")
+                                .live_text(&s.widgets.cpu_ram_short)
+                                .font(TextStyle::new(9.5, 550.0).features("'tnum' 1"))
+                                .color(Color::WHITE.alpha(0.9)),
+                        )
+                        .child(live_mini_meter(&s.widgets.cpu_bar_rect, p.accent))
+                        .child(
+                            text("88:88:88")
+                                .key("preview-live-clock")
+                                .live_text(&s.widgets.clock_hms)
+                                .font(TextStyle::new(9.5, 600.0).features("'tnum' 1"))
+                                .color(Color::WHITE),
+                        ),
                 ),
             OverlayBarMode::BottomDock => row()
                 .key("preview-overlay-pill")
-                .pin(Some(84.0), None, Some(84.0), Some(bar_h + margin + 8.0))
-                .h(24.0)
-                .radius(12.0)
+                .pin(Some(32.0), None, Some(32.0), Some(bar_h + margin + 8.0))
+                .h(26.0)
+                .radius(13.0)
                 .backdrop_blur(sigma.max(10.0))
-                .fill(bar_fill.alpha(0.78))
+                .fill(bar_fill.alpha(0.80))
                 .border(p.hair, p.accent.alpha(0.55))
-                .px(10.0)
-                .center()
+                .px(12.0)
+                .center_y()
+                .justify_between()
                 .child(
-                    text("Rune Hybrid Dock Overlay · Active")
-                        .font(TextStyle::new(10.0, 600.0))
-                        .color(Color::WHITE),
+                    el().w(135.0).child(
+                        text("WS 1 · LappyTools Studio          ")
+                            .key("preview-live-window")
+                            .live_text(&s.widgets.active_window)
+                            .truncate_fade()
+                            .font(TextStyle::new(10.0, 600.0))
+                            .color(Color::WHITE),
+                    ),
+                )
+                .child(
+                    row()
+                        .gap(8.0)
+                        .center_y()
+                        .child(
+                            text("CPU 99% · RAM 99%")
+                                .key("preview-live-metrics")
+                                .live_text(&s.widgets.cpu_ram_short)
+                                .font(TextStyle::new(9.5, 550.0).features("'tnum' 1"))
+                                .color(Color::WHITE.alpha(0.9)),
+                        )
+                        .child(
+                            text("88:88:88")
+                                .key("preview-live-clock")
+                                .live_text(&s.widgets.clock_hms)
+                                .font(TextStyle::new(9.5, 600.0).features("'tnum' 1"))
+                                .color(Color::WHITE),
+                        ),
                 ),
             OverlayBarMode::CompactHud => row()
                 .key("preview-overlay-pill")
                 .pin(None, Some(10.0), Some(10.0), None)
-                .w(154.0)
+                .w(215.0)
                 .h(26.0)
                 .radius(8.0)
                 .backdrop_blur(sigma.max(10.0))
-                .fill(bar_fill.alpha(0.80))
+                .fill(bar_fill.alpha(0.82))
                 .border(p.hair, p.accent.alpha(0.55))
                 .px(10.0)
-                .center()
+                .center_y()
+                .justify_between()
                 .child(
-                    text("HUD · 120 FPS · 17:45")
-                        .font(TextStyle::new(10.0, 600.0))
+                    text("CPU 99% · RAM 99%")
+                        .key("preview-live-metrics")
+                        .live_text(&s.widgets.cpu_ram_short)
+                        .font(TextStyle::new(9.5, 550.0).features("'tnum' 1"))
+                        .color(Color::WHITE),
+                )
+                .child(
+                    text("88:88:88")
+                        .key("preview-live-clock")
+                        .live_text(&s.widgets.clock_hms)
+                        .font(TextStyle::new(9.5, 600.0).features("'tnum' 1"))
                         .color(Color::WHITE),
                 ),
             OverlayBarMode::Off => el(),
@@ -579,6 +689,17 @@ fn live_desktop_preview(s: &AppState, p: Paint) -> El {
     }
 
     stage.child(taskbar_preview)
+}
+
+fn live_mini_meter(bar_rect: &Live<[f32; 4]>, fill_color: Color) -> El {
+    el().size(METER_TRACK_W, METER_TRACK_H)
+        .radius(METER_TRACK_H / 2.0)
+        .fill(Color::WHITE.alpha(0.22))
+        .child(
+            el().radius(METER_TRACK_H / 2.0)
+                .fill(fill_color)
+                .live_rect(bar_rect.smooth(Spring::new(0.24, 0.0))),
+        )
 }
 
 fn taskbar_app_icon(color: Color, active: bool) -> El {
@@ -722,6 +843,29 @@ fn telemetry_card(s: &AppState, p: Paint) -> El {
                     ))
                     .font(TextStyle::new(11.0, 500.0))
                     .color(p.t.text_secondary),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .justify_between()
+                .center_y()
+                .child(
+                    text("CPU 99% · RAM 99.9/99 GB (99%)")
+                        .key("telemetry-live-cpu-ram")
+                        .live_text(&s.widgets.cpu_ram_detailed)
+                        .font(TextStyle::new(10.5, 550.0).features("'tnum' 1"))
+                        .color(p.accent),
+                )
+                .child(
+                    row()
+                        .gap(6.0)
+                        .center_y()
+                        .child(live_mini_meter(&s.widgets.cpu_bar_rect, p.accent))
+                        .child(live_mini_meter(
+                            &s.widgets.ram_bar_rect,
+                            oklch(0.72, 0.16, 160.0),
+                        )),
                 ),
         )
         .child(
@@ -1183,6 +1327,7 @@ fn overlay_segmented(p: Paint, current: OverlayBarMode) -> El {
                 .on_press(move |s: &mut AppState| {
                     s.module.config.overlay_mode = mode;
                     s.module.mark_custom_edit();
+                    s.sync_overlay();
                 })
                 .child(
                     text(name)
@@ -1352,38 +1497,96 @@ fn slider_control(
 fn overlay_bar_view(s: &OverlayState, _: &mut Cx<OverlayState>) -> El {
     let cfg = &s.config;
     let accent = oklch(0.72, 0.16, cfg.accent().oklch_hue);
-    let fill = rgba_to_rune(cfg.resolved_tint_rgba()).alpha(cfg.tint_opacity.clamp(0.45, 0.92));
-    let radius_pt = cfg.corner_radius.clamp(8.0, 18.0);
+    let sigma = cfg.backdrop.effective_blur_sigma(cfg.blur_sigma).max(10.0);
+    let fill = rgba_to_rune(cfg.resolved_tint_rgba()).alpha(cfg.tint_opacity.clamp(0.55, 0.92));
+    let radius_pt = cfg.corner_radius.clamp(10.0, 18.0);
 
-    row()
+    let mut bar = row()
         .key("desktop-overlay-bar")
         .w_full()
         .h_full()
         .radius(radius_pt)
+        .backdrop_blur(sigma)
         .fill(fill)
-        .border(if cfg.show_border { 1.0 } else { 0.0 }, accent.alpha(0.65))
+        .border(if cfg.show_border { 1.0 } else { 0.0 }, accent.alpha(0.68))
         .px(14.0)
         .center_y()
-        .justify_between()
-        .child(
+        .justify_between();
+
+    if cfg.overlay_mode != OverlayBarMode::CompactHud {
+        bar = bar.child(
             row()
                 .gap(8.0)
                 .center_y()
-                .child(el().size(8.0, 8.0).radius(4.0).fill(accent))
+                .child(el().size(7.0, 7.0).radius(3.5).fill(accent))
                 .child(
-                    text(format!("LappyTools · {}", cfg.overlay_mode.label()))
-                        .font(TextStyle::new(11.5, 600.0))
-                        .color(Color::WHITE),
+                    el().w(210.0).child(
+                        text("WS 1 · LappyTools — Taskbar Studio          ")
+                            .key("overlay-active-window")
+                            .live_text(&s.widgets.active_window)
+                            .truncate_fade()
+                            .font(TextStyle::new(11.5, 600.0))
+                            .color(Color::WHITE),
+                    ),
                 ),
-        )
-        .child(
-            text(format!("{} · σ {:.0}pt", cfg.backdrop.label(), cfg.blur_sigma))
-                .font(TextStyle::new(11.0, 500.0))
-                .color(Color::WHITE.alpha(0.85)),
-        )
+        );
+    }
+
+    bar.child(
+        row()
+            .gap(10.0)
+            .center_y()
+            .child(
+                text("CPU 99% · RAM 99%")
+                    .key("overlay-cpu-ram")
+                    .live_text(&s.widgets.cpu_ram_short)
+                    .font(TextStyle::new(11.0, 550.0).features("'tnum' 1"))
+                    .color(Color::WHITE.alpha(0.92)),
+            )
+            .child(live_mini_meter(&s.widgets.cpu_bar_rect, accent))
+            .child(live_mini_meter(
+                &s.widgets.ram_bar_rect,
+                oklch(0.74, 0.16, 160.0),
+            ))
+            .child(
+                text("88:88:88")
+                    .key("overlay-clock")
+                    .live_text(&s.widgets.clock_hms)
+                    .font(TextStyle::new(11.5, 650.0).features("'tnum' 1"))
+                    .color(Color::WHITE),
+            ),
+    )
 }
 
 fn main() {
+    let is_headless = std::env::args().any(|a| {
+        matches!(
+            a.as_str(),
+            "--snap"
+                | "--trace"
+                | "--tree"
+                | "--frames"
+                | "--strip"
+                | "--first-pixels"
+                | "--list-scenes"
+                | "--list-windows"
+                | "--script"
+        )
+    });
+
+    let shared_widgets = LiveWidgets::default();
+    if !is_headless {
+        let producer_widgets = shared_widgets.clone();
+        std::thread::spawn(move || {
+            let mut sampler = SystemTelemetrySampler::new();
+            loop {
+                let snap = sampler.sample_live();
+                producer_widgets.publish(&snap);
+                std::thread::sleep(std::time::Duration::from_millis(750));
+            }
+        });
+    }
+
     let spec = AppSpec::<AppState> {
         min_size: Some((860.0, 580.0)),
         scenes: &[
@@ -1414,7 +1617,7 @@ fn main() {
     let overlay_handle = app.overlay(
         OverlaySpec {
             name: "LappyTools Hybrid Overlay",
-            size: (440.0, 34.0),
+            size: (540.0, 34.0),
             edge: ScreenEdge::Top,
             margin: 10.0,
             align: Align::Center,
@@ -1422,12 +1625,22 @@ fn main() {
             interactive: false,
             view: overlay_bar_view,
         },
-        OverlayState::default(),
+        OverlayState {
+            config: TaskbarConfig::default(),
+            widgets: shared_widgets.clone(),
+        },
     );
 
     app.init(move || {
-        let mut state = AppState::default();
-        state.overlay_handle = Some(overlay_handle);
+        let mut state = AppState {
+            widgets: shared_widgets,
+            overlay_handle: Some(overlay_handle),
+            ..AppState::default()
+        };
+        if !is_headless {
+            // Apply initial taskbar customization and show the live Rune GPU overlay bar on launch.
+            state.apply_all();
+        }
         state
     })
     .run();
@@ -1469,5 +1682,38 @@ mod tests {
         rt.pointer_up(rx, ry);
         rt.frame(1.0 / 60.0);
         assert_eq!(rt.state.module.config.backdrop, BackdropKind::Native);
+    }
+
+    #[test]
+    fn live_widgets_update_studio_and_overlay_without_rebuild() {
+        let widgets = LiveWidgets::default();
+        let mut overlay_rt = Runtime::new(
+            OverlayState {
+                config: TaskbarConfig::preset_acrylic_cyber(),
+                widgets: widgets.clone(),
+            },
+            overlay_bar_view,
+            (540.0, 34.0),
+            Env::new(true, 2.0),
+        );
+        overlay_rt.frame(0.0);
+        assert!(overlay_rt.find("overlay-active-window").is_some());
+        assert!(overlay_rt.find("overlay-cpu-ram").is_some());
+        assert!(overlay_rt.find("overlay-clock").is_some());
+
+        let snap = SystemMetricsSnapshot {
+            cpu_usage_pct: 48.0,
+            memory_load_pct: 65,
+            memory_used_gb: 10.4,
+            memory_total_gb: 16.0,
+            clock_hm: "18:15".to_owned(),
+            clock_hms: "18:15:42".to_owned(),
+            active_window_title: "Cargo Build".to_owned(),
+        };
+        widgets.publish(&snap);
+        overlay_rt.frame(1.0 / 60.0);
+        assert_eq!(&*widgets.clock_hms.get(), "18:15:42");
+        assert_eq!(&*widgets.active_window.get(), "WS 1 · Cargo Build");
+        assert_eq!(&*widgets.cpu_ram_short.get(), "CPU 48% · RAM 65%");
     }
 }

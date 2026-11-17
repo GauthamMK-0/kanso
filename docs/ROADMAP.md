@@ -17,6 +17,7 @@ flowchart LR
 - [x] Implement safe Win32 taskbar handle discovery (`Shell_TrayWnd`, `Shell_SecondaryTrayWnd`) and composition/DWM styling (`SetWindowCompositionAttribute` + `DwmSetWindowAttribute`).
 - [x] Support 5 backdrop modes (`Native`, `Clear`, `Blur`, `Acrylic`, `Solid`), 6 semantic OKLCH/RGBA accent tints, continuous opacity, blur $\sigma$, corner radius, floating margins, and specular borders.
 - [x] Build the Rune Studio UI with a live 120 Hz `backdrop_blur` taskbar preview canvas, preset switcher, and hybrid Rune GPU overlay bar modes (`Off`, `TopPill`, `BottomDock`, `CompactHud`).
+- [x] Integrate live system telemetry widgets (`clock_hm`, `clock_hms`, `active_window` title, CPU/RAM load via `rune::LiveText` and `rune::Live<[f32; 4]>`) across both the Studio and the desktop `App::overlay` bar.
 - [x] Provide comprehensive unit tests and headless PNG/element-tree verification.
 
 ---

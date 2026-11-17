@@ -187,18 +187,154 @@ pub fn apply_taskbar_spec(
     }
 }
 
+/// Real-time desktop & hardware metrics used by Rune `LiveText` and `Live` overlay widgets.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SystemMetricsSnapshot {
+    pub cpu_usage_pct: f32,
+    pub memory_load_pct: u32,
+    pub memory_used_gb: f32,
+    pub memory_total_gb: f32,
+    pub clock_hm: String,
+    pub clock_hms: String,
+    pub active_window_title: String,
+}
+
+impl SystemMetricsSnapshot {
+    /// Deterministic baseline snapshot used for initial placeholders and headless `--snap` scenes.
+    #[must_use]
+    pub fn deterministic_default() -> Self {
+        Self {
+            cpu_usage_pct: 6.0,
+            memory_load_pct: 42,
+            memory_used_gb: 6.7,
+            memory_total_gb: 16.0,
+            clock_hm: "18:09".to_owned(),
+            clock_hms: "18:09:30".to_owned(),
+            active_window_title: "LappyTools Studio".to_owned(),
+        }
+    }
+
+    /// Formats a compact `"CPU 6% · RAM 42%"` string for overlay pills.
+    #[must_use]
+    pub fn format_cpu_ram_short(&self) -> String {
+        format!(
+            "CPU {:>2.0}% · RAM {:>2}%",
+            self.cpu_usage_pct.clamp(0.0, 99.0),
+            self.memory_load_pct.min(99)
+        )
+    }
+
+    /// Formats a detailed `"CPU 6% · 6.7 / 16.0 GB (42%)"` readout.
+    #[must_use]
+    pub fn format_cpu_ram_detailed(&self) -> String {
+        format!(
+            "CPU {:>2.0}% · RAM {:.1}/{:.0} GB ({}%)",
+            self.cpu_usage_pct.clamp(0.0, 99.0),
+            self.memory_used_gb,
+            self.memory_total_gb,
+            self.memory_load_pct
+        )
+    }
+}
+
+/// Stateful sampler that computes delta CPU utilization (`GetSystemTimes`),
+/// physical memory pressure (`GlobalMemoryStatusEx`), wall-clock time (`GetLocalTime`),
+/// and the foreground window title (`GetForegroundWindow` + `GetWindowTextW`).
+#[derive(Default)]
+pub struct SystemTelemetrySampler {
+    prev_idle: u64,
+    prev_kernel: u64,
+    prev_user: u64,
+    initialized: bool,
+}
+
+impl SystemTelemetrySampler {
+    #[must_use]
+    pub fn new() -> Self {
+        let mut s = Self::default();
+        #[cfg(target_os = "windows")]
+        {
+            if let Some((idle, kernel, user)) = win32_imp::read_system_times() {
+                s.prev_idle = idle;
+                s.prev_kernel = kernel;
+                s.prev_user = user;
+                s.initialized = true;
+            }
+        }
+        s
+    }
+
+    /// Samples live Win32 system telemetry.
+    pub fn sample_live(&mut self) -> SystemMetricsSnapshot {
+        #[cfg(target_os = "windows")]
+        {
+            let cpu_usage_pct = if let Some((idle, kernel, user)) = win32_imp::read_system_times() {
+                if self.initialized {
+                    let d_idle = idle.saturating_sub(self.prev_idle);
+                    let d_kernel = kernel.saturating_sub(self.prev_kernel);
+                    let d_user = user.saturating_sub(self.prev_user);
+                    let total = d_kernel + d_user;
+                    self.prev_idle = idle;
+                    self.prev_kernel = kernel;
+                    self.prev_user = user;
+                    if total > 0 {
+                        ((total.saturating_sub(d_idle)) as f32 / total as f32 * 100.0)
+                            .clamp(0.0, 100.0)
+                    } else {
+                        0.0
+                    }
+                } else {
+                    self.prev_idle = idle;
+                    self.prev_kernel = kernel;
+                    self.prev_user = user;
+                    self.initialized = true;
+                    4.0
+                }
+            } else {
+                0.0
+            };
+
+            let (memory_load_pct, memory_used_gb, memory_total_gb) =
+                win32_imp::read_memory_status();
+            let (clock_hm, clock_hms) = win32_imp::read_local_clock();
+            let active_window_title = win32_imp::read_foreground_window_title();
+
+            SystemMetricsSnapshot {
+                cpu_usage_pct,
+                memory_load_pct,
+                memory_used_gb,
+                memory_total_gb,
+                clock_hm,
+                clock_hms,
+                active_window_title,
+            }
+        }
+
+        #[cfg(not(target_os = "windows"))]
+        {
+            SystemMetricsSnapshot::deterministic_default()
+        }
+    }
+}
+
 #[cfg(target_os = "windows")]
 mod win32_imp {
     use super::*;
     use std::ffi::c_void;
-    use std::mem::size_of;
+    use std::mem::{ MaybeUninit, size_of };
     use std::ptr::null_mut;
-    use windows_sys::Win32::Foundation::{BOOL, HWND};
+    use windows_sys::Win32::Foundation::{BOOL, FILETIME, HWND, SYSTEMTIME};
     use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
     use windows_sys::Win32::System::LibraryLoader::{
         GetModuleHandleW, GetProcAddress, LoadLibraryW,
     };
-    use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowExW, FindWindowW};
+    use windows_sys::Win32::System::SystemInformation::{
+        GetLocalTime, GlobalMemoryStatusEx, MEMORYSTATUSEX,
+    };
+    use windows_sys::Win32::System::Threading::GetSystemTimes;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        FindWindowExW, FindWindowW, GetForegroundWindow, GetWindowTextW,
+    };
 
     type SetWindowCompositionAttributeFn =
         unsafe extern "system" fn(HWND, *mut WindowCompositionAttribData) -> BOOL;
@@ -371,10 +507,90 @@ mod win32_imp {
             simulated: false,
             abgr_color: policy.gradient_color,
             summary: format!(
-                "Applied {:?} (ABGR 0x{:08X}) to {} Windows taskbar handle(s)",
+                "Applied {:?} (ABGR 0x{:08X}) to {} taskbar(s)",
                 spec.accent_state, policy.gradient_color, applied_count
             ),
         })
+    }
+
+    fn filetime_to_u64(ft: FILETIME) -> u64 {
+        ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64)
+    }
+
+    pub fn read_system_times() -> Option<(u64, u64, u64)> {
+        let mut idle = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        let mut kernel = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        let mut user = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        // SAFETY: Pointers to valid stack `FILETIME` structs.
+        let ok = unsafe { GetSystemTimes(&raw mut idle, &raw mut kernel, &raw mut user) };
+        if ok != 0 {
+            Some((
+                filetime_to_u64(idle),
+                filetime_to_u64(kernel),
+                filetime_to_u64(user),
+            ))
+        } else {
+            None
+        }
+    }
+
+    pub fn read_memory_status() -> (u32, f32, f32) {
+        // SAFETY: `MEMORYSTATUSEX` is plain old data; `dwLength` must be initialized before `GlobalMemoryStatusEx`.
+        unsafe {
+            let mut mem: MEMORYSTATUSEX = MaybeUninit::zeroed().assume_init();
+            mem.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+            if GlobalMemoryStatusEx(&raw mut mem) != 0 {
+                let total_gb = (mem.ullTotalPhys as f64 / (1024.0 * 1024.0 * 1024.0)) as f32;
+                let avail_gb = (mem.ullAvailPhys as f64 / (1024.0 * 1024.0 * 1024.0)) as f32;
+                let used_gb = (total_gb - avail_gb).max(0.0);
+                (mem.dwMemoryLoad, used_gb, total_gb.max(1.0))
+            } else {
+                (0, 0.0, 16.0)
+            }
+        }
+    }
+
+    pub fn read_local_clock() -> (String, String) {
+        // SAFETY: `SYSTEMTIME` is plain old data populated by `GetLocalTime`.
+        unsafe {
+            let mut st: SYSTEMTIME = MaybeUninit::zeroed().assume_init();
+            GetLocalTime(&raw mut st);
+            let hm = format!("{:02}:{:02}", st.wHour, st.wMinute);
+            let hms = format!("{:02}:{:02}:{:02}", st.wHour, st.wMinute, st.wSecond);
+            (hm, hms)
+        }
+    }
+
+    pub fn read_foreground_window_title() -> String {
+        // SAFETY: `GetForegroundWindow` returns the current foreground HWND or null; `GetWindowTextW` writes UTF-16 up to buffer capacity.
+        unsafe {
+            let hwnd = GetForegroundWindow();
+            if hwnd.is_null() {
+                return "Windows Desktop".to_owned();
+            }
+            let mut buf = [0u16; 256];
+            let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+            if len <= 0 {
+                return "Windows Desktop".to_owned();
+            }
+            let title = String::from_utf16_lossy(&buf[..len as usize]);
+            let trimmed = title.trim();
+            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("Program Manager") {
+                "Windows Desktop".to_owned()
+            } else {
+                // Keep a clean concise window title for overlay pills
+                trimmed.chars().take(36).collect()
+            }
+        }
     }
 }
 
@@ -412,5 +628,16 @@ mod tests {
         assert!(report.simulated);
         assert_eq!(report.windows_affected, 2);
         assert_eq!(spec.corner_preference, DwmCornerPreference::Round);
+    }
+
+    #[test]
+    fn live_telemetry_sampler_reads_valid_clock_and_memory() {
+        let mut sampler = SystemTelemetrySampler::new();
+        let snap = sampler.sample_live();
+        assert_eq!(snap.clock_hm.len(), 5);
+        assert_eq!(snap.clock_hms.len(), 8);
+        assert!(snap.memory_total_gb > 0.0);
+        assert!(snap.memory_load_pct <= 100);
+        assert!(!snap.active_window_title.is_empty());
     }
 }
