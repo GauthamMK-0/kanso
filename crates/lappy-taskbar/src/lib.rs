@@ -96,9 +96,9 @@ impl BackdropKind {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum OverlayBarMode {
     /// Only style the native Windows taskbar; no secondary Rune overlay bar.
+    #[default]
     Off,
     /// Floating frosted status pill anchored to the top display edge.
-    #[default]
     TopPill,
     /// Custom Rune dock bar anchored to the bottom edge.
     BottomDock,
@@ -169,7 +169,7 @@ impl TaskbarConfig {
             floating_margin: 6.0,
             show_border: true,
             secondary_monitors: true,
-            overlay_mode: OverlayBarMode::TopPill,
+            overlay_mode: OverlayBarMode::Off,
             auto_apply: true,
             glass: LiquidGlassConfig::preset_vision_regular(),
         }
@@ -187,7 +187,7 @@ impl TaskbarConfig {
             floating_margin: 6.0,
             show_border: true,
             secondary_monitors: true,
-            overlay_mode: OverlayBarMode::TopPill,
+            overlay_mode: OverlayBarMode::Off,
             auto_apply: true,
             glass: LiquidGlassConfig {
                 enabled: false,
@@ -230,7 +230,7 @@ impl TaskbarConfig {
             floating_margin: 8.0,
             show_border: true,
             secondary_monitors: true,
-            overlay_mode: OverlayBarMode::TopPill,
+            overlay_mode: OverlayBarMode::Off,
             auto_apply: true,
             glass: LiquidGlassConfig::preset_crystal_lens(),
         }
@@ -248,7 +248,7 @@ impl TaskbarConfig {
             floating_margin: 10.0,
             show_border: true,
             secondary_monitors: true,
-            overlay_mode: OverlayBarMode::BottomDock,
+            overlay_mode: OverlayBarMode::Off,
             auto_apply: true,
             glass: LiquidGlassConfig::preset_vision_regular(),
         }
@@ -322,9 +322,22 @@ impl TaskbarConfig {
             self.backdrop.to_accent_state()
         };
 
+        let xaml_mode = match self.backdrop {
+            BackdropKind::Native => 0,
+            BackdropKind::Clear => 1,
+            BackdropKind::Blur => 2,
+            BackdropKind::Acrylic => 3,
+            BackdropKind::LiquidGlass => 4,
+            BackdropKind::Solid => 5,
+        };
+
         Win32TaskbarSpec {
             accent_state,
             tint,
+            highlight: self.accent().highlight,
+            frost_pct: (self.glass.frost * 100.0).round().clamp(0.0, 100.0) as u32,
+            xaml_mode,
+            show_border: self.show_border,
             corner_preference,
             corner_radius_pt: self.corner_radius,
             floating_margin_pt: self.floating_margin,
@@ -374,7 +387,7 @@ pub const PRESETS: [TaskbarPreset; 6] = [
     TaskbarPreset {
         id: "acrylic-cyber",
         name: "Acrylic Cyber",
-        tag: "Frosted 16pt + Top Pill",
+        tag: "Frosted 14pt native bar",
         build: TaskbarConfig::preset_acrylic_cyber,
     },
     TaskbarPreset {

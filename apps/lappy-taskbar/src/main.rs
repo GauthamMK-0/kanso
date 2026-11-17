@@ -13,18 +13,18 @@ pub mod ui;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use lappy_taskbar::{OverlayBarMode, TaskbarConfig};
+use lappy_taskbar::OverlayBarMode;
 use lappy_wallpaper::GifFrame;
 use lappy_win32::{
     SystemTelemetrySampler, TaskbarBackendMode, Win32TaskbarSpec, apply_taskbar_spec,
 };
-use rune::{Align, App, AppSpec, OverlaySpec, Pixels, ScreenEdge};
+use rune::{App, AppSpec, Pixels};
 
 use crate::compositor::LappyCompositor;
 use crate::state::{
-    AppState, LiveWidgets, MediaWallpaperRuntime, OverlayState, StudioAppearance, StudioTab,
+    AppState, LiveWidgets, MediaWallpaperRuntime, StudioAppearance, StudioTab,
 };
-use crate::ui::{overlay_bar_view, view};
+use crate::ui::view;
 
 fn main() {
     let is_headless = std::env::args().any(|a| {
@@ -153,7 +153,7 @@ fn main() {
         )
     };
 
-    let mut app = App::new(spec)
+    let app = App::new(spec)
         .compositor(LappyCompositor::default())
         .keep_running()
         .on_close(|s: &mut AppState, tx| {
@@ -162,23 +162,6 @@ fn main() {
                 tx.quit();
             }
         });
-
-    let overlay_handle = app.overlay(
-        OverlaySpec {
-            name: "LappyTools Hybrid Overlay",
-            size: (540.0, 34.0),
-            edge: ScreenEdge::Top,
-            margin: 10.0,
-            align: Align::Center,
-            inset: 0.0,
-            interactive: false,
-            view: overlay_bar_view,
-        },
-        OverlayState {
-            config: TaskbarConfig::default(),
-            widgets: shared_widgets.clone(),
-        },
-    );
 
     app.init(move || {
         let media = MediaWallpaperRuntime {
@@ -190,7 +173,7 @@ fn main() {
         let mut state = AppState {
             widgets: shared_widgets,
             media,
-            overlay_handle: Some(overlay_handle),
+            overlay_handle: None,
             shared_win32_spec,
             ..AppState::default()
         };
@@ -205,7 +188,9 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lappy_taskbar::BackdropKind;
+    use crate::state::OverlayState;
+    use crate::ui::overlay_bar_view;
+    use lappy_taskbar::{BackdropKind, TaskbarConfig};
     use lappy_win32::SystemMetricsSnapshot;
     use rune::{Env, Runtime};
 

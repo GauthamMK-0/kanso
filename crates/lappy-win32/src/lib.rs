@@ -135,11 +135,15 @@ pub struct WindowCompositionAttribData {
     pub cb_data: usize,
 }
 
-/// Low-level specification of the Win32/DWM attributes to apply to taskbar and Start Menu windows.
+/// Low-level specification of the Win32/DWM and XAML Visual Tree attributes to apply to taskbar and Start Menu windows.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Win32TaskbarSpec {
     pub accent_state: AccentState,
     pub tint: RgbaColor,
+    pub highlight: RgbaColor,
+    pub frost_pct: u32,
+    pub xaml_mode: u32,
+    pub show_border: bool,
     pub corner_preference: DwmCornerPreference,
     pub corner_radius_pt: f32,
     pub floating_margin_pt: f32,
@@ -147,6 +151,15 @@ pub struct Win32TaskbarSpec {
     pub include_secondary_monitors: bool,
     pub style_start_menu: bool,
     pub liquid_glass_mode: bool,
+}
+
+/// Clears cached XAML injection PIDs so the next apply re-attempts `InitializeXamlDiagnosticsEx`
+/// on `explorer.exe`, `StartMenuExperienceHost.exe`, and `SearchHost.exe`.
+pub fn force_reinject_xaml_hooks() {
+    #[cfg(target_os = "windows")]
+    {
+        win32_imp::clear_injected_xaml_pids();
+    }
 }
 
 /// Controls whether taskbar operations call live Win32 APIs or run in deterministic simulation mode.
@@ -329,14 +342,25 @@ impl SystemTelemetrySampler {
 #[cfg(target_os = "windows")]
 mod win32_imp {
     use super::*;
+    use lappy_xaml_tap::{CLSID_LAPPY_XAML_TAP_BYTES, SHARED_XAML_CFG_PATH, SharedXamlConfig};
     use std::ffi::c_void;
+    use std::fs;
     use std::mem::{MaybeUninit, size_of};
+    use std::path::PathBuf;
+    use std::process::Command;
     use std::ptr::null_mut;
-    use windows_sys::Win32::Foundation::{BOOL, FILETIME, HWND, RECT, SYSTEMTIME};
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use windows_sys::Win32::Foundation::{BOOL, CloseHandle, FILETIME, HWND, RECT, SYSTEMTIME};
     use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
     use windows_sys::Win32::Graphics::Gdi::{CreateRoundRectRgn, SetWindowRgn};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
+    };
     use windows_sys::Win32::System::LibraryLoader::{
-        GetModuleHandleW, GetProcAddress, LoadLibraryW,
+        GetModuleHandleW, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+        LoadLibraryW,
     };
     use windows_sys::Win32::System::SystemInformation::{
         GetLocalTime, GlobalMemoryStatusEx, MEMORYSTATUSEX,
@@ -345,10 +369,205 @@ mod win32_imp {
     use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         FindWindowExW, FindWindowW, GetForegroundWindow, GetWindowRect, GetWindowTextW,
+        GetWindowThreadProcessId,
     };
+    use windows_sys::core::GUID;
 
     type SetWindowCompositionAttributeFn =
         unsafe extern "system" fn(HWND, *mut WindowCompositionAttribData) -> BOOL;
+
+    type InitializeXamlDiagnosticsExFn = unsafe extern "system" fn(
+        *const u16,
+        u32,
+        *const u16,
+        *const u16,
+        GUID,
+        *const u16,
+    ) -> i32;
+
+    static XAML_SEQ: AtomicU64 = AtomicU64::new(1);
+    static ACL_ENSURED: AtomicBool = AtomicBool::new(false);
+    static INJECTED_PIDS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+    const PUBLIC_TAP_DIR: &str = r"C:\Users\Public\LappyTools";
+    const PUBLIC_TAP_DLL_PATH: &str = r"C:\Users\Public\LappyTools\lappy_xaml_tap.dll";
+
+    pub fn clear_injected_xaml_pids() {
+        if let Ok(mut pids) = INJECTED_PIDS.lock() {
+            pids.clear();
+        }
+    }
+
+    fn encode_wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn stage_tap_dll_and_write_config(spec: &Win32TaskbarSpec) {
+        let _ = fs::create_dir_all(PUBLIC_TAP_DIR);
+
+        if !ACL_ENSURED.swap(true, Ordering::Relaxed) {
+            // Ensure AppContainer processes (`StartMenuExperienceHost.exe`, `SearchHost.exe`) have Read & Execute access.
+            let _ = Command::new("icacls.exe")
+                .args([PUBLIC_TAP_DIR, "/grant", "*S-1-15-2-1:(OI)(CI)(RX)", "/Q"])
+                .output();
+        }
+
+        // Copy `lappy_xaml_tap.dll` from next to our executable or workspace target dir if available.
+        let mut candidate_dlls: Vec<PathBuf> = Vec::new();
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                candidate_dlls.push(dir.join("lappy_xaml_tap.dll"));
+            }
+        }
+        candidate_dlls.push(PathBuf::from(r"target\debug\lappy_xaml_tap.dll"));
+        candidate_dlls.push(PathBuf::from(r"target\release\lappy_xaml_tap.dll"));
+
+        for src in candidate_dlls {
+            if src.exists() {
+                let _ = fs::copy(&src, PUBLIC_TAP_DLL_PATH);
+                break;
+            }
+        }
+
+        let seq = XAML_SEQ.fetch_add(1, Ordering::Relaxed);
+        let cfg = SharedXamlConfig {
+            seq,
+            mode: spec.xaml_mode,
+            r: spec.tint.r,
+            g: spec.tint.g,
+            b: spec.tint.b,
+            a: spec.tint.a,
+            hl_r: spec.highlight.r,
+            hl_g: spec.highlight.g,
+            hl_b: spec.highlight.b,
+            frost_pct: spec.frost_pct,
+            corner_radius_pt: spec.corner_radius_pt.round().max(0.0) as u32,
+            margin_pt: spec.floating_margin_pt.round().max(0.0) as u32,
+            show_border: spec.show_border,
+            style_start_menu: spec.style_start_menu,
+        };
+        let _ = fs::write(SHARED_XAML_CFG_PATH, cfg.serialize());
+    }
+
+    fn discover_xaml_shell_pids(primary_taskbar: HWND, include_start_menu: bool) -> Vec<u32> {
+        let mut pids = Vec::new();
+        if !primary_taskbar.is_null() {
+            let mut tray_pid: u32 = 0;
+            // SAFETY: Valid HWND.
+            unsafe {
+                GetWindowThreadProcessId(primary_taskbar, &raw mut tray_pid);
+            }
+            if tray_pid != 0 {
+                pids.push(tray_pid);
+            }
+        }
+
+        // Also scan running processes for `explorer.exe`, `StartMenuExperienceHost.exe`, and `SearchHost.exe`.
+        // SAFETY: Standard Toolhelp32 process enumeration.
+        unsafe {
+            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if !snap.is_null() && snap != (-1isize as *mut c_void) {
+                let mut entry: PROCESSENTRY32W = MaybeUninit::zeroed().assume_init();
+                entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
+                if Process32FirstW(snap, &raw mut entry) != 0 {
+                    loop {
+                        let nul_pos = entry
+                            .szExeFile
+                            .iter()
+                            .position(|&c| c == 0)
+                            .unwrap_or(entry.szExeFile.len());
+                        let name = String::from_utf16_lossy(&entry.szExeFile[..nul_pos]);
+                        let is_target = name.eq_ignore_ascii_case("explorer.exe")
+                            || (include_start_menu
+                                && (name.eq_ignore_ascii_case("StartMenuExperienceHost.exe")
+                                    || name.eq_ignore_ascii_case("SearchHost.exe")));
+                        if is_target && entry.th32ProcessID != 0 && !pids.contains(&entry.th32ProcessID)
+                        {
+                            pids.push(entry.th32ProcessID);
+                        }
+                        if Process32NextW(snap, &raw mut entry) == 0 {
+                            break;
+                        }
+                    }
+                }
+                CloseHandle(snap);
+            }
+        }
+        pids
+    }
+
+    fn inject_xaml_tap_into_shell(primary_taskbar: HWND, include_start_menu: bool) -> usize {
+        if !PathBuf::from(PUBLIC_TAP_DLL_PATH).exists() {
+            return 0;
+        }
+        let target_pids = discover_xaml_shell_pids(primary_taskbar, include_start_menu);
+        if target_pids.is_empty() {
+            return 0;
+        }
+
+        let xaml_dll_w = encode_wide("Windows.UI.Xaml.dll");
+        // SAFETY: Loading `Windows.UI.Xaml.dll` from `System32` and resolving `InitializeXamlDiagnosticsEx`.
+        let init_fn: InitializeXamlDiagnosticsExFn = unsafe {
+            let hmod = LoadLibraryExW(
+                xaml_dll_w.as_ptr(),
+                null_mut(),
+                LOAD_LIBRARY_SEARCH_SYSTEM32,
+            );
+            if hmod.is_null() {
+                return 0;
+            }
+            let Some(proc) = GetProcAddress(hmod, c"InitializeXamlDiagnosticsEx".as_ptr().cast())
+            else {
+                return 0;
+            };
+            std::mem::transmute::<
+                unsafe extern "system" fn() -> isize,
+                InitializeXamlDiagnosticsExFn,
+            >(proc)
+        };
+
+        let tap_dll_w = encode_wide(PUBLIC_TAP_DLL_PATH);
+        let cfg_path_w = encode_wide(SHARED_XAML_CFG_PATH);
+        let tap_clsid = GUID {
+            data1: CLSID_LAPPY_XAML_TAP_BYTES.0,
+            data2: CLSID_LAPPY_XAML_TAP_BYTES.1,
+            data3: CLSID_LAPPY_XAML_TAP_BYTES.2,
+            data4: CLSID_LAPPY_XAML_TAP_BYTES.3,
+        };
+
+        let Ok(mut injected) = INJECTED_PIDS.lock() else {
+            return 0;
+        };
+
+        for pid in target_pids {
+            if injected.contains(&pid) {
+                continue;
+            }
+            let mut connected = false;
+            for conn_idx in 1..=10 {
+                let conn_name = encode_wide(&format!("VisualDiagConnection{conn_idx}"));
+                // SAFETY: Calling `InitializeXamlDiagnosticsEx` with valid wide strings and CLSID.
+                let hr = unsafe {
+                    init_fn(
+                        conn_name.as_ptr(),
+                        pid,
+                        xaml_dll_w.as_ptr(),
+                        tap_dll_w.as_ptr(),
+                        tap_clsid,
+                        cfg_path_w.as_ptr(),
+                    )
+                };
+                if hr >= 0 {
+                    connected = true;
+                    break;
+                }
+            }
+            if connected {
+                injected.push(pid);
+            }
+        }
+        injected.len()
+    }
 
     /// Null-terminated UTF-16 class name for primary taskbar (`Shell_TrayWnd`).
     const SHELL_TRAY_WND: &[u16] = &[
@@ -472,6 +691,12 @@ mod win32_imp {
             return Err("No Windows taskbar handle (Shell_TrayWnd) found".to_owned());
         }
 
+        // 1. Write live XAML configuration (`C:\Users\Public\LappyTools\lappy_xaml.cfg`)
+        // and inject `lappy_xaml_tap.dll` into `explorer.exe` and `StartMenuExperienceHost.exe`
+        // via `InitializeXamlDiagnosticsEx` so the XAML visual tree updates in-place.
+        stage_tap_dll_and_write_config(spec);
+        let xaml_hooked = inject_xaml_tap_into_shell(hwnds[0], spec.style_start_menu);
+
         let set_wca = resolve_set_window_composition_attribute()?;
         let mut applied_count = 0usize;
 
@@ -570,8 +795,8 @@ mod win32_imp {
             simulated: false,
             abgr_color: policy.gradient_color,
             summary: format!(
-                "Applied {:?} (ABGR 0x{:08X}) to {} shell surface(s)",
-                spec.accent_state, policy.gradient_color, applied_count
+                "Live XAML ({} proc) + DWM {:?} applied to {} shell window(s)",
+                xaml_hooked, spec.accent_state, applied_count
             ),
         })
     }
@@ -757,6 +982,10 @@ mod tests {
         let spec = Win32TaskbarSpec {
             accent_state: AccentState::EnableAcrylicBlurBehind,
             tint: RgbaColor::new(16, 32, 48, 160),
+            highlight: RgbaColor::new(6, 182, 212, 255),
+            frost_pct: 68,
+            xaml_mode: 4,
+            show_border: true,
             corner_preference: DwmCornerPreference::from_radius_pt(14.0),
             corner_radius_pt: 14.0,
             floating_margin_pt: 6.0,

@@ -4,21 +4,23 @@ This document specifies the technical behavior, Win32/DWM protocol, visual param
 
 ---
 
-## 1. Hybrid Customization Model
+## 1. Native In-Process XAML Visual Tree + DWM Architecture (No Fake Overlays)
 
-The Taskbar Customizer operates in a **Hybrid** architecture combining two complementary layers:
+On Windows 11 24H2 (`Build 26200`), `Shell_TrayWnd` hosts a XAML Island (`Taskbar.View.dll` inside `explorer.exe`) whose `Rectangle#BackgroundFill` paints an opaque/Mica brush over the HWND, while the Start Menu (`StartMenuExperienceHost.exe`) is an AppContainer XAML process whose background is controlled by `Border#AcrylicBorder` and `Border#AcrylicOverlay`. Calling external `SetWindowCompositionAttribute` alone is hidden by these internal XAML brushes.
 
-1. **Native Windows Taskbar Layer (`lappy-win32`)**:
-   - Directly styles Windows Explorer's native taskbar windows (`Shell_TrayWnd` on the primary display and `Shell_SecondaryTrayWnd` on secondary displays).
-   - Preserves native Windows taskbar behaviors (pinned apps, system tray, notification center, jump lists, Win+number shortcuts) while replacing the DWM composition backdrop, tint, border, and corner rounding.
-2. **Rune GPU Overlay Layer (`apps/lappy-taskbar`)**:
-   - Supplements or replaces regions of the desktop edge with a 120 Hz GPU-rendered Rune bar (`OverlayBarMode`: `Off`, `TopPill`, `BottomDock`, `CompactHud`).
-   - Uses Rune's dual-filter kawase pyramid `El::backdrop_blur(sigma)`, OKLCH color interpolation, and analytic springs (`Spring::new(duration, bounce)`).
-   - **Live System Widgets (`rune::LiveText` & `rune::Live`)**:
-     - `active_window`: Foreground window title sampled via Win32 `GetForegroundWindow` + `GetWindowTextW`, rendered with `.truncate_fade()`.
-     - `cpu_ram_short` / `cpu_ram_detailed`: Real-time delta CPU load (`GetSystemTimes`) and physical RAM usage (`GlobalMemoryStatusEx`) with tabular numerals (`'tnum' 1`).
-     - `cpu_bar_rect` / `ram_bar_rect`: Spring-smoothed (`Spring::new(0.24, 0.0)`) `Live<[f32; 4]>` progress bars that animate without view rebuilds.
-     - `clock_hm` / `clock_hms`: Local wall-clock time (`GetLocalTime`) bound via `LiveText`.
+**LappyTools** modifies the native Windows 11 Taskbar and Start Menu **directly in-place** (with no floating overlay window) by combining two layers:
+
+1. **In-Process XAML Diagnostics Hook (`crates/lappy-xaml-tap` $\rightarrow$ `lappy_xaml_tap.dll`)**:
+   - Stage path: `C:\Users\Public\LappyTools\lappy_xaml_tap.dll` (with `ALL APPLICATION PACKAGES` `*S-1-15-2-1:(OI)(CI)(RX)` read/execute ACLs so both `explorer.exe` and AppContainer `StartMenuExperienceHost.exe` / `SearchHost.exe` can load it).
+   - Injected via `InitializeXamlDiagnosticsEx` exported by `Windows.UI.Xaml.dll`.
+   - Implements `IClassFactory`, `IObjectWithSite`, and `IVisualTreeServiceCallback2` (`IVisualTreeService2`).
+   - Directly styles:
+     - **Windows 11 Taskbar (`explorer.exe`)**: `Rectangle#BackgroundFill` (`Fill`, `Opacity`, `RadiusX`, `RadiusY`, `Margin`, `Stroke`, `StrokeThickness`) and `Rectangle#BackgroundStroke` (`Opacity = 0.0`).
+     - **Windows 11 Start Menu (`StartMenuExperienceHost.exe` / `SearchHost.exe`)**: `Border#AcrylicBorder`, `Border#AppBorder`, `Border#TaskbarSearchBackground` (`Background` `AcrylicBrush` `TintColor`/`TintOpacity`/`TintLuminosityOpacity`, `CornerRadius`, `BorderBrush`, `BorderThickness`), `Border#AcrylicOverlay` (`Opacity = 0.0`), and `Grid#PageRoot` / `Grid#MainMenu`.
+   - Polls `C:\Users\Public\LappyTools\lappy_xaml.cfg` on a 150 ms UI-thread timer (`SetTimer`) so slider and preset adjustments in LappyTools Studio update the live Windows 11 Taskbar and Start Menu immediately.
+2. **Hardware DWM Composition & Window Region Layer (`crates/lappy-win32`)**:
+   - Applies `SetWindowCompositionAttribute` (`ACCENT_ENABLE_BLURBEHIND`, `ACCENT_ENABLE_ACRYLICBLURBEHIND`, `ACCENT_ENABLE_TRANSPARENTGRADIENT`) to `Shell_TrayWnd` and `Shell_SecondaryTrayWnd` so hardware DWM blur/refraction shines directly through the translucent XAML `Rectangle#BackgroundFill`.
+   - Applies DPI-aware `CreateRoundRectRgn` + `SetWindowRgn` for rounded floating dock geometry.
 
 ---
 

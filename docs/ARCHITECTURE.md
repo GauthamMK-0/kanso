@@ -33,9 +33,10 @@ flowchart LR
         MOD_WP["crates/lappy-wallpaper (Shaders, GIF, MP4, Transitions)"]
     end
 
-    subgraph Foundation["Core Framework (crates/)"]
+    subgraph Foundation["Core Framework & Native Shell Hooks (crates/)"]
         CORE["crates/lappy-core (CustomizerModule, LiquidGlassConfig)"]
-        WIN["crates/lappy-win32 (WCA/DWM, SetWindowRgn, SPI_SETDESKWALLPAPER)"]
+        WIN["crates/lappy-win32 (InitializeXamlDiagnosticsEx, WCA/DWM, SetWindowRgn)"]
+        TAP["crates/lappy-xaml-tap (In-Process IVisualTreeService2 XAML Hook DLL)"]
     end
 
     MAIN --> STATE
@@ -45,6 +46,7 @@ flowchart LR
     STATE --> MOD_WP
     MOD_TB --> CORE
     MOD_TB --> WIN
+    WIN --> TAP
     MOD_WP --> CORE
     MOD_WP --> WIN
 ```

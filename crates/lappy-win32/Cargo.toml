@@ -7,6 +7,7 @@ description = "Safe Win32 and DWM taskbar composition backend for LappyTools"
 
 [dependencies]
 lappy-core.workspace = true
+lappy-xaml-tap.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-sys.workspace = true

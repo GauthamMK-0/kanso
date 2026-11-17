@@ -15,8 +15,9 @@ LappyTools/
 │   └── wallpapers/            # Bundled looping MP4 (cyber-neon-loop.mp4) & GIF (synthwave-pulse.gif)
 ├── crates/
 │   ├── lappy-core/            # CustomizerModule trait, RgbaColor, ThemeAccent & LiquidGlassConfig
-│   ├── lappy-win32/           # Win32 Taskbar & Start Menu WCA/DWM, SetWindowRgn & SPI_SETDESKWALLPAPER
-│   ├── lappy-taskbar/         # Taskbar & Start Menu Liquid Glass engine, presets & overlay model
+│   ├── lappy-xaml-tap/        # In-process XAML Diagnostics TAP DLL (lappy_xaml_tap.dll) for explorer.exe & StartMenuExperienceHost.exe
+│   ├── lappy-win32/           # InitializeXamlDiagnosticsEx injector, WCA/DWM, SetWindowRgn & SPI_SETDESKWALLPAPER
+│   ├── lappy-taskbar/         # Taskbar & Start Menu Liquid Glass engine & presets
 │   └── lappy-wallpaper/       # Linux-style Wallpaper Switcher (Shaders, GIF, MP4, Images & Transitions)
 ├── apps/
 │   └── lappy-taskbar/         # Modular Rune Studio app:
@@ -35,9 +36,10 @@ LappyTools/
 
 ## Key Capabilities
 
-### 1. Optical **Liquid Glass** for Start Menu & Taskbar (`rune-fx` + Win32/DWM)
-- **Thin-Surface Optical Lens (`Fx::lens`)**: Superellipse bevel refraction (`n = 1.5`), chromatic RGB dispersion along high-curvature edges, sky fresnel specular rim highlights, and dual-filter pyramid frost blur with compressive sRGB saturation lift.
-- **Native Windows 11 Start Menu & Taskbar Hooks**: Applies `SetWindowCompositionAttribute`, `DwmSetWindowAttribute` (`DWMWA_SYSTEMBACKDROP_TYPE`, `DWMWA_WINDOW_CORNER_PREFERENCE`, `DWMWA_BORDER_COLOR`), and DPI-aware `CreateRoundRectRgn` / `SetWindowRgn` across `Shell_TrayWnd`, `Shell_SecondaryTrayWnd`, and `StartMenuExperienceHost` (`Windows.UI.Core.CoreWindow`).
+### 1. Native In-Process **Liquid Glass** for Windows 11 Taskbar & Start Menu (`lappy-xaml-tap` + `lappy-win32` + `rune-fx`)
+- **Direct XAML Visual Tree Styling (`InitializeXamlDiagnosticsEx` + `IVisualTreeService2`)**: Rather than drawing a fake floating overlay bar, `lappy-win32` injects [`lappy_xaml_tap.dll`](crates/lappy-xaml-tap/src/lib.rs) directly into `explorer.exe` (`Taskbar.View.dll`) and `StartMenuExperienceHost.exe` / `SearchHost.exe` (`StartDocked`). It hooks `Rectangle#BackgroundFill`, `Rectangle#BackgroundStroke`, `Border#AcrylicBorder`, `Border#AcrylicOverlay`, and `Border#AppBorder` on the target XAML UI thread to apply real translucent glass fills, specular Fresnel borders (`Stroke` / `BorderBrush`), rounded pill geometry (`RadiusX` / `RadiusY` / `CornerRadius`), and floating margins (`Margin`).
+- **Hardware DWM Backdrop & Region Clipping**: Combines in-process XAML styling with `SetWindowCompositionAttribute` (`ACCENT_ENABLE_BLURBEHIND`, `ACCENT_ENABLE_ACRYLICBLURBEHIND`, `ACCENT_ENABLE_TRANSPARENTGRADIENT`), `DwmSetWindowAttribute` (`DWMWA_SYSTEMBACKDROP_TYPE`, `DWMWA_WINDOW_CORNER_PREFERENCE`, `DWMWA_BORDER_COLOR`), and DPI-aware `CreateRoundRectRgn` / `SetWindowRgn` across `Shell_TrayWnd` and `Shell_SecondaryTrayWnd`.
+- **Thin-Surface Optical Lens Preview (`Fx::lens`)**: Interactive Studio stage previews superellipse bevel refraction (`n = 1.5`), chromatic RGB dispersion, sky Fresnel rim highlights, and dual-filter pyramid frost blur over your live wallpaper.
 
 ### 2. Linux-Style Wallpaper Switcher & Live Wallpapers (`lappy-wallpaper`)
 - **4 Media & Procedural Sources**:

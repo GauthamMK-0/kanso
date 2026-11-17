@@ -964,7 +964,7 @@ fn tab_taskbar_view(s: &AppState, p: Paint) -> El {
         .child(section_card(
             p,
             "sec-backdrop",
-            "Taskbar Composition & Hybrid Overlay",
+            "Native Windows 11 Taskbar & Start Menu Composition (XAML Visual Tree)",
             [
                 setting_row(
                     p,
@@ -976,11 +976,11 @@ fn tab_taskbar_view(s: &AppState, p: Paint) -> El {
                 ),
                 setting_row(
                     p,
-                    "row-overlay",
-                    "Rune GPU Overlay Bar",
-                    Some("Secondary 120Hz desktop bar"),
+                    "row-xaml-hook",
+                    "In-Process XAML Diagnostics Hook",
+                    Some("Directly styles explorer.exe & StartMenuExperienceHost.exe (no overlay)"),
                     None,
-                    overlay_segmented(p, cfg.overlay_mode),
+                    xaml_hook_controls(p, cfg.glass.style_start_menu),
                 ),
                 setting_row(
                     p,
@@ -1980,63 +1980,70 @@ fn backdrop_segmented(p: Paint, current: BackdropKind) -> El {
         .child(segs)
 }
 
-fn overlay_segmented(p: Paint, current: OverlayBarMode) -> El {
-    let (w, h, pad) = (284.0, 28.0, 2.0);
-    let count = OverlayBarMode::ALL.len() as f32;
-    let seg = (w - 2.0 * pad) / count;
-    let idx = OverlayBarMode::ALL
-        .iter()
-        .position(|m| *m == current)
-        .unwrap_or(0);
-    let mut segs = row().key("segments");
-    for (i, mode) in OverlayBarMode::ALL.into_iter().enumerate() {
-        let selected = i == idx;
-        let name = mode.label();
-        segs = segs.child(
-            el().key(name)
-                .role("segment")
-                .label(name)
-                .checked(selected)
-                .focusable(true)
-                .size(seg, h - 2.0 * pad)
-                .center()
-                .radius(radius::SM)
-                .hover(if selected {
-                    Color::TRANSPARENT
+fn xaml_hook_controls(p: Paint, style_start_menu: bool) -> El {
+    row()
+        .key("xaml-hook-controls")
+        .gap(8.0)
+        .center_y()
+        .child(
+            el()
+                .key("btn-toggle-start-target")
+                .role("button")
+                .label(if style_start_menu {
+                    "Target: Taskbar + Start Menu"
                 } else {
-                    p.t.hover
+                    "Target: Taskbar Only"
                 })
-                .on_press(move |s: &mut AppState| {
-                    s.taskbar.config.overlay_mode = mode;
-                    s.taskbar.mark_custom_edit();
-                    s.sync_overlay();
+                .focusable(true)
+                .px(10.0)
+                .h(26.0)
+                .radius(radius::SM)
+                .fill(p.accent.alpha(if style_start_menu { 0.22 } else { 0.10 }))
+                .border(p.hair, p.accent.alpha(0.6))
+                .hover(p.t.hover)
+                .press_scale(0.97)
+                .center()
+                .on_press(|s: &mut AppState| {
+                    s.taskbar.config.glass.style_start_menu =
+                        !s.taskbar.config.glass.style_start_menu;
+                    s.trigger_apply_if_auto();
                 })
                 .child(
-                    text(name)
-                        .font(TextStyle::new(10.5, if selected { 600.0 } else { 450.0 }))
-                        .color(if selected { p.t.text } else { p.t.text_secondary })
+                    text(if style_start_menu {
+                        "Target: Taskbar + Start Menu"
+                    } else {
+                        "Target: Taskbar Only"
+                    })
+                    .font(TextStyle::new(10.5, 600.0))
+                    .color(p.t.text)
+                    .a11y_hidden(),
+                ),
+        )
+        .child(
+            el()
+                .key("btn-reinject-xaml")
+                .role("button")
+                .label("Re-inject XAML Hook")
+                .focusable(true)
+                .px(10.0)
+                .h(26.0)
+                .radius(radius::SM)
+                .fill(p.t.control_track)
+                .border(p.hair, p.t.card_border)
+                .hover(p.t.hover)
+                .press_scale(0.97)
+                .center()
+                .on_press(|s: &mut AppState| {
+                    lappy_win32::force_reinject_xaml_hooks();
+                    s.apply_all();
+                })
+                .child(
+                    text("Re-inject XAML Hook")
+                        .font(TextStyle::new(10.5, 600.0))
+                        .color(p.accent)
                         .a11y_hidden(),
                 ),
-        );
-    }
-    el().key("overlay-segmented")
-        .role("segmented")
-        .size(w, h)
-        .padding(pad)
-        .radius(radius::MD)
-        .fill(p.t.control_track)
-        .motion(motion::SNAPPY)
-        .child(
-            el().key("indicator")
-                .size(seg, h - 2.0 * pad)
-                .absolute(pad + idx as f32 * seg, pad)
-                .radius(radius::SM)
-                .fill(p.t.indicator)
-                .shadow(1.0, 3.0, p.t.shadow)
-                .lead(motion::LEAD, motion::DEFAULT)
-                .a11y_hidden(),
         )
-        .child(segs)
 }
 
 fn transition_segmented(p: Paint, current: TransitionStyle) -> El {
