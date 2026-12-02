@@ -1,52 +1,48 @@
 # LappyTools Architecture
 
-**LappyTools** is a modular Windows UI & shell customization framework written in Rust and powered by [**Rune** (`anomalyco/rune`)](https://github.com/anomalyco/rune) and **`rune-fx`**.
+**LappyTools** is scoped down to a fast, modular, Seelen-UI-inspired **Windows 11 Replacement Taskbar** written in Rust and powered by [**Rune** (`anomalyco/rune`)](https://github.com/anomalyco/rune).
 
 ---
 
-## 1. Design Principles
-
-1. **Spatial Clarity & Modularity (Dieter Rams / Apple HIG / Fluent 2)**:
-   - **Left Navigation Rail (`224 pt`)**: Persistent module switcher (`Taskbar & Dock`, `Start Menu & Glass`, `Wallpaper Switcher`, `Background Service`), appearance mode, and live daemon telemetry dock.
-   - **Interactive Live Desktop Stage (`236 pt`)**: Real-time composite preview showing the active live wallpaper (`.mp4`, `.gif`, `rune-fx` shader, or HD image) with smooth `El::dissolve()` transitions underneath the refractive **Liquid Glass Start Menu**, **Taskbar**, and **Overlay Bar**.
-   - **Contextual Tab Inspector**: Focused, uncluttered controls for the selected module.
-2. **True Optical Materials (`LappyCompositor` + `rune-fx`)**:
-   - Uses `El::effect(mark).effect_backdrop(true)` and `Renderer::draw_with_backdrop` to execute `rune_fx::Fx::lens(LensParams)` (superellipse Snell's-law refraction, chromatic dispersion, sky fresnel rim, and dual-filter pyramid frost) and 120 Hz procedural wallpaper shaders.
-3. **Background Daemon & Zero-Cost Idle**:
-   - Uses `rune::single_instance("com.lappytools.studio")` and `App::keep_running()` so closing the window keeps the lightweight background service alive, while resting windows consume 0% GPU.
-
----
-
-## 2. Crate Graph & Responsibilities
+## Workspace Structure
 
 ```mermaid
 flowchart LR
-    subgraph Apps["apps/lappy-taskbar (Modular Studio & Daemon)"]
-        MAIN["main.rs (Daemon, GIF Streamer, Enforcer)"]
-        STATE["state.rs (AppState, MediaWallpaperRuntime)"]
-        COMP["compositor.rs (LappyCompositor + rune-fx)"]
-        UI["ui.rs (Rail + Stage + 4 Module Tabs)"]
+    subgraph App["apps/lappy-taskbar (Rune Replacement Taskbar + Settings + Poller)"]
+        MAIN["main.rs (CLI --restore/--settings, Tray, 250ms Poller)"]
+        STATE["state.rs (BarOverlayState, SettingsState, LiveTelemetry)"]
+        BAR["bar_ui.rs (OverlayInput::Regions Bar + Static Preview Strip)"]
+        SET["settings_ui.rs (Layout, Theme, Geometry & Shell Toggles)"]
     end
 
-    subgraph Modules["Pluggable Customizer Modules (crates/)"]
-        MOD_TB["crates/lappy-taskbar (Taskbar & Start Menu Glass)"]
-        MOD_WP["crates/lappy-wallpaper (Shaders, GIF, MP4, Transitions)"]
+    subgraph Domain["crates/lappy-taskbar"]
+        TB["BarLayout, BarTheme, ReplacementTaskbarConfig, merge_taskbar_entries()"]
     end
 
-    subgraph Foundation["Core Framework & Native Shell Hooks (crates/)"]
-        CORE["crates/lappy-core (CustomizerModule, LiquidGlassConfig)"]
-        WIN["crates/lappy-win32 (InitializeXamlDiagnosticsEx, WCA/DWM, SetWindowRgn)"]
-        TAP["crates/lappy-xaml-tap (In-Process IVisualTreeService2 XAML Hook DLL)"]
+    subgraph Win32["crates/lappy-win32 (Zero Registry)"]
+        SHELL["shell.rs (ShowWindow SW_HIDE/SW_SHOW, SPI_SETWORKAREA SPIF_SENDCHANGE)"]
+        WINS["windows.rs (EnumWindows, DWMWA_CLOAKED, .lnk Discovery, HICON -> RGBA)"]
+        ACT["actions.rs (SetForegroundWindow, ShellExecuteW, SendInput Chords)"]
+        TEL["telemetry.rs (GetSystemTimes, GlobalMemoryStatusEx, GetSystemPowerStatus)"]
     end
+
+    CORE["crates/lappy-core (RgbaColor, ThemeAccent, CustomizerModule)"]
 
     MAIN --> STATE
-    MAIN --> COMP
-    MAIN --> UI
-    STATE --> MOD_TB
-    STATE --> MOD_WP
-    MOD_TB --> CORE
-    MOD_TB --> WIN
-    WIN --> TAP
-    MOD_WP --> CORE
-    MOD_WP --> WIN
+    MAIN --> BAR
+    MAIN --> SET
+    BAR --> TB
+    BAR --> Win32
+    SET --> TB
+    SET --> Win32
+    TB --> CORE
+    TB --> Win32
 ```
+
+---
+
+## Core Design Principles
+
+1. **Zero Persistent OS Mutations**: No registry keys (`StuckRects3`, startup entries, or `SPIF_UPDATEINIFILE`) are ever written. All desktop work-area reservations and taskbar hide states live strictly in memory.
+2. **Event-Driven Updates & Zero-Rebuild Telemetry**: Window list updates are pushed to `OverlayHandle` only when the entry signature changes; clock, date, battery, CPU, and RAM stream through `rune::LiveText` with zero layout rebuilds.
+3. **True Click-Through Overlay Regions**: The full-width transparent overlay canvas uses `OverlayInput::Regions`, marking only visible islands/bars with `.hit()` so desktop icons and underlying windows receive normal clicks in gaps.

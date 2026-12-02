@@ -1398,11 +1398,11 @@ dependencies = [
 
 [[package]]
 name = "lappy-core"
-version = "0.2.0"
+version = "0.3.0"
 
 [[package]]
 name = "lappy-taskbar"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "lappy-core",
  "lappy-win32",
@@ -1410,39 +1410,17 @@ dependencies = [
 
 [[package]]
 name = "lappy-taskbar-app"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "lappy-core",
  "lappy-taskbar",
- "lappy-wallpaper",
  "lappy-win32",
  "rune",
- "rune-fx",
- "wgpu",
-]
-
-[[package]]
-name = "lappy-wallpaper"
-version = "0.2.0"
-dependencies = [
- "gif",
- "image",
- "lappy-core",
- "lappy-win32",
 ]
 
 [[package]]
 name = "lappy-win32"
-version = "0.2.0"
-dependencies = [
- "lappy-core",
- "lappy-xaml-tap",
- "windows-sys 0.59.0",
-]
-
-[[package]]
-name = "lappy-xaml-tap"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "windows-sys 0.59.0",
 ]
@@ -2674,17 +2652,6 @@ dependencies = [
  "xkbcommon",
  "zbus 6.3.0",
  "zeroize",
-]
-
-[[package]]
-name = "rune-fx"
-version = "0.0.1"
-source = "git+https://github.com/anomalyco/rune?rev=3d037b49e459cd45d9438a46d50be3b20d53542a#3d037b49e459cd45d9438a46d50be3b20d53542a"
-dependencies = [
- "bytemuck",
- "rune-motion",
- "rune-staging",
- "wgpu",
 ]
 
 [[package]]

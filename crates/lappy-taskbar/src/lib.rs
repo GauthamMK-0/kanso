@@ -1,492 +1,455 @@
-//! Hybrid Windows Taskbar & Start Menu Customizer module for **LappyTools**.
+//! Seelen-UI-inspired Windows 11 Replacement Taskbar domain model for **LappyTools**.
 //!
-//! Combines native Win32/DWM taskbar and Start Menu styling (`Shell_TrayWnd`,
-//! `Shell_SecondaryTrayWnd`, `Windows.UI.Core.CoreWindow`) with **Liquid Glass**
-//! (`rune_fx::LensParams`) and Rune GPU overlay bar configuration.
+//! Defines layout modes ([`BarLayout`]: Split Islands, Floating Dock, Full Bar),
+//! themes ([`BarTheme`]), positioning ([`BarPosition`]), configuration
+//! ([`ReplacementTaskbarConfig`]), and live pinned + running window merging
+//! ([`merge_taskbar_entries`]).
 
-use lappy_core::{
-    ACCENT_PALETTE, ApplyReport, CustomizerModule, LiquidGlassConfig, RgbaColor, ThemeAccent,
-    accent_by_index,
-};
-use lappy_win32::{
-    AccentState, DWMWA_COLOR_DEFAULT, DWMWA_COLOR_NONE, DwmCornerPreference, TaskbarBackendMode,
-    Win32TaskbarSpec, apply_taskbar_spec,
-};
+use lappy_core::RgbaColor;
+use lappy_win32::{DesktopWindow, PinnedShortcut};
 
-/// Composition backdrop mode for the Windows Taskbar, Start Menu, and Rune surfaces.
+/// Visual structure of the replacement taskbar.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum BackdropKind {
-    /// Stock Windows Explorer taskbar (`ACCENT_DISABLED`).
-    Native,
-    /// Full transparent taskbar (`ACCENT_ENABLE_TRANSPARENTGRADIENT`).
-    Clear,
-    /// Classic DWM Aero Gaussian blur (`ACCENT_ENABLE_BLURBEHIND`).
-    Blur,
-    /// Frosted Acrylic blur with noise & tint (`ACCENT_ENABLE_ACRYLICBLURBEHIND`).
-    Acrylic,
-    /// Optical **Liquid Glass** (superellipse bevel refraction, chromatic dispersion & frosted pyramid blur).
+pub enum BarLayout {
+    /// Signature Seelen-style 3-island layout: Start/Search left pill, centered App Dock, right System/Clock pill.
     #[default]
-    LiquidGlass,
-    /// Opaque solid fill (`ACCENT_ENABLE_GRADIENT`).
-    Solid,
+    SplitIslands,
+    /// Single centered floating dock pill containing Start, Apps, System telemetry & Clock.
+    FloatingDock,
+    /// Sleek edge-to-edge full-width taskbar with rounded subtle elevation.
+    FullBar,
 }
 
-impl BackdropKind {
-    /// Ordered list of all backdrop modes for segmented UI controls.
-    pub const ALL: [Self; 6] = [
-        Self::Native,
-        Self::Clear,
-        Self::Blur,
-        Self::Acrylic,
-        Self::LiquidGlass,
-        Self::Solid,
-    ];
+impl BarLayout {
+    pub const ALL: [Self; 3] = [Self::SplitIslands, Self::FloatingDock, Self::FullBar];
 
-    /// Short UI label.
+    #[must_use]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::SplitIslands => "split-islands",
+            Self::FloatingDock => "floating-dock",
+            Self::FullBar => "full-bar",
+        }
+    }
+
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Native => "Native",
-            Self::Clear => "Clear",
-            Self::Blur => "Blur",
-            Self::Acrylic => "Acrylic",
-            Self::LiquidGlass => "Liquid Glass",
-            Self::Solid => "Solid",
-        }
-    }
-
-    /// Descriptive subtitle shown in the Studio inspector.
-    #[must_use]
-    pub const fn subtitle(self) -> &'static str {
-        match self {
-            Self::Native => "Stock Windows DWM backdrop",
-            Self::Clear => "Crystal-clear transparent surface",
-            Self::Blur => "DWM Aero Gaussian glass blur",
-            Self::Acrylic => "Frosted Acrylic blur with tint",
-            Self::LiquidGlass => "Optical bevel refraction, dispersion & frost",
-            Self::Solid => "Opaque high-contrast surface",
-        }
-    }
-
-    /// Maps to the underlying Win32 `ACCENT_STATE`.
-    #[must_use]
-    pub const fn to_accent_state(self) -> AccentState {
-        match self {
-            Self::Native => AccentState::Disabled,
-            Self::Clear => AccentState::EnableTransparentGradient,
-            Self::Blur => AccentState::EnableBlurBehind,
-            Self::Acrylic | Self::LiquidGlass => AccentState::EnableAcrylicBlurBehind,
-            Self::Solid => AccentState::EnableGradient,
-        }
-    }
-
-    /// Effective Gaussian blur sigma (in points) for Rune's `El::backdrop_blur` preview & overlay.
-    #[must_use]
-    pub fn effective_blur_sigma(self, configured_sigma: f32) -> f32 {
-        match self {
-            Self::Native => 6.0,
-            Self::Clear | Self::Solid => 0.0,
-            Self::Blur => configured_sigma.clamp(2.0, 24.0),
-            Self::Acrylic | Self::LiquidGlass => configured_sigma.clamp(4.0, 32.0),
+            Self::SplitIslands => "Split Islands",
+            Self::FloatingDock => "Floating Dock",
+            Self::FullBar => "Full Bar",
         }
     }
 }
 
-/// Hybrid Rune GPU overlay bar mode.
+/// Screen edge where the replacement taskbar sits.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum OverlayBarMode {
-    /// Only style the native Windows taskbar; no secondary Rune overlay bar.
+pub enum BarPosition {
     #[default]
-    Off,
-    /// Floating frosted status pill anchored to the top display edge.
-    TopPill,
-    /// Custom Rune dock bar anchored to the bottom edge.
-    BottomDock,
-    /// Compact corner telemetry HUD (workspace + clock + media).
-    CompactHud,
+    Bottom,
+    Top,
 }
 
-impl OverlayBarMode {
+impl BarPosition {
+    pub const ALL: [Self; 2] = [Self::Bottom, Self::Top];
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Bottom => "Bottom",
+            Self::Top => "Top",
+        }
+    }
+}
+
+/// Visual color palette for the replacement taskbar.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BarTheme {
+    #[default]
+    ObsidianGlass,
+    MidnightFrost,
+    EmeraldCarbon,
+    DaylightGlass,
+}
+
+/// Resolved RGBA tokens for a [`BarTheme`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BarThemePalette {
+    pub dark: bool,
+    pub surface: RgbaColor,
+    pub border: RgbaColor,
+    pub chip_bg: RgbaColor,
+    pub active_chip_bg: RgbaColor,
+    pub text: RgbaColor,
+    pub text_muted: RgbaColor,
+    pub accent_hue: f32,
+}
+
+impl BarTheme {
     pub const ALL: [Self; 4] = [
-        Self::Off,
-        Self::TopPill,
-        Self::BottomDock,
-        Self::CompactHud,
+        Self::ObsidianGlass,
+        Self::MidnightFrost,
+        Self::EmeraldCarbon,
+        Self::DaylightGlass,
     ];
 
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Off => "Off",
-            Self::TopPill => "Top Pill",
-            Self::BottomDock => "Dock Bar",
-            Self::CompactHud => "Corner HUD",
+            Self::ObsidianGlass => "Obsidian",
+            Self::MidnightFrost => "Frost Blue",
+            Self::EmeraldCarbon => "Emerald",
+            Self::DaylightGlass => "Daylight",
+        }
+    }
+
+    #[must_use]
+    pub const fn palette(self) -> BarThemePalette {
+        match self {
+            Self::ObsidianGlass => BarThemePalette {
+                dark: true,
+                surface: RgbaColor::new(16, 19, 27, 232),
+                border: RgbaColor::new(255, 255, 255, 42),
+                chip_bg: RgbaColor::new(255, 255, 255, 18),
+                active_chip_bg: RgbaColor::new(56, 189, 248, 52),
+                text: RgbaColor::new(244, 247, 252, 255),
+                text_muted: RgbaColor::new(168, 179, 198, 255),
+                accent_hue: 205.0,
+            },
+            Self::MidnightFrost => BarThemePalette {
+                dark: true,
+                surface: RgbaColor::new(12, 26, 44, 224),
+                border: RgbaColor::new(125, 211, 252, 64),
+                chip_bg: RgbaColor::new(186, 230, 253, 22),
+                active_chip_bg: RgbaColor::new(59, 130, 246, 68),
+                text: RgbaColor::new(240, 248, 255, 255),
+                text_muted: RgbaColor::new(165, 194, 224, 255),
+                accent_hue: 225.0,
+            },
+            Self::EmeraldCarbon => BarThemePalette {
+                dark: true,
+                surface: RgbaColor::new(12, 28, 24, 230),
+                border: RgbaColor::new(110, 231, 183, 56),
+                chip_bg: RgbaColor::new(167, 243, 208, 20),
+                active_chip_bg: RgbaColor::new(16, 185, 129, 64),
+                text: RgbaColor::new(238, 252, 246, 255),
+                text_muted: RgbaColor::new(158, 208, 188, 255),
+                accent_hue: 162.0,
+            },
+            Self::DaylightGlass => BarThemePalette {
+                dark: false,
+                surface: RgbaColor::new(244, 247, 252, 236),
+                border: RgbaColor::new(15, 23, 42, 34),
+                chip_bg: RgbaColor::new(15, 23, 42, 14),
+                active_chip_bg: RgbaColor::new(37, 99, 235, 36),
+                text: RgbaColor::new(18, 24, 38, 255),
+                text_muted: RgbaColor::new(78, 89, 110, 255),
+                accent_hue: 245.0,
+            },
         }
     }
 }
 
-/// Complete declarative state for the Taskbar & Start Menu Customizer.
+/// Headroom above/below the bar inside the Rune overlay canvas so hover tooltip pills never clip.
+pub const TOOLTIP_HEADROOM_PT: f32 = 38.0;
+
+/// Declarative configuration for the Replacement Taskbar.
 #[derive(Clone, Debug, PartialEq)]
-pub struct TaskbarConfig {
-    pub backdrop: BackdropKind,
-    pub accent_index: usize,
-    /// Tint opacity in `0.0..=1.0`.
-    pub tint_opacity: f32,
-    /// Gaussian blur sigma in `0.0..=32.0` points.
-    pub blur_sigma: f32,
-    /// Corner radius in `0.0..=24.0` points.
+pub struct ReplacementTaskbarConfig {
+    pub layout: BarLayout,
+    pub position: BarPosition,
+    pub theme: BarTheme,
+    /// Height of the visible taskbar pills/bar (`44.0..=60.0` pt).
+    pub bar_height: f32,
+    /// Distance from screen edges (`0.0..=16.0` pt; forced to `0.0` in [`BarLayout::FullBar`]).
+    pub margin: f32,
+    /// Corner radius of pills (`8.0..=24.0` pt; clamped to `0.0` in [`BarLayout::FullBar`]).
     pub corner_radius: f32,
-    /// Floating margin around the bar in `0.0..=16.0` points.
-    pub floating_margin: f32,
-    /// Whether to paint the specular top border / DWM border highlight.
-    pub show_border: bool,
-    /// Whether to also style secondary monitor taskbars (`Shell_SecondaryTrayWnd`).
-    pub secondary_monitors: bool,
-    /// Hybrid Rune GPU overlay bar mode.
-    pub overlay_mode: OverlayBarMode,
-    /// Whether changes in the Studio automatically apply to the live Windows taskbar.
-    pub auto_apply: bool,
-    /// Optical Liquid Glass parameters for Start Menu and Taskbar.
-    pub glass: LiquidGlassConfig,
+    /// Whether to hide the native Windows `Shell_TrayWnd` while our replacement taskbar is active.
+    pub hide_native_taskbar: bool,
+    /// Whether to reserve desktop work area (`SPI_SETWORKAREA`) in memory so maximized windows sit cleanly beside the bar.
+    pub reserve_work_area: bool,
+    /// Whether to show live CPU/RAM metrics in the right system cluster.
+    pub show_system_metrics: bool,
+    /// Whether to include pinned Windows shortcuts alongside running apps.
+    pub show_pinned_apps: bool,
+    /// Whether to also hide secondary monitor native taskbars (`Shell_SecondaryTrayWnd`).
+    pub include_secondary_monitors: bool,
 }
 
-impl Default for TaskbarConfig {
+impl Default for ReplacementTaskbarConfig {
     fn default() -> Self {
-        Self::preset_liquid_glass()
-    }
-}
-
-impl TaskbarConfig {
-    /// Flagship **Liquid Glass** preset (optical bevel refraction + Start Menu Liquid Glass).
-    #[must_use]
-    pub const fn preset_liquid_glass() -> Self {
         Self {
-            backdrop: BackdropKind::LiquidGlass,
-            accent_index: 1, // Cyber Cyan
-            tint_opacity: 0.36,
-            blur_sigma: 18.0,
+            layout: BarLayout::SplitIslands,
+            position: BarPosition::Bottom,
+            theme: BarTheme::ObsidianGlass,
+            bar_height: 48.0,
+            margin: 8.0,
             corner_radius: 16.0,
-            floating_margin: 6.0,
-            show_border: true,
-            secondary_monitors: true,
-            overlay_mode: OverlayBarMode::Off,
-            auto_apply: true,
-            glass: LiquidGlassConfig::preset_vision_regular(),
-        }
-    }
-
-    /// **Acrylic Cyber** preset.
-    #[must_use]
-    pub const fn preset_acrylic_cyber() -> Self {
-        Self {
-            backdrop: BackdropKind::Acrylic,
-            accent_index: 1,
-            tint_opacity: 0.58,
-            blur_sigma: 16.0,
-            corner_radius: 14.0,
-            floating_margin: 6.0,
-            show_border: true,
-            secondary_monitors: true,
-            overlay_mode: OverlayBarMode::Off,
-            auto_apply: true,
-            glass: LiquidGlassConfig {
-                enabled: false,
-                ..LiquidGlassConfig::preset_vision_regular()
-            },
-        }
-    }
-
-    /// **Crystal Clear** preset (invisible background, floating icons).
-    #[must_use]
-    pub const fn preset_crystal_clear() -> Self {
-        Self {
-            backdrop: BackdropKind::Clear,
-            accent_index: 0,
-            tint_opacity: 0.06,
-            blur_sigma: 0.0,
-            corner_radius: 0.0,
-            floating_margin: 0.0,
-            show_border: false,
-            secondary_monitors: true,
-            overlay_mode: OverlayBarMode::Off,
-            auto_apply: true,
-            glass: LiquidGlassConfig {
-                enabled: false,
-                show_start_menu_on_stage: false,
-                ..LiquidGlassConfig::preset_vision_regular()
-            },
-        }
-    }
-
-    /// **Crystal Prism Lens** preset (unfrosted high-dispersion Liquid Glass).
-    #[must_use]
-    pub const fn preset_crystal_prism() -> Self {
-        Self {
-            backdrop: BackdropKind::LiquidGlass,
-            accent_index: 2, // Royal Blue
-            tint_opacity: 0.24,
-            blur_sigma: 8.0,
-            corner_radius: 18.0,
-            floating_margin: 8.0,
-            show_border: true,
-            secondary_monitors: true,
-            overlay_mode: OverlayBarMode::Off,
-            auto_apply: true,
-            glass: LiquidGlassConfig::preset_crystal_lens(),
-        }
-    }
-
-    /// **Emerald Float** preset (deep frosted emerald dock with generous margins).
-    #[must_use]
-    pub const fn preset_emerald_float() -> Self {
-        Self {
-            backdrop: BackdropKind::LiquidGlass,
-            accent_index: 3, // Emerald Glass
-            tint_opacity: 0.52,
-            blur_sigma: 20.0,
-            corner_radius: 18.0,
-            floating_margin: 10.0,
-            show_border: true,
-            secondary_monitors: true,
-            overlay_mode: OverlayBarMode::Off,
-            auto_apply: true,
-            glass: LiquidGlassConfig::preset_vision_regular(),
-        }
-    }
-
-    /// **Windows Default** preset (restores stock Windows Explorer taskbar).
-    #[must_use]
-    pub const fn preset_windows_native() -> Self {
-        Self {
-            backdrop: BackdropKind::Native,
-            accent_index: 0,
-            tint_opacity: 0.75,
-            blur_sigma: 6.0,
-            corner_radius: 0.0,
-            floating_margin: 0.0,
-            show_border: true,
-            secondary_monitors: true,
-            overlay_mode: OverlayBarMode::Off,
-            auto_apply: true,
-            glass: LiquidGlassConfig {
-                enabled: false,
-                style_start_menu: false,
-                show_start_menu_on_stage: false,
-                ..LiquidGlassConfig::preset_vision_regular()
-            },
-        }
-    }
-
-    /// Returns the active [`ThemeAccent`].
-    #[must_use]
-    pub const fn accent(&self) -> ThemeAccent {
-        accent_by_index(self.accent_index)
-    }
-
-    /// Computes the RGBA tint color with the current `tint_opacity` applied.
-    #[must_use]
-    pub fn resolved_tint_rgba(&self) -> RgbaColor {
-        let base = self.accent().tint;
-        match self.backdrop {
-            BackdropKind::Native => base.with_alpha(0.75),
-            BackdropKind::Solid => base.with_alpha(1.0),
-            BackdropKind::Clear
-            | BackdropKind::Blur
-            | BackdropKind::Acrylic
-            | BackdropKind::LiquidGlass => base.with_alpha(self.tint_opacity),
-        }
-    }
-
-    /// Converts this high-level configuration into a low-level [`Win32TaskbarSpec`].
-    #[must_use]
-    pub fn to_win32_spec(&self) -> Win32TaskbarSpec {
-        let tint = self.resolved_tint_rgba();
-        let border_colorref = if self.backdrop == BackdropKind::Native {
-            DWMWA_COLOR_DEFAULT
-        } else if self.show_border {
-            self.accent().highlight.to_colorref()
-        } else {
-            DWMWA_COLOR_NONE
-        };
-
-        let corner_preference = if self.backdrop == BackdropKind::Native {
-            DwmCornerPreference::Default
-        } else {
-            DwmCornerPreference::from_radius_pt(self.corner_radius)
-        };
-
-        let is_liquid = self.backdrop == BackdropKind::LiquidGlass || self.glass.enabled;
-        let accent_state = if is_liquid && self.glass.frost < 0.35 {
-            AccentState::EnableBlurBehind
-        } else {
-            self.backdrop.to_accent_state()
-        };
-
-        let xaml_mode = match self.backdrop {
-            BackdropKind::Native => 0,
-            BackdropKind::Clear => 1,
-            BackdropKind::Blur => 2,
-            BackdropKind::Acrylic => 3,
-            BackdropKind::LiquidGlass => 4,
-            BackdropKind::Solid => 5,
-        };
-
-        Win32TaskbarSpec {
-            accent_state,
-            tint,
-            highlight: self.accent().highlight,
-            frost_pct: (self.glass.frost * 100.0).round().clamp(0.0, 100.0) as u32,
-            xaml_mode,
-            show_border: self.show_border,
-            corner_preference,
-            corner_radius_pt: self.corner_radius,
-            floating_margin_pt: self.floating_margin,
-            border_colorref,
-            include_secondary_monitors: self.secondary_monitors,
-            style_start_menu: self.glass.style_start_menu,
-            liquid_glass_mode: is_liquid,
+            hide_native_taskbar: true,
+            reserve_work_area: true,
+            show_system_metrics: true,
+            show_pinned_apps: true,
+            include_secondary_monitors: false,
         }
     }
 }
 
-/// Named preset descriptor for the Studio preset gallery.
-#[derive(Clone, Copy, Debug)]
-pub struct TaskbarPreset {
-    pub id: &'static str,
-    pub name: &'static str,
-    pub tag: &'static str,
-    pub build: fn() -> TaskbarConfig,
-}
-
-/// The 6 built-in Taskbar & Start Menu Customizer presets.
-pub const PRESETS: [TaskbarPreset; 6] = [
-    TaskbarPreset {
-        id: "liquid-glass",
-        name: "Liquid Glass",
-        tag: "Refractive lens + Start Menu",
-        build: TaskbarConfig::preset_liquid_glass,
-    },
-    TaskbarPreset {
-        id: "crystal-clear",
-        name: "Crystal Clear",
-        tag: "Zero-tint transparent",
-        build: TaskbarConfig::preset_crystal_clear,
-    },
-    TaskbarPreset {
-        id: "crystal-prism",
-        name: "Crystal Prism",
-        tag: "High-dispersion clear glass",
-        build: TaskbarConfig::preset_crystal_prism,
-    },
-    TaskbarPreset {
-        id: "emerald-dock",
-        name: "Emerald Float",
-        tag: "Rounded 18pt glass dock",
-        build: TaskbarConfig::preset_emerald_float,
-    },
-    TaskbarPreset {
-        id: "acrylic-cyber",
-        name: "Acrylic Cyber",
-        tag: "Frosted 14pt native bar",
-        build: TaskbarConfig::preset_acrylic_cyber,
-    },
-    TaskbarPreset {
-        id: "windows-native",
-        name: "Windows Default",
-        tag: "Stock Explorer DWM",
-        build: TaskbarConfig::preset_windows_native,
-    },
-];
-
-/// Stateful Taskbar & Start Menu Customizer module implementing [`CustomizerModule`].
-pub struct TaskbarModule {
-    pub config: TaskbarConfig,
-    pub active_preset_id: Option<&'static str>,
-    pub backend_mode: TaskbarBackendMode,
-    pub apply_count: usize,
-    last_report: Option<ApplyReport>,
-}
-
-impl Default for TaskbarModule {
-    fn default() -> Self {
-        Self::new(TaskbarBackendMode::Simulated)
-    }
-}
-
-impl TaskbarModule {
-    /// Creates a new [`TaskbarModule`] with the specified backend mode.
+impl ReplacementTaskbarConfig {
     #[must_use]
-    pub fn new(backend_mode: TaskbarBackendMode) -> Self {
-        Self {
-            config: TaskbarConfig::default(),
-            active_preset_id: Some(PRESETS[0].id),
-            backend_mode,
-            apply_count: 0,
-            last_report: None,
+    pub fn effective_margin(&self) -> f32 {
+        match self.layout {
+            BarLayout::FullBar => 0.0,
+            BarLayout::SplitIslands | BarLayout::FloatingDock => self.margin.clamp(0.0, 16.0),
         }
     }
 
-    /// Selects one of the built-in presets by index (`0..PRESETS.len()`).
-    pub fn select_preset(&mut self, index: usize) {
-        if let Some(preset) = PRESETS.get(index) {
-            let preserve_auto = self.config.auto_apply;
-            self.config = (preset.build)();
-            self.config.auto_apply = preserve_auto;
-            self.config.glass.enabled = self.config.backdrop == BackdropKind::LiquidGlass;
-            self.active_preset_id = Some(preset.id);
-            if self.backend_mode == TaskbarBackendMode::Simulated {
-                let spec = self.config.to_win32_spec();
-                self.last_report = apply_taskbar_spec(&spec, TaskbarBackendMode::Simulated).ok();
+    #[must_use]
+    pub fn effective_radius(&self) -> f32 {
+        match self.layout {
+            BarLayout::FullBar => 0.0,
+            BarLayout::SplitIslands | BarLayout::FloatingDock => {
+                self.corner_radius.clamp(6.0, self.bar_height / 2.0)
             }
         }
     }
 
-    /// Re-evaluates whether `active_preset_id` still matches; call when individual sliders change.
-    pub fn mark_custom_edit(&mut self) {
-        self.active_preset_id = None;
+    /// Logical height reserved along the screen edge (`bar_height + effective_margin`).
+    #[must_use]
+    pub fn reserved_height_pt(&self) -> f32 {
+        self.bar_height.clamp(42.0, 64.0) + self.effective_margin()
     }
 
-    /// Returns the palette slice of all 6 curated accents.
+    /// Total logical height of the transparent overlay surface including hover tooltip headroom.
     #[must_use]
-    pub const fn accents() -> &'static [ThemeAccent; 6] {
-        &ACCENT_PALETTE
+    pub fn canvas_height_pt(&self) -> f32 {
+        self.reserved_height_pt() + TOOLTIP_HEADROOM_PT
     }
 }
 
-impl CustomizerModule for TaskbarModule {
-    fn id(&self) -> &'static str {
-        "taskbar"
+/// Merged pinned shortcut + live running window group rendered as a single taskbar icon tile.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TaskbarEntry {
+    pub id: String,
+    pub label: String,
+    pub tooltip: String,
+    pub icon_key: String,
+    pub launch_path: Option<String>,
+    pub windows: Vec<DesktopWindow>,
+    pub is_focused: bool,
+    pub is_minimized: bool,
+    pub accent_hue: f32,
+}
+
+fn deterministic_hue(seed: &str) -> f32 {
+    let mut hash: u32 = 2166136261;
+    for b in seed.bytes() {
+        hash ^= u32::from(b);
+        hash = hash.wrapping_mul(16777619);
+    }
+    ((hash % 12) as f32 * 30.0 + 195.0) % 360.0
+}
+
+fn shortcut_matches_window(pinned: &PinnedShortcut, win: &DesktopWindow) -> bool {
+    if let Some(ref target_stem) = pinned.target_exe_stem
+        && !target_stem.is_empty()
+        && !win.exe_stem.is_empty()
+        && target_stem == &win.exe_stem
+    {
+        return true;
+    }
+    let pname = pinned.name.to_ascii_lowercase();
+    if pname.contains("file explorer") && win.exe_stem == "explorer" {
+        return true;
+    }
+    if pname.contains("terminal") && matches!(win.exe_stem.as_str(), "windowsterminal" | "wt") {
+        return true;
+    }
+    if !win.exe_stem.is_empty() && pname.contains(&win.exe_stem) {
+        return true;
+    }
+    false
+}
+
+/// Merges Windows pinned taskbar shortcuts with live open desktop windows into unified taskbar entries.
+#[must_use]
+pub fn merge_taskbar_entries(
+    pinned: &[PinnedShortcut],
+    windows: &[DesktopWindow],
+    show_pinned: bool,
+) -> Vec<TaskbarEntry> {
+    let mut entries = Vec::new();
+    let mut used = vec![false; windows.len()];
+
+    if show_pinned {
+        for (idx, p) in pinned.iter().enumerate() {
+            let mut matched = Vec::new();
+            for (wi, win) in windows.iter().enumerate() {
+                if !used[wi] && shortcut_matches_window(p, win) {
+                    used[wi] = true;
+                    matched.push(win.clone());
+                }
+            }
+            let is_focused = matched.iter().any(|w| w.is_focused);
+            let is_minimized = !matched.is_empty() && matched.iter().all(|w| w.is_minimized);
+            let tooltip = matched
+                .iter()
+                .find(|w| w.is_focused)
+                .or_else(|| matched.first())
+                .map(|w| w.title.clone())
+                .unwrap_or_else(|| p.name.clone());
+            let icon_key = matched
+                .first()
+                .filter(|w| !w.exe_path.is_empty())
+                .map(|w| w.exe_path.clone())
+                .unwrap_or_else(|| p.lnk_path.clone());
+
+            entries.push(TaskbarEntry {
+                id: format!("pin-{idx}-{}", p.name.to_ascii_lowercase()),
+                label: p.name.clone(),
+                tooltip,
+                icon_key,
+                launch_path: Some(p.lnk_path.clone()),
+                windows: matched,
+                is_focused,
+                is_minimized,
+                accent_hue: deterministic_hue(&p.name),
+            });
+        }
     }
 
-    fn name(&self) -> &'static str {
-        "Taskbar & Start Menu"
+    // Group remaining unmatched running windows by `exe_stem` (or `hwnd` when stem unavailable).
+    let mut group_order: Vec<String> = Vec::new();
+    let mut groups: Vec<(String, Vec<DesktopWindow>)> = Vec::new();
+
+    for (wi, win) in windows.iter().enumerate() {
+        if used[wi] {
+            continue;
+        }
+        let group_key = if !win.exe_stem.is_empty() {
+            format!("exe:{}", win.exe_stem)
+        } else {
+            format!("hwnd:{}", win.hwnd)
+        };
+        if let Some(pos) = group_order.iter().position(|k| k == &group_key) {
+            groups[pos].1.push(win.clone());
+        } else {
+            group_order.push(group_key.clone());
+            groups.push((group_key, vec![win.clone()]));
+        }
     }
 
-    fn description(&self) -> &'static str {
-        "Liquid Glass optical refraction + Win32/DWM Taskbar & Start Menu customizer"
+    for (key, wins) in groups {
+        let primary = &wins[0];
+        let is_focused = wins.iter().any(|w| w.is_focused);
+        let is_minimized = wins.iter().all(|w| w.is_minimized);
+        let label = if !primary.exe_stem.is_empty() {
+            let mut chars = primary.exe_stem.chars();
+            match chars.next() {
+                Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+                None => primary.title.clone(),
+            }
+        } else {
+            primary.title.clone()
+        };
+        let tooltip = wins
+            .iter()
+            .find(|w| w.is_focused)
+            .unwrap_or(primary)
+            .title
+            .clone();
+        let icon_key = if !primary.exe_path.is_empty() {
+            primary.exe_path.clone()
+        } else {
+            format!("hwnd:{}", primary.hwnd)
+        };
+
+        entries.push(TaskbarEntry {
+            id: key.clone(),
+            label,
+            tooltip,
+            icon_key,
+            launch_path: None,
+            windows: wins,
+            is_focused,
+            is_minimized,
+            accent_hue: deterministic_hue(&key),
+        });
     }
 
-    fn is_enabled(&self) -> bool {
-        self.config.backdrop != BackdropKind::Native
-            || self.config.overlay_mode != OverlayBarMode::Off
-    }
+    entries
+}
 
-    fn apply(&mut self) -> Result<ApplyReport, String> {
-        let spec = self.config.to_win32_spec();
-        let report = apply_taskbar_spec(&spec, self.backend_mode)?;
-        self.apply_count += 1;
-        self.last_report = Some(report.clone());
-        Ok(report)
-    }
+/// Deterministic preview entries shown in Settings preview and `--snap` headless renders.
+#[must_use]
+pub fn sample_taskbar_entries() -> Vec<TaskbarEntry> {
+    let mk_win = |hwnd: isize, title: &str, stem: &str, focused: bool, minimized: bool| DesktopWindow {
+        hwnd,
+        pid: 1000 + hwnd as u32,
+        title: title.to_owned(),
+        exe_path: String::new(),
+        exe_stem: stem.to_owned(),
+        is_focused: focused,
+        is_minimized: minimized,
+    };
 
-    fn restore_default(&mut self) -> Result<ApplyReport, String> {
-        self.select_preset(5); // Windows Default
-        self.apply()
-    }
-
-    fn last_report(&self) -> Option<&ApplyReport> {
-        self.last_report.as_ref()
-    }
+    vec![
+        TaskbarEntry {
+            id: "sample-explorer".into(),
+            label: "Files".into(),
+            tooltip: "File Explorer · C:\\ML_Projects\\LappyTools".into(),
+            icon_key: "sample-explorer".into(),
+            launch_path: None,
+            windows: vec![mk_win(1, "File Explorer", "explorer", false, false)],
+            is_focused: false,
+            is_minimized: false,
+            accent_hue: 45.0,
+        },
+        TaskbarEntry {
+            id: "sample-zen".into(),
+            label: "Zen".into(),
+            tooltip: "Zen Browser — GitHub · anomalyco/rune".into(),
+            icon_key: "sample-zen".into(),
+            launch_path: None,
+            windows: vec![mk_win(2, "Zen Browser", "zen", true, false)],
+            is_focused: true,
+            is_minimized: false,
+            accent_hue: 215.0,
+        },
+        TaskbarEntry {
+            id: "sample-code".into(),
+            label: "IDE".into(),
+            tooltip: "Antigravity IDE — LappyTools".into(),
+            icon_key: "sample-code".into(),
+            launch_path: None,
+            windows: vec![mk_win(3, "Antigravity IDE", "antigravity", false, false)],
+            is_focused: false,
+            is_minimized: false,
+            accent_hue: 265.0,
+        },
+        TaskbarEntry {
+            id: "sample-terminal".into(),
+            label: "Term".into(),
+            tooltip: "Windows Terminal (PowerShell)".into(),
+            icon_key: "sample-terminal".into(),
+            launch_path: None,
+            windows: vec![mk_win(4, "Windows Terminal", "windowsterminal", false, true)],
+            is_focused: false,
+            is_minimized: true,
+            accent_hue: 165.0,
+        },
+        TaskbarEntry {
+            id: "sample-music".into(),
+            label: "Music".into(),
+            tooltip: "Spotify (Pinned)".into(),
+            icon_key: "sample-music".into(),
+            launch_path: Some("Spotify.lnk".into()),
+            windows: Vec::new(),
+            is_focused: false,
+            is_minimized: false,
+            accent_hue: 145.0,
+        },
+    ]
 }
 
 #[cfg(test)]
@@ -494,28 +457,59 @@ mod tests {
     use super::*;
 
     #[test]
-    fn presets_produce_expected_win32_specs() {
-        let mut module = TaskbarModule::new(TaskbarBackendMode::Simulated);
-        assert_eq!(module.config.backdrop, BackdropKind::LiquidGlass);
-        assert!(module.config.glass.enabled);
+    fn merges_pinned_shortcuts_and_open_windows_cleanly() {
+        let pinned = vec![
+            PinnedShortcut {
+                name: "File Explorer".into(),
+                lnk_path: "Explorer.lnk".into(),
+                target_exe_stem: Some("explorer".into()),
+            },
+            PinnedShortcut {
+                name: "Terminal".into(),
+                lnk_path: "Terminal.lnk".into(),
+                target_exe_stem: Some("wt".into()),
+            },
+        ];
+        let windows = vec![
+            DesktopWindow {
+                hwnd: 10,
+                pid: 100,
+                title: "Documents".into(),
+                exe_path: "C:\\Windows\\explorer.exe".into(),
+                exe_stem: "explorer".into(),
+                is_focused: false,
+                is_minimized: false,
+            },
+            DesktopWindow {
+                hwnd: 20,
+                pid: 200,
+                title: "Zen Browser".into(),
+                exe_path: "C:\\Program Files\\Zen\\zen.exe".into(),
+                exe_stem: "zen".into(),
+                is_focused: true,
+                is_minimized: false,
+            },
+        ];
 
-        let report = module.apply().unwrap();
-        assert_eq!(module.apply_count, 1);
-        assert!(report.simulated);
+        let merged = merge_taskbar_entries(&pinned, &windows, true);
+        assert_eq!(merged.len(), 3);
+        assert_eq!(merged[0].windows.len(), 1);
+        assert_eq!(merged[0].tooltip, "Documents");
+        assert!(merged[1].windows.is_empty());
+        assert_eq!(merged[2].label, "Zen");
+        assert!(merged[2].is_focused);
 
-        // Switch to Crystal Clear preset
-        module.select_preset(1);
-        assert_eq!(module.config.backdrop, BackdropKind::Clear);
-        let clear_spec = module.config.to_win32_spec();
-        assert_eq!(
-            clear_spec.accent_state,
-            AccentState::EnableTransparentGradient
-        );
-        assert_eq!(clear_spec.border_colorref, DWMWA_COLOR_NONE);
+        // Without pinned shortcuts, only running windows appear
+        let running_only = merge_taskbar_entries(&pinned, &windows, false);
+        assert_eq!(running_only.len(), 2);
+    }
 
-        // Restore Windows Default
-        let reset_report = module.restore_default().unwrap();
-        assert_eq!(module.config.backdrop, BackdropKind::Native);
-        assert_eq!(reset_report.abgr_color, 0);
+    #[test]
+    fn full_bar_forces_zero_margin_and_radius() {
+        let mut cfg = ReplacementTaskbarConfig::default();
+        assert_eq!(cfg.effective_margin(), 8.0);
+        cfg.layout = BarLayout::FullBar;
+        assert_eq!(cfg.effective_margin(), 0.0);
+        assert_eq!(cfg.effective_radius(), 0.0);
     }
 }

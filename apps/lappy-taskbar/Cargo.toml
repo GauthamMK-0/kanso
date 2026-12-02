@@ -3,7 +3,7 @@ name = "lappy-taskbar-app"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Rune GPU desktop Studio, Liquid Glass compositor, and Live Wallpaper engine for LappyTools"
+description = "Seelen-UI-inspired Windows 11 replacement taskbar powered by Rune GPU UI and in-memory Win32 shell APIs"
 
 [[bin]]
 name = "lappy-taskbar"
@@ -13,10 +13,7 @@ path = "src/main.rs"
 lappy-core.workspace = true
 lappy-win32.workspace = true
 lappy-taskbar.workspace = true
-lappy-wallpaper.workspace = true
 rune.workspace = true
-rune-fx.workspace = true
-wgpu.workspace = true
 
 [lints]
 workspace = true

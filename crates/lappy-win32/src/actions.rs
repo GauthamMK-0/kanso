@@ -1,0 +1,216 @@
+//! Live desktop window switching, application launching, and Windows 11 shell triggers.
+
+/// Focuses `hwnd` (restoring it if minimized), or minimizes it if it is already focused.
+pub fn focus_or_toggle_window(hwnd: isize) {
+    #[cfg(target_os = "windows")]
+    {
+        win_imp::focus_or_toggle_window(hwnd);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = hwnd;
+    }
+}
+
+/// Minimizes the target window.
+pub fn minimize_window(hwnd: isize) {
+    #[cfg(target_os = "windows")]
+    {
+        win_imp::minimize_window(hwnd);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = hwnd;
+    }
+}
+
+/// Sends `WM_CLOSE` to politely close the target window.
+pub fn close_window(hwnd: isize) {
+    #[cfg(target_os = "windows")]
+    {
+        win_imp::close_window(hwnd);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = hwnd;
+    }
+}
+
+/// Launches a `.lnk` shortcut or executable via `ShellExecuteW`.
+pub fn launch_shortcut(path: &str) {
+    #[cfg(target_os = "windows")]
+    {
+        win_imp::launch_shortcut(path);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = path;
+    }
+}
+
+/// Opens the native Windows 11 Start Menu (`Win`).
+pub fn open_start_menu() {
+    #[cfg(target_os = "windows")]
+    {
+        win_imp::send_win_chord(None);
+    }
+}
+
+/// Opens Windows Search (`Win + S`).
+pub fn open_search() {
+    #[cfg(target_os = "windows")]
+    {
+        win_imp::send_win_chord(Some(0x53)); // 'S'
+    }
+}
+
+/// Opens Windows Task View (`Win + Tab`).
+pub fn open_task_view() {
+    #[cfg(target_os = "windows")]
+    {
+        win_imp::send_win_chord(Some(0x09)); // VK_TAB
+    }
+}
+
+/// Opens Windows Quick Settings (`Win + A`).
+pub fn open_quick_settings() {
+    #[cfg(target_os = "windows")]
+    {
+        win_imp::send_win_chord(Some(0x41)); // 'A'
+    }
+}
+
+/// Opens Windows Notification Center & Calendar (`Win + N`).
+pub fn open_notifications() {
+    #[cfg(target_os = "windows")]
+    {
+        win_imp::send_win_chord(Some(0x4E)); // 'N'
+    }
+}
+
+/// Toggles Show Desktop (`Win + D`).
+pub fn show_desktop() {
+    #[cfg(target_os = "windows")]
+    {
+        win_imp::send_win_chord(Some(0x44)); // 'D'
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod win_imp {
+    use std::mem::size_of;
+    use std::ptr::null;
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VK_LWIN,
+    };
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId, IsIconic, PostMessageW,
+        SW_MINIMIZE, SW_RESTORE, SW_SHOWNORMAL, SetForegroundWindow, ShowWindow, WM_CLOSE,
+    };
+
+    pub fn focus_or_toggle_window(hwnd_val: isize) {
+        let hwnd = hwnd_val as HWND;
+        if hwnd.is_null() {
+            return;
+        }
+        // SAFETY: Standard Win32 foreground/minimize management with temporary thread-input attach.
+        unsafe {
+            let fg = GetForegroundWindow();
+            if fg == hwnd && IsIconic(hwnd) == 0 {
+                ShowWindow(hwnd, SW_MINIMIZE);
+                return;
+            }
+            if IsIconic(hwnd) != 0 {
+                ShowWindow(hwnd, SW_RESTORE);
+            }
+
+            let cur_tid = GetCurrentThreadId();
+            let fg_tid = if !fg.is_null() {
+                GetWindowThreadProcessId(fg, std::ptr::null_mut())
+            } else {
+                0
+            };
+            let attached = fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, 1) != 0;
+            BringWindowToTop(hwnd);
+            SetForegroundWindow(hwnd);
+            if attached {
+                AttachThreadInput(cur_tid, fg_tid, 0);
+            }
+        }
+    }
+
+    pub fn minimize_window(hwnd_val: isize) {
+        let hwnd = hwnd_val as HWND;
+        if !hwnd.is_null() {
+            // SAFETY: Valid top-level window handle.
+            unsafe {
+                ShowWindow(hwnd, SW_MINIMIZE);
+            }
+        }
+    }
+
+    pub fn close_window(hwnd_val: isize) {
+        let hwnd = hwnd_val as HWND;
+        if !hwnd.is_null() {
+            // SAFETY: Valid top-level window handle.
+            unsafe {
+                PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            }
+        }
+    }
+
+    pub fn launch_shortcut(path: &str) {
+        if path.trim().is_empty() {
+            return;
+        }
+        let open_w: Vec<u16> = "open\0".encode_utf16().collect();
+        let file_w: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+        // SAFETY: Null-terminated UTF-16 verb and file path passed to `ShellExecuteW`.
+        unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                open_w.as_ptr(),
+                file_w.as_ptr(),
+                null(),
+                null(),
+                SW_SHOWNORMAL,
+            );
+        }
+    }
+
+    fn key_input(vk: u16, flags: u32) -> INPUT {
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: vk,
+                    wScan: 0,
+                    dwFlags: flags,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        }
+    }
+
+    pub fn send_win_chord(key: Option<u16>) {
+        let mut inputs = Vec::with_capacity(4);
+        inputs.push(key_input(VK_LWIN, 0));
+        if let Some(vk) = key {
+            inputs.push(key_input(vk, 0));
+            inputs.push(key_input(vk, KEYEVENTF_KEYUP));
+        }
+        inputs.push(key_input(VK_LWIN, KEYEVENTF_KEYUP));
+        // SAFETY: Contiguous array of initialized `INPUT` structs.
+        unsafe {
+            SendInput(
+                inputs.len() as u32,
+                inputs.as_ptr(),
+                size_of::<INPUT>() as i32,
+            );
+        }
+    }
+}

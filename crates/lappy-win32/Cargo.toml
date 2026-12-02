@@ -3,11 +3,7 @@ name = "lappy-win32"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Safe Win32 and DWM taskbar composition backend for LappyTools"
-
-[dependencies]
-lappy-core.workspace = true
-lappy-xaml-tap.workspace = true
+description = "Zero-registry Win32 taskbar replacement, window enumeration, icon extraction, and desktop shell actions"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-sys.workspace = true

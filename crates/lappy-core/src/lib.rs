@@ -1,11 +1,9 @@
 //! Core abstractions for the **LappyTools** Windows UI customizer framework.
 //!
-//! Every shell customization target (Taskbar, Start Menu, Wallpaper Switcher, Launcher)
-//! implements [`CustomizerModule`] and uses [`RgbaColor`], [`ThemeAccent`], and
-//! [`LiquidGlassConfig`] for unified rendering across Rune's GPU pipeline and Win32/DWM APIs.
+//! Provides shared color primitives ([`RgbaColor`], [`ThemeAccent`]), module reporting
+//! ([`ApplyReport`]), and the [`CustomizerModule`] lifecycle trait.
 
-/// Straight-alpha 8-bit RGBA color with lossless conversion to Win32 `ABGR`
-/// (`ACCENT_POLICY::GradientColor`) and `COLORREF` (`DwmSetWindowAttribute`).
+/// Straight-alpha 8-bit RGBA color with conversion to Win32 `ABGR`, `COLORREF`, and normalized floats.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RgbaColor {
     pub r: u8,
@@ -35,7 +33,7 @@ impl RgbaColor {
         Self { a, ..self }
     }
 
-    /// Packs into `0xAABBGGRR` (`DWORD`) required by Win32 `ACCENT_POLICY::GradientColor`.
+    /// Packs into `0xAABBGGRR` (`DWORD`).
     #[must_use]
     pub const fn to_abgr_u32(self) -> u32 {
         ((self.a as u32) << 24)
@@ -44,19 +42,13 @@ impl RgbaColor {
             | (self.r as u32)
     }
 
-    /// Packs into `0x00BBGGRR` (`COLORREF`) required by `DwmSetWindowAttribute`.
+    /// Packs into `0x00BBGGRR` (`COLORREF`).
     #[must_use]
     pub const fn to_colorref(self) -> u32 {
         ((self.b as u32) << 16) | ((self.g as u32) << 8) | (self.r as u32)
     }
 
-    /// Packs into `0xRRGGBB` (`u32`) used by `rune_fx::rgb`.
-    #[must_use]
-    pub const fn to_rgb_hex_u32(self) -> u32 {
-        ((self.r as u32) << 16) | ((self.g as u32) << 8) | (self.b as u32)
-    }
-
-    /// Converts to normalized `[r, g, b, a]` in `0.0..=1.0` for GPU shaders and Rune `Color`.
+    /// Converts to normalized `[r, g, b, a]` in `0.0..=1.0`.
     #[must_use]
     pub fn to_f32_array(self) -> [f32; 4] {
         [
@@ -67,104 +59,22 @@ impl RgbaColor {
         ]
     }
 
-    /// Formats as `#RRGGBB` hex string for UI badges and inspector readouts.
+    /// Formats as `#RRGGBB` hex string.
     #[must_use]
     pub fn to_hex_rgb(self) -> String {
         format!("#{:02X}{:02X}{:02X}", self.r, self.g, self.b)
     }
 }
 
-/// Optical parameters for **Liquid Glass** (`rune_fx::LensParams` + Win32 Start Menu/Taskbar lensing).
-///
-/// Models thin-surface superellipse bevel refraction, chromatic dispersion at the rim,
-/// sky fresnel highlights, and frosted dual-filter pyramid blur.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct LiquidGlassConfig {
-    /// Whether Liquid Glass optical refraction is active on the Taskbar and Start Menu.
-    pub enabled: bool,
-    /// Whether to hook and style the Windows 11 Start Menu (`StartMenuExperienceHost`) and Search flyout.
-    pub style_start_menu: bool,
-    /// Whether to display the interactive Start Menu launcher preview on the Studio stage.
-    pub show_start_menu_on_stage: bool,
-    /// Frosted pyramid blur & saturation lift (`0.0..=1.0`). `0.0` is clear refractive lens; `0.75` is frosted Liquid Glass.
-    pub frost: f32,
-    /// Superellipse bevel width in points (`4.0..=28.0`).
-    pub bevel_pt: f32,
-    /// Optical refraction depth in points (`0.0..=32.0`).
-    pub depth_pt: f32,
-    /// Chromatic RGB dispersion split at the rim (`0.0..=0.45`).
-    pub dispersion: f32,
-    /// Interior lens magnification (`0.95..=1.15`).
-    pub magnification: f32,
-    /// Specular sky fresnel rim intensity (`0.0..=3.0`).
-    pub rim_intensity: f32,
-}
-
-impl Default for LiquidGlassConfig {
-    fn default() -> Self {
-        Self::preset_vision_regular()
-    }
-}
-
-impl LiquidGlassConfig {
-    /// Apple visionOS / macOS 26 "Regular" Liquid Glass preset.
-    #[must_use]
-    pub const fn preset_vision_regular() -> Self {
-        Self {
-            enabled: true,
-            style_start_menu: true,
-            show_start_menu_on_stage: true,
-            frost: 0.68,
-            bevel_pt: 15.0,
-            depth_pt: 18.0,
-            dispersion: 0.16,
-            magnification: 1.04,
-            rim_intensity: 1.75,
-        }
-    }
-
-    /// Unfrosted high-refraction crystal prism lens.
-    #[must_use]
-    pub const fn preset_crystal_lens() -> Self {
-        Self {
-            enabled: true,
-            style_start_menu: true,
-            show_start_menu_on_stage: true,
-            frost: 0.12,
-            bevel_pt: 22.0,
-            depth_pt: 26.0,
-            dispersion: 0.34,
-            magnification: 1.08,
-            rim_intensity: 2.4,
-        }
-    }
-
-    /// Deep frosted obsidian glass with subtle bevel.
-    #[must_use]
-    pub const fn preset_deep_frost() -> Self {
-        Self {
-            enabled: true,
-            style_start_menu: true,
-            show_start_menu_on_stage: true,
-            frost: 0.94,
-            bevel_pt: 10.0,
-            depth_pt: 11.0,
-            dispersion: 0.08,
-            magnification: 1.02,
-            rim_intensity: 1.35,
-        }
-    }
-}
-
-/// Curated semantic accent definition used across LappyTools Studio and modules.
+/// Curated semantic accent definition used across LappyTools modules.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ThemeAccent {
     pub index: usize,
     pub id: &'static str,
     pub name: &'static str,
-    /// Base tint color used for taskbar composition and dark surfaces.
+    /// Base tint color for dark glass surfaces.
     pub tint: RgbaColor,
-    /// Bright UI highlight color for badges, borders, and active indicators.
+    /// Bright UI highlight color for active indicators and focus borders.
     pub highlight: RgbaColor,
     /// OKLCH hue in degrees (`0.0..360.0`) for Rune's perceptual color system.
     pub oklch_hue: f32,
@@ -232,7 +142,7 @@ pub const fn accent_by_index(index: usize) -> ThemeAccent {
     }
 }
 
-/// Diagnostic result returned after applying or resetting a customizer module.
+/// Diagnostic result returned after applying or restoring a customizer module.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ApplyReport {
     pub module_id: &'static str,
@@ -244,10 +154,10 @@ pub struct ApplyReport {
 
 /// Unified contract implemented by every LappyTools desktop customizer module.
 pub trait CustomizerModule {
-    /// Stable machine identifier (e.g. `"taskbar"`, `"wallpaper"`).
+    /// Stable machine identifier (e.g. `"taskbar"`).
     fn id(&self) -> &'static str;
 
-    /// Human-readable display title (e.g. `"Taskbar & Start Menu"`).
+    /// Human-readable display title.
     fn name(&self) -> &'static str;
 
     /// Short description of what this module customizes.
@@ -259,7 +169,7 @@ pub trait CustomizerModule {
     /// Applies the module's current configuration to the Windows shell.
     fn apply(&mut self) -> Result<ApplyReport, String>;
 
-    /// Restores the unmodified stock Windows appearance for this module's targets.
+    /// Restores the unmodified stock Windows state for this module's targets.
     fn restore_default(&mut self) -> Result<ApplyReport, String>;
 
     /// Returns the most recent [`ApplyReport`], if any.
@@ -275,7 +185,6 @@ mod tests {
         let color = RgbaColor::new(0x12, 0x34, 0x56, 0x78);
         assert_eq!(color.to_abgr_u32(), 0x7856_3412);
         assert_eq!(color.to_colorref(), 0x0056_3412);
-        assert_eq!(color.to_rgb_hex_u32(), 0x12_3456);
         assert_eq!(color.to_hex_rgb(), "#123456");
     }
 
