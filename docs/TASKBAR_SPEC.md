@@ -33,3 +33,16 @@ This document describes the architecture, high-resolution icon pipeline, and GPU
   - `SmokedGlass`: High legibility smoked dark tint (`62%`), subtle bevel & calm rim.
 - **Layouts (`BarLayout`) & Themes (`BarTheme`)**:
   - `SplitIslands`, `FloatingDock`, `FullBar` across `ObsidianGlass`, `MidnightFrost`, `EmeraldCarbon`, `DaylightGlass`.
+
+---
+
+## 4. Drag-to-Reorder & Global `Win + 1..0` Shortcuts
+
+- **Custom Icon Ordering (`crates/lappy-taskbar/src/lib.rs`, `apps/lappy-taskbar/src/bar_ui.rs`)**:
+  - Pinned apps receive position-independent IDs (`pin:<lowercase_name>`) alongside running group IDs (`exe:<stem>` / `hwnd:<hwnd>`).
+  - Dock tiles handle `El::on_drag` gestures (`Phase::Down`, `Phase::Move`, `Phase::Up`): movement >= `6 pt` dynamically reorders slots with `tx.animated()` (`motion::SNAPPY`) while clicks (`< 6 pt`) activate via `resolve_entry_activation`.
+  - Context menus expose **Move Left** / **Move Right** per icon and **Reset Icon Order** on the bar.
+  - Custom order persists strictly to `%LOCALAPPDATA%\LappyTools\taskbar_order.txt` (`load_custom_order` / `save_custom_order`) with **zero Windows Registry edits**.
+- **Global `Win + 1..0` Hook (`crates/lappy-win32/src/hotkeys.rs`)**:
+  - Dedicated background `WH_KEYBOARD_LL` thread intercepts `Win + 1..9` / `Win + 0` (plus `Shift` for new instances) off-thread via an `mpsc` channel, suppresses accidental Start Menu popups with `LLKHF_INJECTED` `VK_NONAME`, and leaves all other chords (`Win+D`, `Win+Tab`, `Ctrl+Win+*`, `Alt+Win+*`) untouched.
+  - Cycles focus across grouped windows, restores/toggles single windows, or launches pinned `.lnk` paths against the current custom-ordered `entries` vector; cleanly unhooks on app quit (`stop_win_number_hook()`).

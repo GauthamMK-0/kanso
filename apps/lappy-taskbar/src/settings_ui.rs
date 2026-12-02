@@ -319,6 +319,17 @@ pub fn settings_view(s: &SettingsState, cx: &mut Cx<SettingsState>) -> El {
                     s.apply_config();
                 },
             ),
+            toggle_row(
+                p,
+                "toggle-win-shortcuts",
+                "Win + 1..0 Taskbar Shortcuts",
+                Some("Focus, cycle, or Shift-launch taskbar slots 1 to 10"),
+                cfg.enable_win_number_shortcuts,
+                |s| {
+                    s.config.enable_win_number_shortcuts = !s.config.enable_win_number_shortcuts;
+                    s.apply_config();
+                },
+            ),
         ],
     );
 
@@ -475,7 +486,7 @@ fn setting_row(
     let mut r = row()
         .key(key)
         .w_full()
-        .h(34.0)
+        .h(31.0)
         .px(space::S3)
         .center_y()
         .justify_between()

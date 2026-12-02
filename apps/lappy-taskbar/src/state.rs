@@ -2,12 +2,14 @@
 //! the Settings window (`SettingsState`), and the background Win32 poller thread.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use lappy_taskbar::{
-    ReplacementTaskbarConfig, TaskbarEntry, sample_taskbar_entries,
+    EntryAction, ReplacementTaskbarConfig, TaskbarEntry, resolve_entry_activation,
+    sample_taskbar_entries,
 };
-use lappy_win32::{SystemMetricsSnapshot, shell};
+use lappy_win32::{SystemMetricsSnapshot, actions, shell};
 use rune::{
     Align, AppHandle, LiveText, OverlayHandle, OverlayPlacement, Pixels, ScreenEdge,
 };
@@ -42,6 +44,26 @@ impl LiveTelemetry {
     }
 }
 
+/// Active horizontal drag state for smooth taskbar icon reordering.
+#[derive(Clone, Debug)]
+pub struct DragIconState {
+    pub entry_id: String,
+    pub original_idx: usize,
+    pub current_idx: usize,
+    pub total_dx: f32,
+    pub moved: bool,
+}
+
+/// Executes a resolved taskbar activation action via Win32.
+pub fn execute_resolved_action(action: EntryAction) {
+    match action {
+        EntryAction::Focus(hwnd) => actions::focus_window(hwnd),
+        EntryAction::FocusOrToggle(hwnd) => actions::focus_or_toggle_window(hwnd),
+        EntryAction::Launch(path) => actions::launch_shortcut(&path),
+        EntryAction::None => {}
+    }
+}
+
 /// Runtime state owned by the live desktop Replacement Taskbar overlay.
 pub struct BarOverlayState {
     pub config: ReplacementTaskbarConfig,
@@ -51,6 +73,11 @@ pub struct BarOverlayState {
     pub telemetry: LiveTelemetry,
     pub app_handle: Option<AppHandle<SettingsState>>,
     pub shared_config: Arc<Mutex<ReplacementTaskbarConfig>>,
+    pub shared_order: Arc<Mutex<Vec<String>>>,
+    pub shared_entries: Arc<Mutex<Vec<TaskbarEntry>>>,
+    pub hotkeys_enabled: Arc<AtomicBool>,
+    pub dragging: Option<DragIconState>,
+    pub persist_order: bool,
     pub monitor_width_pt: f32,
 }
 
@@ -64,7 +91,28 @@ impl Default for BarOverlayState {
             telemetry: LiveTelemetry::default(),
             app_handle: None,
             shared_config: Arc::new(Mutex::new(ReplacementTaskbarConfig::default())),
+            shared_order: Arc::new(Mutex::new(Vec::new())),
+            shared_entries: Arc::new(Mutex::new(sample_taskbar_entries())),
+            hotkeys_enabled: Arc::new(AtomicBool::new(true)),
+            dragging: None,
+            persist_order: !cfg!(test),
             monitor_width_pt: 1920.0,
+        }
+    }
+}
+
+impl BarOverlayState {
+    /// Mirrors the current ordered entry list for the global `Win + 1..0` hotkey handler.
+    pub fn sync_shared_entries(&self) {
+        if let Ok(mut guard) = self.shared_entries.lock() {
+            *guard = self.entries.clone();
+        }
+    }
+
+    /// Activates the taskbar item at `idx` using normal or new-instance semantics.
+    pub fn activate_entry_at(&self, idx: usize, new_instance: bool) {
+        if let Some(entry) = self.entries.get(idx) {
+            execute_resolved_action(resolve_entry_activation(entry, new_instance));
         }
     }
 }
@@ -76,6 +124,7 @@ pub struct SettingsState {
     pub telemetry: LiveTelemetry,
     pub bar_handle: Option<OverlayHandle<BarOverlayState>>,
     pub shared_config: Arc<Mutex<ReplacementTaskbarConfig>>,
+    pub hotkeys_enabled: Arc<AtomicBool>,
     pub monitor_width_pt: f32,
     pub is_headless: bool,
     pub status_line: String,
@@ -89,6 +138,7 @@ impl Default for SettingsState {
             telemetry: LiveTelemetry::default(),
             bar_handle: None,
             shared_config: Arc::new(Mutex::new(ReplacementTaskbarConfig::default())),
+            hotkeys_enabled: Arc::new(AtomicBool::new(true)),
             monitor_width_pt: 1920.0,
             is_headless: cfg!(test),
             status_line: "Ready · In-memory replacement active (no registry edits)".to_owned(),
@@ -102,6 +152,10 @@ impl SettingsState {
         if let Ok(mut guard) = self.shared_config.lock() {
             *guard = self.config.clone();
         }
+        self.hotkeys_enabled.store(
+            self.config.enable_win_number_shortcuts && !self.is_headless,
+            Ordering::Release,
+        );
 
         if !self.is_headless {
             if self.config.hide_native_taskbar {
@@ -156,11 +210,13 @@ impl SettingsState {
 pub fn apply_bar_config_from_overlay(
     cfg: ReplacementTaskbarConfig,
     shared: &Arc<Mutex<ReplacementTaskbarConfig>>,
+    hotkeys_enabled: &Arc<AtomicBool>,
     app_handle: &Option<AppHandle<SettingsState>>,
 ) {
     if let Ok(mut guard) = shared.lock() {
         *guard = cfg.clone();
     }
+    hotkeys_enabled.store(cfg.enable_win_number_shortcuts, Ordering::Release);
     if cfg.hide_native_taskbar {
         shell::hide_native_taskbar(cfg.include_secondary_monitors);
     } else {

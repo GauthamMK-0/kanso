@@ -12,17 +12,18 @@ pub mod settings_ui;
 pub mod state;
 
 use std::collections::HashMap;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use lappy_taskbar::{
     BarLayout, BarPosition, BarTheme, GlassStyle, ReplacementTaskbarConfig, TaskbarEntry,
-    merge_taskbar_entries,
+    apply_custom_order, load_custom_order, merge_taskbar_entries, resolve_entry_activation,
 };
 use lappy_win32::{
     ICON_EXPORT_SIZE, MonitorGeometry, SystemTelemetrySampler, capture_desktop_strip_rgba,
     discover_pinned_shortcuts, enumerate_taskbar_windows, extract_file_icon_rgba,
-    extract_window_icon_rgba, init_com_apartment, shell,
+    extract_window_icon_rgba, hotkeys, init_com_apartment, shell,
 };
 use rune::{
     Align, App, AppHandle, AppSpec, DisplayTarget, OverlayHandle, OverlayInput, OverlayLevel,
@@ -33,7 +34,7 @@ use rune::{
 use crate::bar_ui::bar_overlay_view;
 use crate::compositor::{BarGlassCompositor, SettingsGlassCompositor, SharedBackdrop};
 use crate::settings_ui::settings_view;
-use crate::state::{BarOverlayState, LiveTelemetry, SettingsState};
+use crate::state::{BarOverlayState, LiveTelemetry, SettingsState, execute_resolved_action};
 
 fn make_tray_icon_pixels() -> TrayIcon {
     let mut rgba = Vec::with_capacity(16 * 16 * 4);
@@ -72,6 +73,8 @@ fn entry_signature(entries: &[TaskbarEntry]) -> Vec<(String, String, bool, bool,
 fn spawn_desktop_poller(
     bar_handle: OverlayHandle<BarOverlayState>,
     shared_config: Arc<Mutex<ReplacementTaskbarConfig>>,
+    shared_order: Arc<Mutex<Vec<String>>>,
+    shared_entries: Arc<Mutex<Vec<TaskbarEntry>>>,
     telemetry: LiveTelemetry,
 ) {
     std::thread::spawn(move || {
@@ -100,7 +103,10 @@ fn spawn_desktop_poller(
             }
 
             let windows = enumerate_taskbar_windows(self_pid);
-            let entries = merge_taskbar_entries(&pinned, &windows, cfg.show_pinned_apps);
+            let mut entries = merge_taskbar_entries(&pinned, &windows, cfg.show_pinned_apps);
+            if let Ok(order) = shared_order.lock() {
+                apply_custom_order(&mut entries, &order);
+            }
 
             // Lazily extract and cache crisp 64×64 RGBA icons
             let mut newly_extracted = false;
@@ -130,8 +136,14 @@ fn spawn_desktop_poller(
                 last_icon_count = icon_cache.len();
                 let next_entries = entries;
                 let next_icons = icon_cache.clone();
+                if let Ok(mut guard) = shared_entries.lock() {
+                    *guard = next_entries.clone();
+                }
                 bar_handle.update(move |st, _| {
-                    st.entries = next_entries;
+                    if st.dragging.is_none() {
+                        st.entries = next_entries;
+                        st.sync_shared_entries();
+                    }
                     st.icons = next_icons;
                 });
             }
@@ -242,6 +254,7 @@ fn spawn_tray_controller(
                 }
             }
             "restore-quit" => {
+                hotkeys::stop_win_number_hook();
                 shell::restore_native_taskbar_now();
                 app_handle.quit();
             }
@@ -286,6 +299,11 @@ fn main() {
     let monitor = shell::primary_monitor_geometry();
     let initial_config = ReplacementTaskbarConfig::default();
     let shared_config = Arc::new(Mutex::new(initial_config.clone()));
+    let shared_order = Arc::new(Mutex::new(load_custom_order()));
+    let shared_entries = Arc::new(Mutex::new(Vec::<TaskbarEntry>::new()));
+    let hotkeys_enabled = Arc::new(AtomicBool::new(
+        !is_headless && initial_config.enable_win_number_shortcuts,
+    ));
     let shared_telemetry = LiveTelemetry::default();
     let shared_backdrop = Arc::new(Mutex::new(SharedBackdrop::default()));
 
@@ -329,6 +347,7 @@ fn main() {
         .compositor(SettingsGlassCompositor::default())
         .keep_running()
         .on_quit(|_, _| {
+            hotkeys::stop_win_number_hook();
             shell::restore_native_taskbar_now();
         });
 
@@ -369,6 +388,9 @@ fn main() {
         telemetry: shared_telemetry.clone(),
         app_handle: Some(app_handle.clone()),
         shared_config: shared_config.clone(),
+        shared_order: shared_order.clone(),
+        shared_entries: shared_entries.clone(),
+        hotkeys_enabled: hotkeys_enabled.clone(),
         monitor_width_pt: monitor.width_pt,
         ..BarOverlayState::default()
     };
@@ -382,6 +404,9 @@ fn main() {
 
     let bar_for_init = bar_handle.clone();
     let cfg_for_init = shared_config.clone();
+    let order_for_init = shared_order.clone();
+    let entries_for_init = shared_entries.clone();
+    let hotkeys_for_init = hotkeys_enabled.clone();
     let telem_for_init = shared_telemetry.clone();
     let monitor_w = monitor.width_pt;
 
@@ -391,6 +416,7 @@ fn main() {
             telemetry: telem_for_init.clone(),
             bar_handle: Some(bar_for_init.clone()),
             shared_config: cfg_for_init.clone(),
+            hotkeys_enabled: hotkeys_for_init.clone(),
             monitor_width_pt: monitor_w,
             is_headless,
             ..SettingsState::default()
@@ -398,7 +424,23 @@ fn main() {
 
         if !is_headless {
             settings.apply_config();
-            spawn_desktop_poller(bar_for_init.clone(), cfg_for_init.clone(), telem_for_init);
+            let entries_for_hook = entries_for_init.clone();
+            hotkeys::start_win_number_hook(hotkeys_for_init, move |hk| {
+                let action = entries_for_hook.lock().ok().and_then(|list| {
+                    list.get(hk.slot_index)
+                        .map(|entry| resolve_entry_activation(entry, hk.new_instance))
+                });
+                if let Some(act) = action {
+                    execute_resolved_action(act);
+                }
+            });
+            spawn_desktop_poller(
+                bar_for_init.clone(),
+                cfg_for_init.clone(),
+                order_for_init,
+                entries_for_init,
+                telem_for_init,
+            );
             spawn_backdrop_capturer(bar_for_init, cfg_for_init, shared_backdrop, monitor);
         }
         settings
@@ -455,6 +497,41 @@ mod tests {
         rt.pointer_up(nx, ny);
         rt.frame(1.0 / 60.0);
         assert!(!rt.state.config.hide_native_taskbar);
+
+        let (wx, wy) = rt
+            .find("toggle-win-shortcuts")
+            .expect("toggle-win-shortcuts switch");
+        rt.pointer_down(wx, wy);
+        rt.pointer_up(wx, wy);
+        rt.frame(1.0 / 60.0);
+        assert!(!rt.state.config.enable_win_number_shortcuts);
+    }
+
+    #[test]
+    fn bar_overlay_drag_reorders_taskbar_icons() {
+        let mut rt = Runtime::new(
+            BarOverlayState::default(),
+            bar_overlay_view,
+            (1920.0, 98.0),
+            Env::new(true, 2.0),
+        );
+        rt.frame(0.0);
+        assert_eq!(rt.state.entries[0].id, "sample-explorer");
+        assert_eq!(rt.state.entries[1].id, "sample-zen");
+        assert_eq!(rt.state.entries[2].id, "sample-code");
+
+        let (x0, y0) = rt.find("sample-explorer").expect("first taskbar tile");
+        rt.pointer_down(x0, y0);
+        // Drag right across ~2 icon slots (~93 pt)
+        rt.pointer_move(x0 + 93.0, y0);
+        rt.pointer_up(x0 + 93.0, y0);
+        rt.frame(1.0 / 60.0);
+
+        assert_ne!(rt.state.entries[0].id, "sample-explorer");
+        assert!(
+            rt.state.entries[1].id == "sample-explorer"
+                || rt.state.entries[2].id == "sample-explorer"
+        );
     }
 
     #[test]

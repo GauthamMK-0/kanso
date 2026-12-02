@@ -12,9 +12,12 @@
    - 4 Glass Materials: **Liquid Glass**, **Frozen Glass**, **Crystal Prism**, and **Smoked**.
 2. **True High-Resolution Native Icons (`64×64` Supersampled)**:
    - Uses Windows Shell's `IShellItemImageFactory::GetImage(128×128)`, `PrivateExtractIconsW(128×128)`, and UWP `ApplicationFrameHost` child-PID resolution, then premultiplied-alpha area-downsamples to `64×64` RGBA for sharp rendering on high-DPI displays.
-3. **Pure In-Memory Windows 11 Replacement (`zero registry edits`)**:
+3. **Native Ergonomics — Drag-to-Reorder & Global `Win + 1..0` Shortcuts**:
+   - Drag any taskbar icon horizontally to rearrange slots smoothly (or right-click an icon for **Move Left** / **Move Right**, or right-click the bar for **Reset Icon Order**). Custom icon order is saved locally in `%LOCALAPPDATA%\LappyTools\taskbar_order.txt`.
+   - Use **`Win + 1`..`Win + 9`** and **`Win + 0`** to focus, cycle multi-window groups, minimize single windows, or launch pinned shortcuts (`Win + Shift + 1..0` opens a new window), with live `Win+1`..`Win+0` badges shown on hover. Toggle anytime in Settings.
+4. **Pure In-Memory Windows 11 Replacement (`zero registry edits`)**:
    - Hides `Shell_TrayWnd` via `ShowWindow(..., SW_HIDE)` and reserves work area via `SystemParametersInfoW(SPI_SETWORKAREA, ..., SPIF_SENDCHANGE)` (never `SPIF_UPDATEINIFILE`).
-   - Restores the native taskbar and original work area automatically on quit, tray exit, `Ctrl+C`, panic, or via `restore-taskbar.bat` / `--restore`.
+   - Unhooks the `WH_KEYBOARD_LL` hotkey hook cleanly on quit and restores the native taskbar and original work area automatically on quit, tray exit, `Ctrl+C`, panic, or via `restore-taskbar.bat` / `--restore`.
 
 ---
 

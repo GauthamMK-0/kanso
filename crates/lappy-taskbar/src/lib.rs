@@ -282,6 +282,8 @@ pub struct ReplacementTaskbarConfig {
     pub show_pinned_apps: bool,
     /// Whether to also hide secondary monitor native taskbars (`Shell_SecondaryTrayWnd`).
     pub include_secondary_monitors: bool,
+    /// Whether global `Win + 1`..`Win + 0` (and `Win + Shift + 1..0`) shortcuts control this taskbar.
+    pub enable_win_number_shortcuts: bool,
 }
 
 impl Default for ReplacementTaskbarConfig {
@@ -303,6 +305,7 @@ impl Default for ReplacementTaskbarConfig {
             show_system_metrics: true,
             show_pinned_apps: true,
             include_secondary_monitors: false,
+            enable_win_number_shortcuts: true,
         }
     }
 }
@@ -428,7 +431,9 @@ pub fn merge_taskbar_entries(
     let mut used = vec![false; windows.len()];
 
     if show_pinned {
-        for (idx, p) in pinned.iter().enumerate() {
+        let mut pin_counts: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        for p in pinned {
             let mut matched = Vec::new();
             for (wi, win) in windows.iter().enumerate() {
                 if !used[wi] && shortcut_matches_window(p, win) {
@@ -450,8 +455,17 @@ pub fn merge_taskbar_entries(
                 .map(|w| w.exe_path.clone())
                 .unwrap_or_else(|| p.lnk_path.clone());
 
+            let base_id = format!("pin:{}", p.name.to_ascii_lowercase());
+            let count = pin_counts.entry(base_id.clone()).or_insert(0);
+            *count += 1;
+            let id = if *count == 1 {
+                base_id
+            } else {
+                format!("{base_id}#{count}")
+            };
+
             entries.push(TaskbarEntry {
-                id: format!("pin-{idx}-{}", p.name.to_ascii_lowercase()),
+                id,
                 label: p.name.clone(),
                 tooltip,
                 icon_key,
@@ -523,6 +537,173 @@ pub fn merge_taskbar_entries(
     }
 
     entries
+}
+
+/// Applies a persisted icon order list (`entry.id` strings) stably to `entries`.
+///
+/// Entries present in `custom_order` appear first in that order; any newly opened
+/// or previously unseen entries keep their relative natural order afterward.
+pub fn apply_custom_order(entries: &mut Vec<TaskbarEntry>, custom_order: &[String]) {
+    if custom_order.is_empty() || entries.len() < 2 {
+        return;
+    }
+
+    let original = std::mem::take(entries);
+    let mut consumed = vec![false; original.len()];
+    entries.reserve(original.len());
+
+    for id in custom_order {
+        if let Some(pos) = original
+            .iter()
+            .enumerate()
+            .position(|(idx, e)| !consumed[idx] && &e.id == id)
+        {
+            consumed[pos] = true;
+            entries.push(original[pos].clone());
+        }
+    }
+
+    for (idx, item) in original.into_iter().enumerate() {
+        if !consumed[idx] {
+            entries.push(item);
+        }
+    }
+}
+
+/// Moves an entry from `from_idx` to `to_idx` and snapshots the resulting full ID sequence into `custom_order`.
+///
+/// Returns `true` if `entries` changed order.
+pub fn reorder_entry(
+    entries: &mut Vec<TaskbarEntry>,
+    custom_order: &mut Vec<String>,
+    from_idx: usize,
+    to_idx: usize,
+) -> bool {
+    if from_idx >= entries.len() || to_idx >= entries.len() || from_idx == to_idx {
+        return false;
+    }
+
+    let item = entries.remove(from_idx);
+    entries.insert(to_idx, item);
+
+    let mut next_order: Vec<String> = entries.iter().map(|e| e.id.clone()).collect();
+    for id in custom_order.iter() {
+        if !next_order.iter().any(|existing| existing == id) {
+            next_order.push(id.clone());
+        }
+    }
+    *custom_order = next_order;
+    true
+}
+
+/// Local user data path where LappyTools saves icon order (never touches the Windows Registry).
+#[must_use]
+pub fn custom_order_file_path() -> std::path::PathBuf {
+    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+        if !local_app_data.trim().is_empty() {
+            return std::path::PathBuf::from(local_app_data)
+                .join("LappyTools")
+                .join("taskbar_order.txt");
+        }
+    }
+    std::env::temp_dir()
+        .join("LappyTools")
+        .join("taskbar_order.txt")
+}
+
+/// Loads saved taskbar entry IDs from `%LOCALAPPDATA%\LappyTools\taskbar_order.txt`.
+#[must_use]
+pub fn load_custom_order() -> Vec<String> {
+    let path = custom_order_file_path();
+    let Ok(contents) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    contents
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
+/// Persists taskbar entry IDs to `%LOCALAPPDATA%\LappyTools\taskbar_order.txt`.
+pub fn save_custom_order(order: &[String]) {
+    let path = custom_order_file_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let body = if order.is_empty() {
+        String::new()
+    } else {
+        let mut s = order.join("\n");
+        s.push('\n');
+        s
+    };
+    let _ = std::fs::write(path, body);
+}
+
+/// Action resolved when activating a taskbar entry via click or `Win + 1..0` shortcut.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EntryAction {
+    Focus(isize),
+    FocusOrToggle(isize),
+    Launch(String),
+    None,
+}
+
+/// Resolves what activating `entry` should do, matching Windows 11 taskbar click and `Win + <num>` semantics.
+#[must_use]
+pub fn resolve_entry_activation(entry: &TaskbarEntry, new_instance: bool) -> EntryAction {
+    if new_instance {
+        if let Some(path) = &entry.launch_path {
+            if !path.is_empty() {
+                return EntryAction::Launch(path.clone());
+            }
+        }
+        if let Some(first) = entry.windows.first() {
+            if !first.exe_path.is_empty() {
+                return EntryAction::Launch(first.exe_path.clone());
+            }
+        }
+        return EntryAction::None;
+    }
+
+    match entry.windows.len() {
+        0 => entry
+            .launch_path
+            .as_ref()
+            .filter(|p| !p.is_empty())
+            .map_or(EntryAction::None, |p| EntryAction::Launch(p.clone())),
+        1 => EntryAction::FocusOrToggle(entry.windows[0].hwnd),
+        _ => {
+            if let Some(pos) = entry.windows.iter().position(|w| w.is_focused) {
+                let next = (pos + 1) % entry.windows.len();
+                EntryAction::Focus(entry.windows[next].hwnd)
+            } else if let Some(restored) = entry.windows.iter().find(|w| !w.is_minimized) {
+                EntryAction::Focus(restored.hwnd)
+            } else {
+                EntryAction::Focus(entry.windows[0].hwnd)
+            }
+        }
+    }
+}
+
+/// Returns the human-readable shortcut badge (`"Win+1"`..`"Win+0"`) for the first 10 slots.
+#[must_use]
+pub const fn shortcut_label_for_index(idx: usize) -> Option<&'static str> {
+    match idx {
+        0 => Some("Win+1"),
+        1 => Some("Win+2"),
+        2 => Some("Win+3"),
+        3 => Some("Win+4"),
+        4 => Some("Win+5"),
+        5 => Some("Win+6"),
+        6 => Some("Win+7"),
+        7 => Some("Win+8"),
+        8 => Some("Win+9"),
+        9 => Some("Win+0"),
+        _ => None,
+    }
 }
 
 /// Deterministic preview entries shown in Settings preview and `--snap` headless renders.
@@ -674,5 +855,56 @@ mod tests {
         let prism = cfg.resolved_glass_params();
         assert!(prism.dispersion > frozen.dispersion);
         assert!(prism.bevel_pt > frozen.bevel_pt);
+    }
+
+    #[test]
+    fn custom_order_reorders_and_preserves_new_apps() {
+        let mut entries = sample_taskbar_entries();
+        let mut order = vec![
+            "sample-code".to_owned(),
+            "sample-explorer".to_owned(),
+        ];
+        apply_custom_order(&mut entries, &order);
+        assert_eq!(entries[0].id, "sample-code");
+        assert_eq!(entries[1].id, "sample-explorer");
+        assert_eq!(entries[2].id, "sample-zen");
+
+        assert!(reorder_entry(&mut entries, &mut order, 0, 2));
+        assert_eq!(entries[0].id, "sample-explorer");
+        assert_eq!(entries[1].id, "sample-zen");
+        assert_eq!(entries[2].id, "sample-code");
+        assert_eq!(order[0], "sample-explorer");
+        assert_eq!(order[1], "sample-zen");
+        assert_eq!(order[2], "sample-code");
+        assert!(!reorder_entry(&mut entries, &mut order, 1, 1));
+    }
+
+    #[test]
+    fn resolve_entry_activation_handles_single_group_and_pinned() {
+        let entries = sample_taskbar_entries();
+        // Single window -> FocusOrToggle
+        assert_eq!(
+            resolve_entry_activation(&entries[0], false),
+            EntryAction::FocusOrToggle(1)
+        );
+        // Multi-window with focused first -> cycles to second hwnd (22)
+        assert_eq!(
+            resolve_entry_activation(&entries[1], false),
+            EntryAction::Focus(22)
+        );
+        // Pinned only -> launches shortcut
+        assert_eq!(
+            resolve_entry_activation(&entries[4], false),
+            EntryAction::Launch("Spotify.lnk".to_owned())
+        );
+        // New instance on pinned -> launches shortcut
+        assert_eq!(
+            resolve_entry_activation(&entries[4], true),
+            EntryAction::Launch("Spotify.lnk".to_owned())
+        );
+        // Shortcut badges
+        assert_eq!(shortcut_label_for_index(0), Some("Win+1"));
+        assert_eq!(shortcut_label_for_index(9), Some("Win+0"));
+        assert_eq!(shortcut_label_for_index(10), None);
     }
 }

@@ -6,17 +6,21 @@ use std::collections::HashMap;
 use lappy_core::RgbaColor;
 use lappy_taskbar::{
     BarLayout, BarPosition, BarThemePalette, GlassStyle, ReplacementTaskbarConfig,
-    TOOLTIP_HEADROOM_PT, TaskbarEntry,
+    TOOLTIP_HEADROOM_PT, TaskbarEntry, reorder_entry, resolve_entry_activation, save_custom_order,
+    shortcut_label_for_index,
 };
-use lappy_win32::{actions, shell};
+use lappy_win32::{actions, hotkeys, shell};
 use rune::tok::motion;
 use rune::{
-    Color, Cx, El, Pixels, PopupItem, PopupMenu, PointerPress, SurfaceFit, TextStyle, Tx, col,
-    effect, el, oklch, row, text,
+    Color, Cx, El, Phase, Pixels, PopupItem, PopupMenu, PointerPress, SurfaceFit, TextStyle, Tx,
+    col, effect, el, oklch, row, text,
 };
 
 use crate::compositor::{MARK_GLASS_ISLAND, MARK_GLASS_TOOLTIP};
-use crate::state::{BarOverlayState, LiveTelemetry, apply_bar_config_from_overlay};
+use crate::state::{
+    BarOverlayState, DragIconState, LiveTelemetry, apply_bar_config_from_overlay,
+    execute_resolved_action,
+};
 
 fn rgba_to_color(c: RgbaColor) -> Color {
     let [r, g, b, a] = c.to_f32_array();
@@ -34,7 +38,8 @@ pub fn bar_overlay_view(s: &BarOverlayState, _cx: &mut Cx<BarOverlayState>) -> E
     let tooltip_row = tooltip_strip(
         s.hovered_entry_id
             .as_deref()
-            .and_then(|id| s.entries.iter().find(|e| e.id == id)),
+            .and_then(|id| s.entries.iter().enumerate().find(|(_, e)| e.id == id)),
+        cfg.enable_win_number_shortcuts,
         pal,
     );
 
@@ -53,20 +58,48 @@ pub fn bar_overlay_view(s: &BarOverlayState, _cx: &mut Cx<BarOverlayState>) -> E
     }
 }
 
-fn tooltip_strip(hovered: Option<&TaskbarEntry>, pal: BarThemePalette) -> El {
+fn tooltip_strip(
+    hovered: Option<(usize, &TaskbarEntry)>,
+    show_shortcut: bool,
+    pal: BarThemePalette,
+) -> El {
     let mut band = row()
         .key("tooltip-band")
         .w_full()
         .h(TOOLTIP_HEADROOM_PT)
         .center();
 
-    if let Some(entry) = hovered {
+    if let Some((idx, entry)) = hovered {
+        let mut pill_content = row().gap(7.0).center_y();
+        if show_shortcut && let Some(badge) = shortcut_label_for_index(idx) {
+            pill_content = pill_content.child(
+                el()
+                    .px(5.5)
+                    .py(1.5)
+                    .radius(5.0)
+                    .fill(rgba_to_color(pal.active_chip_bg))
+                    .border(0.6, rgba_to_color(pal.border).alpha(0.75))
+                    .child(
+                        text(badge)
+                            .font(TextStyle::new(9.5, 680.0))
+                            .color(rgba_to_color(pal.text)),
+                    ),
+            );
+        }
+        pill_content = pill_content.child(
+            text(&entry.tooltip)
+                .font(TextStyle::new(11.0, 560.0))
+                .color(rgba_to_color(pal.text))
+                .max_w(340.0)
+                .truncate(),
+        );
+
         band = band.child(
             el()
                 .key("hover-tooltip-pill")
-                .px(13.0)
+                .px(12.0)
                 .py(5.5)
-                .max_w(400.0)
+                .max_w(430.0)
                 .radius(10.0)
                 .clip_rounded(10.0)
                 .fill(rgba_to_color(pal.surface).alpha(0.35))
@@ -79,12 +112,7 @@ fn tooltip_strip(hovered: Option<&TaskbarEntry>, pal: BarThemePalette) -> El {
                         .radius(10.0)
                         .inert(),
                 )
-                .child(
-                    text(&entry.tooltip)
-                        .font(TextStyle::new(11.0, 560.0))
-                        .color(rgba_to_color(pal.text))
-                        .truncate(),
-                ),
+                .child(pill_content),
         );
     }
     band
@@ -106,7 +134,8 @@ fn render_overlay_strip(
     let pad_bot = if cfg.position == BarPosition::Bottom { margin } else { 0.0 };
 
     let left_cluster = build_left_cluster_overlay(pal, accent);
-    let center_dock = build_center_dock_overlay(&s.entries, &s.icons, pal, accent, bar_h);
+    let center_dock =
+        build_center_dock_overlay(&s.entries, &s.icons, s.dragging.as_ref(), pal, accent, bar_h);
     let right_cluster = build_right_cluster_overlay(&s.telemetry, cfg, pal, accent);
 
     match cfg.layout {
@@ -350,11 +379,13 @@ fn build_left_cluster_overlay(pal: BarThemePalette, accent: Color) -> El {
 fn build_center_dock_overlay(
     entries: &[TaskbarEntry],
     icons: &HashMap<String, Pixels>,
+    dragging: Option<&DragIconState>,
     pal: BarThemePalette,
     accent: Color,
     bar_h: f32,
 ) -> El {
-    let mut row_dock = row().key("center-app-dock").gap(4.5).center_y();
+    let dock_gap = 4.5_f32;
+    let mut row_dock = row().key("center-app-dock").gap(dock_gap).center_y();
     let chip = rgba_to_color(pal.chip_bg);
     let active_bg = rgba_to_color(pal.active_chip_bg);
     let txt = rgba_to_color(pal.text);
@@ -370,21 +401,28 @@ fn build_center_dock_overlay(
 
     let tile_sz = (bar_h - 8.0).clamp(34.0, 46.0);
     let icon_sz = (bar_h * 0.54).clamp(22.0, 30.0);
+    let slot_stride = tile_sz + dock_gap;
+    let visible_len = entries.len().min(15);
 
-    for entry in entries.iter().take(15) {
+    for (idx, entry) in entries.iter().take(15).enumerate() {
         let is_running = !entry.windows.is_empty();
         let is_focused = entry.is_focused;
         let is_min = entry.is_minimized;
         let multi = entry.windows.len() > 1;
+        let is_dragging_this = dragging.is_some_and(|d| d.entry_id == entry.id && d.moved);
 
-        let tile_bg = if is_focused {
+        let tile_bg = if is_dragging_this {
+            accent.alpha(0.30)
+        } else if is_focused {
             active_bg
         } else if is_running {
             chip
         } else {
             Color::TRANSPARENT
         };
-        let tile_border = if is_focused {
+        let tile_border = if is_dragging_this {
+            accent
+        } else if is_focused {
             accent.alpha(0.78)
         } else if is_running {
             rgba_to_color(pal.border).alpha(0.45)
@@ -447,8 +485,7 @@ fn build_center_dock_overlay(
         };
 
         let hover_id = entry.id.clone();
-        let press_hwnd = entry.windows.first().map(|w| w.hwnd);
-        let press_launch = entry.launch_path.clone();
+        let drag_id = entry.id.clone();
         let ctx_entry = entry.clone();
 
         row_dock = row_dock.child(
@@ -460,9 +497,19 @@ fn build_center_dock_overlay(
                 .size(tile_sz, tile_sz)
                 .radius(11.0)
                 .fill(tile_bg)
-                .border(if is_focused || is_running { 0.85 } else { 0.0 }, tile_border)
+                .border(
+                    if is_dragging_this {
+                        1.3
+                    } else if is_focused || is_running {
+                        0.85
+                    } else {
+                        0.0
+                    },
+                    tile_border,
+                )
                 .hover(accent.alpha(0.24))
                 .press_scale(0.90)
+                .scale(if is_dragging_this { 1.07 } else { 1.0 })
                 .motion(motion::SNAPPY)
                 .center()
                 .gap(2.5)
@@ -473,15 +520,88 @@ fn build_center_dock_overlay(
                         st.hovered_entry_id = None;
                     }
                 })
-                .on_press(move |_: &mut BarOverlayState| {
-                    if let Some(hwnd) = press_hwnd {
-                        actions::focus_or_toggle_window(hwnd);
-                    } else if let Some(ref path) = press_launch {
-                        actions::launch_shortcut(path);
+                .on_drag(move |st: &mut BarOverlayState, d, tx| match d.phase {
+                    Phase::Down => {
+                        if let Some(orig_idx) = st.entries.iter().position(|e| e.id == drag_id) {
+                            st.dragging = Some(DragIconState {
+                                entry_id: drag_id.clone(),
+                                original_idx: orig_idx,
+                                current_idx: orig_idx,
+                                total_dx: 0.0,
+                                moved: false,
+                            });
+                        }
+                    }
+                    Phase::Move => {
+                        let max_idx = st.entries.len().min(15).saturating_sub(1);
+                        let mut changed = false;
+                        if let Some(ref mut drag) = st.dragging {
+                            if drag.entry_id != drag_id {
+                                return;
+                            }
+                            drag.total_dx = d.dx;
+                            if d.dx.abs() >= 6.0 {
+                                drag.moved = true;
+                                st.hovered_entry_id = None;
+                            }
+                            if drag.moved {
+                                let delta_slots = (d.dx / slot_stride).round() as isize;
+                                let target_idx = (drag.original_idx as isize + delta_slots)
+                                    .clamp(0, max_idx as isize)
+                                    as usize;
+                                if target_idx != drag.current_idx {
+                                    let old_idx = drag.current_idx;
+                                    if let Ok(mut order) = st.shared_order.lock()
+                                        && reorder_entry(&mut st.entries, &mut order, old_idx, target_idx)
+                                    {
+                                        drag.current_idx = target_idx;
+                                        changed = true;
+                                    }
+                                }
+                            }
+                        }
+                        if changed {
+                            st.sync_shared_entries();
+                            tx.animated();
+                        }
+                    }
+                    Phase::Up => {
+                        let Some(drag) = st.dragging.take() else {
+                            return;
+                        };
+                        if d.cancelled() {
+                            if drag.moved && drag.current_idx != drag.original_idx {
+                                if let Ok(mut order) = st.shared_order.lock() {
+                                    let _ = reorder_entry(
+                                        &mut st.entries,
+                                        &mut order,
+                                        drag.current_idx,
+                                        drag.original_idx,
+                                    );
+                                    save_custom_order(&order);
+                                }
+                                st.sync_shared_entries();
+                                tx.animated();
+                            }
+                            return;
+                        }
+                        if drag.moved {
+                            if st.persist_order
+                                && let Ok(order) = st.shared_order.lock()
+                            {
+                                save_custom_order(&order);
+                            }
+                            st.sync_shared_entries();
+                            tx.animated();
+                        } else if let Some(entry) =
+                            st.entries.iter().find(|e| e.id == drag.entry_id)
+                        {
+                            execute_resolved_action(resolve_entry_activation(entry, false));
+                        }
                     }
                 })
                 .on_secondary_press(move |_: &mut BarOverlayState, press, tx| {
-                    open_entry_context_menu(&ctx_entry, press, tx);
+                    open_entry_context_menu(&ctx_entry, idx, visible_len, press, tx);
                 })
                 .child(icon_node)
                 .child(indicator),
@@ -615,10 +735,17 @@ fn build_right_cluster_overlay(
     row_right
 }
 
-fn open_entry_context_menu(entry: &TaskbarEntry, press: PointerPress, tx: &mut Tx) {
+fn open_entry_context_menu(
+    entry: &TaskbarEntry,
+    idx: usize,
+    total: usize,
+    press: PointerPress,
+    tx: &mut Tx,
+) {
     let mut menu = PopupMenu::new();
     let hwnd = entry.windows.first().map(|w| w.hwnd);
     let launch_path = entry.launch_path.clone();
+    let entry_id = entry.id.clone();
 
     if hwnd.is_some() {
         menu = menu
@@ -634,7 +761,17 @@ fn open_entry_context_menu(entry: &TaskbarEntry, press: PointerPress, tx: &mut T
         menu = menu.item(PopupItem::new("launch", format!("Open {}", entry.label)));
     }
 
-    tx.popup_menu(menu, press, move |_: &mut BarOverlayState, picked, _| {
+    if total > 1 {
+        menu = menu.separator();
+        if idx > 0 {
+            menu = menu.item(PopupItem::new("move-left", "Move Left"));
+        }
+        if idx + 1 < total {
+            menu = menu.item(PopupItem::new("move-right", "Move Right"));
+        }
+    }
+
+    tx.popup_menu(menu, press, move |st: &mut BarOverlayState, picked, tx| {
         match picked {
             Some("focus") => {
                 if let Some(h) = hwnd {
@@ -654,6 +791,32 @@ fn open_entry_context_menu(entry: &TaskbarEntry, press: PointerPress, tx: &mut T
             Some("launch") => {
                 if let Some(ref p) = launch_path {
                     actions::launch_shortcut(p);
+                }
+            }
+            Some("move-left") => {
+                if let Some(pos) = st.entries.iter().position(|e| e.id == entry_id)
+                    && pos > 0
+                {
+                    if let Ok(mut order) = st.shared_order.lock()
+                        && reorder_entry(&mut st.entries, &mut order, pos, pos - 1)
+                    {
+                        save_custom_order(&order);
+                    }
+                    st.sync_shared_entries();
+                    tx.animated();
+                }
+            }
+            Some("move-right") => {
+                if let Some(pos) = st.entries.iter().position(|e| e.id == entry_id)
+                    && pos + 1 < st.entries.len()
+                {
+                    if let Ok(mut order) = st.shared_order.lock()
+                        && reorder_entry(&mut st.entries, &mut order, pos, pos + 1)
+                    {
+                        save_custom_order(&order);
+                    }
+                    st.sync_shared_entries();
+                    tx.animated();
                 }
             }
             _ => {}
@@ -698,6 +861,7 @@ fn open_bar_context_menu(st: &mut BarOverlayState, press: PointerPress, tx: &mut
         .submenu("Taskbar Layout", layout_menu)
         .submenu("Glass Material", glass_menu)
         .item(PopupItem::new("toggle-native", hide_label))
+        .item(PopupItem::new("reset-order", "Reset Icon Order"))
         .separator()
         .item(PopupItem::new("restore-quit", "Restore Windows Taskbar & Quit"));
 
@@ -711,37 +875,85 @@ fn open_bar_context_menu(st: &mut BarOverlayState, press: PointerPress, tx: &mut
             }
             Some("layout-islands") => {
                 st.config.layout = BarLayout::SplitIslands;
-                apply_bar_config_from_overlay(st.config.clone(), &st.shared_config, &st.app_handle);
+                apply_bar_config_from_overlay(
+                    st.config.clone(),
+                    &st.shared_config,
+                    &st.hotkeys_enabled,
+                    &st.app_handle,
+                );
             }
             Some("layout-dock") => {
                 st.config.layout = BarLayout::FloatingDock;
-                apply_bar_config_from_overlay(st.config.clone(), &st.shared_config, &st.app_handle);
+                apply_bar_config_from_overlay(
+                    st.config.clone(),
+                    &st.shared_config,
+                    &st.hotkeys_enabled,
+                    &st.app_handle,
+                );
             }
             Some("layout-full") => {
                 st.config.layout = BarLayout::FullBar;
-                apply_bar_config_from_overlay(st.config.clone(), &st.shared_config, &st.app_handle);
+                apply_bar_config_from_overlay(
+                    st.config.clone(),
+                    &st.shared_config,
+                    &st.hotkeys_enabled,
+                    &st.app_handle,
+                );
             }
             Some("glass-liquid") => {
                 st.config.select_glass_style(GlassStyle::LiquidGlass);
-                apply_bar_config_from_overlay(st.config.clone(), &st.shared_config, &st.app_handle);
+                apply_bar_config_from_overlay(
+                    st.config.clone(),
+                    &st.shared_config,
+                    &st.hotkeys_enabled,
+                    &st.app_handle,
+                );
             }
             Some("glass-frozen") => {
                 st.config.select_glass_style(GlassStyle::FrozenGlass);
-                apply_bar_config_from_overlay(st.config.clone(), &st.shared_config, &st.app_handle);
+                apply_bar_config_from_overlay(
+                    st.config.clone(),
+                    &st.shared_config,
+                    &st.hotkeys_enabled,
+                    &st.app_handle,
+                );
             }
             Some("glass-prism") => {
                 st.config.select_glass_style(GlassStyle::CrystalPrism);
-                apply_bar_config_from_overlay(st.config.clone(), &st.shared_config, &st.app_handle);
+                apply_bar_config_from_overlay(
+                    st.config.clone(),
+                    &st.shared_config,
+                    &st.hotkeys_enabled,
+                    &st.app_handle,
+                );
             }
             Some("glass-smoked") => {
                 st.config.select_glass_style(GlassStyle::SmokedGlass);
-                apply_bar_config_from_overlay(st.config.clone(), &st.shared_config, &st.app_handle);
+                apply_bar_config_from_overlay(
+                    st.config.clone(),
+                    &st.shared_config,
+                    &st.hotkeys_enabled,
+                    &st.app_handle,
+                );
             }
             Some("toggle-native") => {
                 st.config.hide_native_taskbar = !st.config.hide_native_taskbar;
-                apply_bar_config_from_overlay(st.config.clone(), &st.shared_config, &st.app_handle);
+                apply_bar_config_from_overlay(
+                    st.config.clone(),
+                    &st.shared_config,
+                    &st.hotkeys_enabled,
+                    &st.app_handle,
+                );
+            }
+            Some("reset-order") => {
+                if let Ok(mut order) = st.shared_order.lock() {
+                    order.clear();
+                }
+                save_custom_order(&[]);
+                st.hovered_entry_id = None;
             }
             Some("restore-quit") => {
+                hotkeys::stop_win_number_hook();
                 shell::restore_native_taskbar_now();
                 if let Some(ref handle) = st.app_handle {
                     handle.quit();

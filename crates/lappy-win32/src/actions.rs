@@ -1,5 +1,17 @@
 //! Live desktop window switching, application launching, and Windows 11 shell triggers.
 
+/// Focuses `hwnd` (restoring it if minimized), without minimizing an already-focused window.
+pub fn focus_window(hwnd: isize) {
+    #[cfg(target_os = "windows")]
+    {
+        win_imp::focus_window(hwnd);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = hwnd;
+    }
+}
+
 /// Focuses `hwnd` (restoring it if minimized), or minimizes it if it is already focused.
 pub fn focus_or_toggle_window(hwnd: isize) {
     #[cfg(target_os = "windows")]
@@ -111,18 +123,14 @@ mod win_imp {
         SW_MINIMIZE, SW_RESTORE, SW_SHOWNORMAL, SetForegroundWindow, ShowWindow, WM_CLOSE,
     };
 
-    pub fn focus_or_toggle_window(hwnd_val: isize) {
+    pub fn focus_window(hwnd_val: isize) {
         let hwnd = hwnd_val as HWND;
         if hwnd.is_null() {
             return;
         }
-        // SAFETY: Standard Win32 foreground/minimize management with temporary thread-input attach.
+        // SAFETY: Standard Win32 foreground/restore management with temporary thread-input attach.
         unsafe {
             let fg = GetForegroundWindow();
-            if fg == hwnd && IsIconic(hwnd) == 0 {
-                ShowWindow(hwnd, SW_MINIMIZE);
-                return;
-            }
             if IsIconic(hwnd) != 0 {
                 ShowWindow(hwnd, SW_RESTORE);
             }
@@ -133,13 +141,30 @@ mod win_imp {
             } else {
                 0
             };
-            let attached = fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, 1) != 0;
+            let attached =
+                fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, 1) != 0;
             BringWindowToTop(hwnd);
             SetForegroundWindow(hwnd);
             if attached {
                 AttachThreadInput(cur_tid, fg_tid, 0);
             }
         }
+    }
+
+    pub fn focus_or_toggle_window(hwnd_val: isize) {
+        let hwnd = hwnd_val as HWND;
+        if hwnd.is_null() {
+            return;
+        }
+        // SAFETY: Standard Win32 minimize check before delegating to `focus_window`.
+        unsafe {
+            let fg = GetForegroundWindow();
+            if fg == hwnd && IsIconic(hwnd) == 0 {
+                ShowWindow(hwnd, SW_MINIMIZE);
+                return;
+            }
+        }
+        focus_window(hwnd_val);
     }
 
     pub fn minimize_window(hwnd_val: isize) {
