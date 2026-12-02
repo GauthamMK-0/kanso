@@ -17,6 +17,8 @@ lappy-core = { path = "crates/lappy-core" }
 lappy-win32 = { path = "crates/lappy-win32" }
 lappy-taskbar = { path = "crates/lappy-taskbar" }
 rune = { git = "https://github.com/anomalyco/rune", rev = "3d037b49e459cd45d9438a46d50be3b20d53542a" }
+rune-fx = { git = "https://github.com/anomalyco/rune", rev = "3d037b49e459cd45d9438a46d50be3b20d53542a" }
+wgpu = { version = "30", default-features = false, features = ["dx12"] }
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",

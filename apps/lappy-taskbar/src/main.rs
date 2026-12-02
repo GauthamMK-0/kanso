@@ -1,11 +1,13 @@
 //! **LappyTools Replacement Taskbar** — Seelen-UI-inspired Windows 11 Taskbar Replacement
+//! with high-res `64×64` icons and `rune-fx` Liquid Glass & Frozen Glass GPU shaders.
 //!
 //! - Live desktop replacement: `.\run-studio.bat` or `cargo run -p lappy-taskbar-app`
 //! - Open Settings window immediately: `--settings`
 //! - Restore native Windows taskbar immediately: `--restore`
-//! - Headless snapshots: `--snap taskbar-islands.png --scene islands --scale 2`
+//! - Headless snapshots: `--snap taskbar-liquid.png --scene liquid --scale 2`
 
 pub mod bar_ui;
+pub mod compositor;
 pub mod settings_ui;
 pub mod state;
 
@@ -14,11 +16,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use lappy_taskbar::{
-    BarLayout, BarTheme, ReplacementTaskbarConfig, TaskbarEntry, merge_taskbar_entries,
+    BarLayout, BarPosition, BarTheme, GlassStyle, ReplacementTaskbarConfig, TaskbarEntry,
+    merge_taskbar_entries,
 };
 use lappy_win32::{
-    SystemTelemetrySampler, discover_pinned_shortcuts, enumerate_taskbar_windows,
-    extract_file_icon_rgba, extract_window_icon_rgba, init_com_apartment, shell,
+    ICON_EXPORT_SIZE, MonitorGeometry, SystemTelemetrySampler, capture_desktop_strip_rgba,
+    discover_pinned_shortcuts, enumerate_taskbar_windows, extract_file_icon_rgba,
+    extract_window_icon_rgba, init_com_apartment, shell,
 };
 use rune::{
     Align, App, AppHandle, AppSpec, DisplayTarget, OverlayHandle, OverlayInput, OverlayLevel,
@@ -27,11 +31,11 @@ use rune::{
 };
 
 use crate::bar_ui::bar_overlay_view;
+use crate::compositor::{BarGlassCompositor, SettingsGlassCompositor, SharedBackdrop};
 use crate::settings_ui::settings_view;
 use crate::state::{BarOverlayState, LiveTelemetry, SettingsState};
 
 fn make_tray_icon_pixels() -> TrayIcon {
-    // Crisp 16x16 cyan-accent LappyTools tray icon
     let mut rgba = Vec::with_capacity(16 * 16 * 4);
     for y in 0..16 {
         for x in 0..16 {
@@ -91,7 +95,6 @@ fn spawn_desktop_poller(
                 shell::keep_native_taskbar_hidden(cfg.include_secondary_monitors);
             }
 
-            // Refresh pinned .lnk shortcuts every 10 seconds (40 ticks * 250ms)
             if tick.is_multiple_of(40) {
                 pinned = discover_pinned_shortcuts();
             }
@@ -99,7 +102,7 @@ fn spawn_desktop_poller(
             let windows = enumerate_taskbar_windows(self_pid);
             let entries = merge_taskbar_entries(&pinned, &windows, cfg.show_pinned_apps);
 
-            // Lazily extract and cache 32x32 RGBA app icons cleanly
+            // Lazily extract and cache crisp 64×64 RGBA icons
             let mut newly_extracted = false;
             for entry in &entries {
                 if icon_cache.contains_key(&entry.icon_key) || entry.icon_key.is_empty() {
@@ -115,7 +118,7 @@ fn spawn_desktop_poller(
 
                 if let Some(rgba) = rgba_opt {
                     let px = Pixels::new();
-                    px.set(32, 32, rgba);
+                    px.set(ICON_EXPORT_SIZE, ICON_EXPORT_SIZE, rgba);
                     icon_cache.insert(entry.icon_key.clone(), px);
                     newly_extracted = true;
                 }
@@ -133,7 +136,6 @@ fn spawn_desktop_poller(
                 });
             }
 
-            // Sample CPU, RAM, Battery & Clock every 1 second
             if tick.is_multiple_of(4) {
                 let snap = sampler.sample_live();
                 telemetry.publish(&snap);
@@ -141,6 +143,57 @@ fn spawn_desktop_poller(
 
             tick = tick.wrapping_add(1);
             std::thread::sleep(Duration::from_millis(250));
+        }
+    });
+}
+
+/// Captures the live desktop pixels directly beneath the taskbar (`WDA_EXCLUDEFROMCAPTURE` excludes
+/// our own overlay) and wakes `bar_handle` only when background pixels actually change.
+fn spawn_backdrop_capturer(
+    bar_handle: OverlayHandle<BarOverlayState>,
+    shared_config: Arc<Mutex<ReplacementTaskbarConfig>>,
+    shared_backdrop: Arc<Mutex<SharedBackdrop>>,
+    monitor: MonitorGeometry,
+) {
+    std::thread::spawn(move || {
+        let mut last_rgba: Vec<u8> = Vec::new();
+        let mut gen_counter: u64 = 1;
+
+        loop {
+            let cfg = shared_config
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_default();
+
+            let canvas_h_px = ((cfg.canvas_height_pt() * monitor.scale).round() as i32).max(24);
+            let strip_y_px = match cfg.position {
+                BarPosition::Bottom => monitor.top_px + monitor.height_px - canvas_h_px,
+                BarPosition::Top => monitor.top_px,
+            };
+            let dst_w = (monitor.width_px as u32 / 2).clamp(256, 1920);
+            let dst_h = (canvas_h_px as u32 / 2).clamp(24, 180);
+
+            if let Some(captured) = capture_desktop_strip_rgba(
+                monitor.left_px,
+                strip_y_px,
+                monitor.width_px,
+                canvas_h_px,
+                dst_w,
+                dst_h,
+            ) && captured.rgba != last_rgba
+            {
+                last_rgba = captured.rgba.clone();
+                if let Ok(mut guard) = shared_backdrop.lock() {
+                    guard.generation = gen_counter;
+                    guard.width = captured.width;
+                    guard.height = captured.height;
+                    guard.rgba = captured.rgba;
+                }
+                gen_counter = gen_counter.wrapping_add(1);
+                bar_handle.update_if(|_, _| true);
+            }
+
+            std::thread::sleep(Duration::from_millis(85));
         }
     });
 }
@@ -155,7 +208,7 @@ fn spawn_tray_controller(
         "LappyTools Taskbar",
         make_tray_icon_pixels(),
     )
-    .tooltip("LappyTools Replacement Taskbar (Right-click for options)")
+    .tooltip("LappyTools Liquid Glass Taskbar (Right-click for options)")
     .menu(vec![
         TrayItem::action("settings", "Open Taskbar Settings"),
         TrayItem::action("toggle-native", "Toggle Native Windows Taskbar"),
@@ -234,40 +287,46 @@ fn main() {
     let initial_config = ReplacementTaskbarConfig::default();
     let shared_config = Arc::new(Mutex::new(initial_config.clone()));
     let shared_telemetry = LiveTelemetry::default();
+    let shared_backdrop = Arc::new(Mutex::new(SharedBackdrop::default()));
 
     let spec = AppSpec::<SettingsState> {
-        min_size: Some((700.0, 500.0)),
+        min_size: Some((720.0, 560.0)),
         scenes: &[
-            ("islands", |s| {
+            ("liquid", |s| {
                 s.is_headless = true;
                 s.config.layout = BarLayout::SplitIslands;
                 s.config.theme = BarTheme::ObsidianGlass;
+                s.config.select_glass_style(GlassStyle::LiquidGlass);
             }),
-            ("dock", |s| {
+            ("frozen", |s| {
                 s.is_headless = true;
                 s.config.layout = BarLayout::FloatingDock;
                 s.config.theme = BarTheme::MidnightFrost;
+                s.config.select_glass_style(GlassStyle::FrozenGlass);
             }),
-            ("full-bar", |s| {
+            ("prism", |s| {
                 s.is_headless = true;
                 s.config.layout = BarLayout::FullBar;
                 s.config.theme = BarTheme::EmeraldCarbon;
+                s.config.select_glass_style(GlassStyle::CrystalPrism);
             }),
             ("light", |s| {
                 s.is_headless = true;
                 s.config.layout = BarLayout::SplitIslands;
                 s.config.theme = BarTheme::DaylightGlass;
+                s.config.select_glass_style(GlassStyle::FrozenGlass);
             }),
         ],
         ..AppSpec::new(
             "LappyTools Taskbar Settings",
-            (780.0, 680.0),
+            (780.0, 810.0),
             SettingsState::default,
             settings_view,
         )
     };
 
     let mut app = App::new(spec)
+        .compositor(SettingsGlassCompositor::default())
         .keep_running()
         .on_quit(|_, _| {
             shell::restore_native_taskbar_now();
@@ -297,8 +356,12 @@ fn main() {
         display: DisplayTarget::Primary,
         level: OverlayLevel::AboveStatus,
         input: OverlayInput::Regions,
+        // Crucial: excludes our overlay from Desktop DC captures (`BitBlt`/`StretchBlt`) so
+        // capturing desktop pixels behind the taskbar never creates a feedback loop!
+        exclude_from_capture: true,
         ..OverlayOptions::default()
-    });
+    })
+    .compositor(BarGlassCompositor::new(shared_backdrop.clone()));
 
     let app_handle = app.handle();
     let bar_state = BarOverlayState {
@@ -335,7 +398,8 @@ fn main() {
 
         if !is_headless {
             settings.apply_config();
-            spawn_desktop_poller(bar_for_init, cfg_for_init, telem_for_init);
+            spawn_desktop_poller(bar_for_init.clone(), cfg_for_init.clone(), telem_for_init);
+            spawn_backdrop_capturer(bar_for_init, cfg_for_init, shared_backdrop, monitor);
         }
         settings
     })
@@ -345,26 +409,32 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lappy_taskbar::BarPosition;
     use lappy_win32::SystemMetricsSnapshot;
     use rune::{Env, Runtime};
 
     #[test]
-    fn settings_controls_update_layout_theme_edge_and_native_hide() {
+    fn settings_controls_update_layout_glass_theme_edge_and_native_hide() {
         let mut rt = Runtime::new(
             SettingsState::default(),
             settings_view,
-            (780.0, 680.0),
+            (780.0, 760.0),
             Env::new(true, 2.0),
         );
         rt.frame(0.0);
         assert_eq!(rt.state.config.layout, BarLayout::SplitIslands);
+        assert_eq!(rt.state.config.glass_style, GlassStyle::LiquidGlass);
 
         let (dx, dy) = rt.find("floating-dock").expect("floating-dock segment");
         rt.pointer_down(dx, dy);
         rt.pointer_up(dx, dy);
         rt.frame(1.0 / 60.0);
         assert_eq!(rt.state.config.layout, BarLayout::FloatingDock);
+
+        let (fx, fy) = rt.find("glass-frozen").expect("glass-frozen segment");
+        rt.pointer_down(fx, fy);
+        rt.pointer_up(fx, fy);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.config.glass_style, GlassStyle::FrozenGlass);
 
         let (lx, ly) = rt.find("Daylight").expect("Daylight theme segment");
         rt.pointer_down(lx, ly);
@@ -388,7 +458,7 @@ mod tests {
     }
 
     #[test]
-    fn bar_overlay_renders_islands_with_live_telemetry_and_hover() {
+    fn bar_overlay_renders_glass_islands_with_live_telemetry() {
         let state = BarOverlayState::default();
         let snap = SystemMetricsSnapshot {
             cpu_usage_pct: 27.0,
@@ -405,7 +475,7 @@ mod tests {
         let mut rt = Runtime::new(
             state,
             bar_overlay_view,
-            (1920.0, 94.0),
+            (1920.0, 98.0),
             Env::new(true, 2.0),
         );
         rt.frame(0.0);

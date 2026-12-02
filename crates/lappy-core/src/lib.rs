@@ -48,6 +48,12 @@ impl RgbaColor {
         ((self.b as u32) << 16) | ((self.g as u32) << 8) | (self.r as u32)
     }
 
+    /// Packs into `0xRRGGBB` (`u32`) used by `rune_fx::rgb`.
+    #[must_use]
+    pub const fn to_rgb_hex_u32(self) -> u32 {
+        ((self.r as u32) << 16) | ((self.g as u32) << 8) | (self.b as u32)
+    }
+
     /// Converts to normalized `[r, g, b, a]` in `0.0..=1.0`.
     #[must_use]
     pub fn to_f32_array(self) -> [f32; 4] {

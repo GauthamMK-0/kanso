@@ -1,7 +1,11 @@
-//! Real desktop window enumeration (`EnumWindows` + `DWMWA_CLOAKED`), pinned taskbar
-//! `.lnk` shortcut discovery, and `HICON` → `32x32` straight-RGBA pixel extraction.
+//! Real desktop window enumeration (`EnumWindows` + `DWMWA_CLOAKED` + UWP child PID resolution),
+//! pinned taskbar `.lnk` discovery, and high-resolution `64×64` straight-RGBA icon extraction
+//! (`IShellItemImageFactory::GetImage(128×128)` / `PrivateExtractIconsW(128×128)` supersampled).
 
 use std::path::Path;
+
+/// Exported straight-RGBA icon dimensions (`64 × 64` pixels = `16,384` bytes).
+pub const ICON_EXPORT_SIZE: u32 = 64;
 
 /// A live top-level desktop window eligible to appear in the Windows taskbar.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -21,6 +25,69 @@ pub struct PinnedShortcut {
     pub name: String,
     pub lnk_path: String,
     pub target_exe_stem: Option<String>,
+}
+
+/// Premultiplied-alpha-aware area/box downsample from `src_w × src_h` straight RGBA to `dst_w × dst_h`.
+/// Prevents dark fringes around anti-aliased transparent icon edges.
+#[must_use]
+pub fn downsample_rgba_box(
+    src: &[u8],
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+) -> Vec<u8> {
+    if src_w == 0
+        || src_h == 0
+        || dst_w == 0
+        || dst_h == 0
+        || src.len() < (src_w * src_h * 4) as usize
+    {
+        return vec![0; (dst_w * dst_h * 4) as usize];
+    }
+    if src_w == dst_w && src_h == dst_h {
+        return src[..(dst_w * dst_h * 4) as usize].to_vec();
+    }
+
+    let mut dst = Vec::with_capacity((dst_w * dst_h * 4) as usize);
+    for dy in 0..dst_h {
+        let sy0 = (dy * src_h) / dst_h;
+        let sy1 = (((dy + 1) * src_h) / dst_h).max(sy0 + 1).min(src_h);
+        for dx in 0..dst_w {
+            let sx0 = (dx * src_w) / dst_w;
+            let sx1 = (((dx + 1) * src_w) / dst_w).max(sx0 + 1).min(src_w);
+
+            let mut sum_r: f32 = 0.0;
+            let mut sum_g: f32 = 0.0;
+            let mut sum_b: f32 = 0.0;
+            let mut sum_a: f32 = 0.0;
+            let mut count: f32 = 0.0;
+
+            for sy in sy0..sy1 {
+                for sx in sx0..sx1 {
+                    let i = ((sy * src_w + sx) * 4) as usize;
+                    let a = f32::from(src[i + 3]) / 255.0;
+                    sum_r += f32::from(src[i]) * a;
+                    sum_g += f32::from(src[i + 1]) * a;
+                    sum_b += f32::from(src[i + 2]) * a;
+                    sum_a += a;
+                    count += 1.0;
+                }
+            }
+
+            let avg_a = (sum_a / count).clamp(0.0, 1.0);
+            if avg_a > 1e-4 {
+                let r = (sum_r / sum_a).round().clamp(0.0, 255.0) as u8;
+                let g = (sum_g / sum_a).round().clamp(0.0, 255.0) as u8;
+                let b = (sum_b / sum_a).round().clamp(0.0, 255.0) as u8;
+                let a = (avg_a * 255.0).round().clamp(0.0, 255.0) as u8;
+                dst.extend_from_slice(&[r, g, b, a]);
+            } else {
+                dst.extend_from_slice(&[0, 0, 0, 0]);
+            }
+        }
+    }
+    dst
 }
 
 /// Extracts the lowercase `.exe` file stem (e.g. `"zen"`, `"explorer"`) referenced inside
@@ -68,7 +135,6 @@ pub fn extract_exe_stem_from_lnk_bytes(bytes: &[u8]) -> Option<String> {
         }
     }
 
-    // Prefer non-system-host candidates when multiple `.exe` paths exist in a shortcut
     candidates
         .iter()
         .find(|s| {
@@ -166,7 +232,7 @@ pub fn discover_pinned_shortcuts() -> Vec<PinnedShortcut> {
     shortcuts
 }
 
-/// Extracts a `32x32` straight-RGBA icon for an open window (`WM_GETICON` / class icon / `.exe`).
+/// Extracts a crisp `64×64` straight-RGBA icon for an open window.
 #[must_use]
 pub fn extract_window_icon_rgba(hwnd: isize, exe_path: &str) -> Option<Vec<u8>> {
     #[cfg(target_os = "windows")]
@@ -180,7 +246,7 @@ pub fn extract_window_icon_rgba(hwnd: isize, exe_path: &str) -> Option<Vec<u8>> 
     }
 }
 
-/// Extracts a `32x32` straight-RGBA icon from a `.exe` or `.lnk` file via `SHGetFileInfoW`.
+/// Extracts a crisp `64×64` straight-RGBA icon from a `.exe` or `.lnk` file.
 #[must_use]
 pub fn extract_file_icon_rgba(path: &str) -> Option<Vec<u8>> {
     #[cfg(target_os = "windows")]
@@ -200,30 +266,34 @@ mod win_imp {
     use std::ffi::c_void;
     use std::mem::{MaybeUninit, size_of};
     use std::ptr::null_mut;
-    use windows_sys::Win32::Foundation::{BOOL, CloseHandle, HANDLE, HWND, LPARAM, RECT};
+    use windows_sys::Win32::Foundation::{BOOL, CloseHandle, HANDLE, HWND, LPARAM, RECT, SIZE};
     use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
     use windows_sys::Win32::Graphics::Gdi::{
-        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection,
-        DIB_RGB_COLORS, DeleteDC, DeleteObject, SelectObject,
+        BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection,
+        DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDIBits, GetObjectW, HBITMAP, SelectObject,
     };
     use windows_sys::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
     use windows_sys::Win32::System::Threading::{
         OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
         QueryFullProcessImageNameW,
     };
-    use windows_sys::Win32::UI::Shell::{SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGetFileInfoW};
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        DI_NORMAL, DestroyIcon, DrawIconEx, EnumWindows, GCLP_HICON, GCLP_HICONSM, GW_OWNER,
-        GWL_EXSTYLE, GetClassLongPtrW, GetForegroundWindow, GetWindow, GetWindowLongPtrW,
-        GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, HICON, ICON_BIG, ICON_SMALL,
-        ICON_SMALL2, IsIconic, IsWindowVisible, SMTO_ABORTIFHUNG, SendMessageTimeoutW,
-        WM_GETICON, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    use windows_sys::Win32::UI::Shell::{
+        SHCreateItemFromParsingName, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGetFileInfoW,
     };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        DI_NORMAL, DestroyIcon, DrawIconEx, EnumChildWindows, EnumWindows, GCLP_HICON,
+        GCLP_HICONSM, GW_OWNER, GetClassLongPtrW, GetForegroundWindow, GetWindow,
+        GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
+        GWL_EXSTYLE, HICON, ICON_BIG, ICON_SMALL, ICON_SMALL2, IsIconic, IsWindowVisible,
+        PrivateExtractIconsW, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_GETICON,
+        WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    };
+    use windows_sys::core::GUID;
 
-    const ICON_SIZE: i32 = 32;
+    const EXTRACT_SRC_SIZE: i32 = 128;
 
     pub fn init_com_apartment() {
-        // SAFETY: One-time COM apartment init on the calling thread for `SHGetFileInfoW`.
+        // SAFETY: One-time COM apartment init on the calling thread for `SHCreateItemFromParsingName` / `SHGetFileInfoW`.
         unsafe {
             let _ = CoInitializeEx(null_mut(), COINIT_APARTMENTTHREADED as u32);
         }
@@ -310,6 +380,46 @@ mod win_imp {
         }
     }
 
+    struct UwpChildSearch {
+        host_pid: u32,
+        real_pid: Option<u32>,
+    }
+
+    unsafe extern "system" fn find_uwp_child_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        // SAFETY: `lparam` points to `UwpChildSearch` alive for `EnumChildWindows`.
+        let search = unsafe { &mut *(lparam as *mut UwpChildSearch) };
+        let mut child_pid: u32 = 0;
+        unsafe {
+            GetWindowThreadProcessId(hwnd, &raw mut child_pid);
+        }
+        if child_pid != 0 && child_pid != search.host_pid {
+            search.real_pid = Some(child_pid);
+            return 0; // stop enumeration
+        }
+        1
+    }
+
+    fn resolve_real_window_exe(hwnd: HWND, host_pid: u32) -> (String, String) {
+        let (path, stem) = query_process_exe(host_pid);
+        if stem == "applicationframehost" {
+            let mut search = UwpChildSearch {
+                host_pid,
+                real_pid: None,
+            };
+            // SAFETY: Searches child CoreWindow inside `ApplicationFrameHost` for real UWP app PID.
+            unsafe {
+                EnumChildWindows(hwnd, Some(find_uwp_child_proc), (&raw mut search) as LPARAM);
+            }
+            if let Some(real_pid) = search.real_pid {
+                let real = query_process_exe(real_pid);
+                if !real.0.is_empty() {
+                    return real;
+                }
+            }
+        }
+        (path, stem)
+    }
+
     unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
         // SAFETY: `lparam` points to `EnumState` alive on the stack for the duration of `EnumWindows`.
         let state = unsafe { &mut *(lparam as *mut EnumState) };
@@ -343,8 +453,7 @@ mod win_imp {
             return 1;
         }
 
-        let (exe_path, exe_stem) = query_process_exe(pid);
-        // Skip internal Windows host processes that do not belong on a user taskbar
+        let (exe_path, exe_stem) = resolve_real_window_exe(hwnd, pid);
         if matches!(
             exe_stem.as_str(),
             "searchhost" | "startmenuexperiencehost" | "shellexperiencehost"
@@ -380,7 +489,174 @@ mod win_imp {
         state.out
     }
 
-    fn render_hicon_dib(hicon: HICON, bg_color_u32: u32) -> Option<Vec<u8>> {
+    // Minimal COM wrapper for `IShellItemImageFactory` (`{BCC18B79-BA16-442F-80C4-8A59C30C463B}`).
+    const IID_ISHELL_ITEM_IMAGE_FACTORY: GUID = GUID {
+        data1: 0xBCC1_8B79,
+        data2: 0xBA16,
+        data3: 0x442F,
+        data4: [0x80, 0xC4, 0x8A, 0x59, 0xC3, 0x0C, 0x46, 0x3B],
+    };
+
+    #[repr(C)]
+    struct IShellItemImageFactoryRaw {
+        lp_vtbl: *const IShellItemImageFactoryVtbl,
+    }
+
+    #[repr(C)]
+    struct IShellItemImageFactoryVtbl {
+        query_interface: unsafe extern "system" fn(
+            *mut IShellItemImageFactoryRaw,
+            *const GUID,
+            *mut *mut c_void,
+        ) -> i32,
+        add_ref: unsafe extern "system" fn(*mut IShellItemImageFactoryRaw) -> u32,
+        release: unsafe extern "system" fn(*mut IShellItemImageFactoryRaw) -> u32,
+        get_image: unsafe extern "system" fn(
+            *mut IShellItemImageFactoryRaw,
+            SIZE,
+            u32,
+            *mut HBITMAP,
+        ) -> i32,
+    }
+
+    fn hbitmap_to_rgba64(hbm: HBITMAP) -> Option<Vec<u8>> {
+        if hbm.is_null() {
+            return None;
+        }
+        // SAFETY: Reads BITMAP dimensions and pixel bits via `GetDIBits`, un-premultiplies if needed,
+        // and area-downsamples to `ICON_EXPORT_SIZE × ICON_EXPORT_SIZE` straight RGBA.
+        unsafe {
+            let mut bm: BITMAP = MaybeUninit::zeroed().assume_init();
+            if GetObjectW(hbm, size_of::<BITMAP>() as i32, (&raw mut bm).cast::<c_void>()) == 0 {
+                return None;
+            }
+            let w = bm.bmWidth.max(0) as u32;
+            let h = bm.bmHeight.max(0) as u32;
+            if w == 0 || h == 0 || w > 512 || h > 512 {
+                return None;
+            }
+
+            let hdc = CreateCompatibleDC(null_mut());
+            if hdc.is_null() {
+                return None;
+            }
+            let mut bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: w as i32,
+                    biHeight: -(h as i32), // top-down
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB,
+                    biSizeImage: 0,
+                    biXPelsPerMeter: 0,
+                    biYPelsPerMeter: 0,
+                    biClrUsed: 0,
+                    biClrImportant: 0,
+                },
+                bmiColors: [MaybeUninit::zeroed().assume_init(); 1],
+            };
+            let px_count = (w * h) as usize;
+            let mut raw = vec![0u32; px_count];
+            let lines = GetDIBits(
+                hdc,
+                hbm,
+                0,
+                h,
+                raw.as_mut_ptr().cast::<c_void>(),
+                &raw mut bmi,
+                DIB_RGB_COLORS,
+            );
+            DeleteDC(hdc);
+            if lines == 0 {
+                return None;
+            }
+
+            let has_alpha = raw.iter().any(|&c| ((c >> 24) & 0xFF) != 0);
+            let mut straight = Vec::with_capacity(px_count * 4);
+            for bgra in raw {
+                let b = (bgra & 0xFF) as u8;
+                let g = ((bgra >> 8) & 0xFF) as u8;
+                let r = ((bgra >> 16) & 0xFF) as u8;
+                let a = if has_alpha {
+                    ((bgra >> 24) & 0xFF) as u8
+                } else if (r | g | b) != 0 {
+                    255
+                } else {
+                    0
+                };
+                if a > 0 && a < 255 {
+                    let ur = ((u16::from(r) * 255) / u16::from(a)).min(255) as u8;
+                    let ug = ((u16::from(g) * 255) / u16::from(a)).min(255) as u8;
+                    let ub = ((u16::from(b) * 255) / u16::from(a)).min(255) as u8;
+                    straight.extend_from_slice(&[ur, ug, ub, a]);
+                } else {
+                    straight.extend_from_slice(&[r, g, b, a]);
+                }
+            }
+
+            if !straight.chunks_exact(4).any(|p| p[3] != 0) {
+                return None;
+            }
+            Some(downsample_rgba_box(
+                &straight,
+                w,
+                h,
+                ICON_EXPORT_SIZE,
+                ICON_EXPORT_SIZE,
+            ))
+        }
+    }
+
+    fn extract_shell_item_image_rgba(path: &str) -> Option<Vec<u8>> {
+        if path.trim().is_empty() {
+            return None;
+        }
+        let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+        let iid = IID_ISHELL_ITEM_IMAGE_FACTORY;
+        let mut factory_ptr: *mut c_void = null_mut();
+        // SAFETY: Standard Shell COM call with COM initialized on this thread.
+        let hr = unsafe {
+            SHCreateItemFromParsingName(
+                wide.as_ptr(),
+                null_mut(),
+                &raw const iid,
+                &raw mut factory_ptr,
+            )
+        };
+        if hr < 0 || factory_ptr.is_null() {
+            return None;
+        }
+        let factory = factory_ptr.cast::<IShellItemImageFactoryRaw>();
+        let mut hbm: HBITMAP = null_mut();
+        // `SIIGBF_BIGGERSIZEOK (0x01) | SIIGBF_ICONONLY (0x04)` = 0x05
+        // SAFETY: `factory` is a valid `IShellItemImageFactory`; releases when finished.
+        let img_hr = unsafe {
+            ((*(*factory).lp_vtbl).get_image)(
+                factory,
+                SIZE {
+                    cx: EXTRACT_SRC_SIZE,
+                    cy: EXTRACT_SRC_SIZE,
+                },
+                0x05,
+                &raw mut hbm,
+            )
+        };
+        unsafe {
+            ((*(*factory).lp_vtbl).release)(factory);
+        }
+        if img_hr < 0 || hbm.is_null() {
+            return None;
+        }
+        let out = hbitmap_to_rgba64(hbm);
+        // SAFETY: `hbm` returned by `GetImage` is caller-owned.
+        unsafe {
+            DeleteObject(hbm);
+        }
+        out
+    }
+
+    fn render_hicon_dib(hicon: HICON, size: i32, bg_color_u32: u32) -> Option<Vec<u8>> {
         // SAFETY: Creates a temporary memory DC + 32-bit top-down DIB section, draws `hicon`,
         // copies bytes out, and frees every GDI handle before returning.
         unsafe {
@@ -391,8 +667,8 @@ mod win_imp {
             let bmi = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {
                     biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: ICON_SIZE,
-                    biHeight: -ICON_SIZE, // top-down
+                    biWidth: size,
+                    biHeight: -size, // top-down
                     biPlanes: 1,
                     biBitCount: 32,
                     biCompression: BI_RGB,
@@ -405,7 +681,14 @@ mod win_imp {
                 bmiColors: [MaybeUninit::zeroed().assume_init(); 1],
             };
             let mut bits: *mut c_void = null_mut();
-            let hbm = CreateDIBSection(hdc, &raw const bmi, DIB_RGB_COLORS, &raw mut bits, null_mut(), 0);
+            let hbm = CreateDIBSection(
+                hdc,
+                &raw const bmi,
+                DIB_RGB_COLORS,
+                &raw mut bits,
+                null_mut(),
+                0,
+            );
             if hbm.is_null() || bits.is_null() {
                 if !hbm.is_null() {
                     DeleteObject(hbm);
@@ -414,21 +697,11 @@ mod win_imp {
                 return None;
             }
             let prev = SelectObject(hdc, hbm);
-            let px_count = (ICON_SIZE * ICON_SIZE) as usize;
+            let px_count = (size * size) as usize;
             let buf_u32 = std::slice::from_raw_parts_mut(bits.cast::<u32>(), px_count);
             buf_u32.fill(bg_color_u32);
 
-            let ok = DrawIconEx(
-                hdc,
-                0,
-                0,
-                hicon,
-                ICON_SIZE,
-                ICON_SIZE,
-                0,
-                null_mut(),
-                DI_NORMAL,
-            );
+            let ok = DrawIconEx(hdc, 0, 0, hicon, size, size, 0, null_mut(), DI_NORMAL);
             let copied = buf_u32.to_vec();
             SelectObject(hdc, prev);
             DeleteObject(hbm);
@@ -449,14 +722,13 @@ mod win_imp {
         }
     }
 
-    fn hicon_to_rgba32(hicon: HICON) -> Option<Vec<u8>> {
+    fn hicon_to_rgba64(hicon: HICON, src_render_size: i32) -> Option<Vec<u8>> {
         if hicon.is_null() {
             return None;
         }
-        let mut rgba = render_hicon_dib(hicon, 0x0000_0000)?;
+        let mut rgba = render_hicon_dib(hicon, src_render_size, 0x0000_0000)?;
         let has_alpha = rgba.chunks_exact(4).any(|p| p[3] != 0);
         if has_alpha {
-            // Convert premultiplied DIB RGB back to straight RGBA so Rune doesn't double-darken
             for px in rgba.chunks_exact_mut(4) {
                 let a = px[3];
                 if a > 0 && a < 255 {
@@ -465,11 +737,17 @@ mod win_imp {
                     px[2] = ((u16::from(px[2]) * 255) / u16::from(a)).min(255) as u8;
                 }
             }
-            return Some(rgba);
+            return Some(downsample_rgba_box(
+                &rgba,
+                src_render_size as u32,
+                src_render_size as u32,
+                ICON_EXPORT_SIZE,
+                ICON_EXPORT_SIZE,
+            ));
         }
 
-        // Fallback for legacy mask icons (GDI zeroes alpha): render over white and recover alpha.
-        let white = render_hicon_dib(hicon, 0x00FF_FFFF)?;
+        // Legacy mask icon recovery via white background
+        let white = render_hicon_dib(hicon, src_render_size, 0x00FF_FFFF)?;
         for (b_px, w_px) in rgba.chunks_exact_mut(4).zip(white.chunks_exact(4)) {
             let diff = w_px[0].saturating_sub(b_px[0]);
             let a = 255u8.saturating_sub(diff);
@@ -480,13 +758,57 @@ mod win_imp {
                 b_px[2] = ((u16::from(b_px[2]) * 255) / u16::from(a)).min(255) as u8;
             }
         }
-        Some(rgba)
+        Some(downsample_rgba_box(
+            &rgba,
+            src_render_size as u32,
+            src_render_size as u32,
+            ICON_EXPORT_SIZE,
+            ICON_EXPORT_SIZE,
+        ))
+    }
+
+    fn extract_private_exe_icon_rgba(path: &str) -> Option<Vec<u8>> {
+        if !path.to_ascii_lowercase().ends_with(".exe") {
+            return None;
+        }
+        let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut hicon: HICON = null_mut();
+        // SAFETY: Requests 1 icon at 128×128 from PE resources; destroys `hicon` right after conversion.
+        let extracted = unsafe {
+            PrivateExtractIconsW(
+                wide.as_ptr(),
+                0,
+                EXTRACT_SRC_SIZE,
+                EXTRACT_SRC_SIZE,
+                &raw mut hicon,
+                null_mut(),
+                1,
+                0,
+            )
+        };
+        if extracted == 0 || hicon.is_null() {
+            return None;
+        }
+        let rgba = hicon_to_rgba64(hicon, EXTRACT_SRC_SIZE);
+        unsafe {
+            DestroyIcon(hicon);
+        }
+        rgba
     }
 
     pub fn extract_file_icon_rgba(path: &str) -> Option<Vec<u8>> {
         if path.trim().is_empty() {
             return None;
         }
+        // 1. Prefer high-res 128×128 Shell Item Image Factory (handles .lnk, .exe, and UWP targets cleanly)
+        if let Some(rgba) = extract_shell_item_image_rgba(path) {
+            return Some(rgba);
+        }
+        // 2. Fallback to 128×128 PE resource icon extraction for .exe binaries
+        if let Some(rgba) = extract_private_exe_icon_rgba(path) {
+            return Some(rgba);
+        }
+        // 3. Final fallback to SHGetFileInfoW
         let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
         // SAFETY: `wide` is null-terminated UTF-16; owned `shfi.hIcon` is destroyed right after conversion.
         unsafe {
@@ -501,16 +823,36 @@ mod win_imp {
             if res == 0 || shfi.hIcon.is_null() {
                 return None;
             }
-            let rgba = hicon_to_rgba32(shfi.hIcon);
+            let rgba = hicon_to_rgba64(shfi.hIcon, ICON_EXPORT_SIZE as i32);
             DestroyIcon(shfi.hIcon);
             rgba
         }
     }
 
+    fn is_generic_host_exe(exe_path: &str) -> bool {
+        let stem = Path::new(exe_path)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        matches!(
+            stem.as_str(),
+            "applicationframehost" | "javaw" | "java" | "pythonw" | "python" | "electron"
+        )
+    }
+
     pub fn extract_window_icon_rgba(hwnd_val: isize, exe_path: &str) -> Option<Vec<u8>> {
+        // For normal desktop apps (Chrome, Zen, Explorer, VS Code, Terminal, Antigravity),
+        // prefer the crisp 128×128 file icon over tiny 16×16/32×32 `WM_GETICON` handles.
+        if !exe_path.trim().is_empty()
+            && !is_generic_host_exe(exe_path)
+            && let Some(rgba) = extract_file_icon_rgba(exe_path)
+        {
+            return Some(rgba);
+        }
+
         let hwnd = hwnd_val as HWND;
         if !hwnd.is_null() {
-            // Try WM_GETICON with short timeout so hung apps never stall the taskbar poller
             for kind in [ICON_BIG, ICON_SMALL2, ICON_SMALL] {
                 let mut result: usize = 0;
                 // SAFETY: `SendMessageTimeoutW` safely aborts if window doesn't respond in 40ms.
@@ -527,18 +869,17 @@ mod win_imp {
                 };
                 if ok != 0 && result != 0 {
                     // Borrowed HICON from target window — do NOT call DestroyIcon on it.
-                    if let Some(rgba) = hicon_to_rgba32(result as HICON) {
+                    if let Some(rgba) = hicon_to_rgba64(result as HICON, ICON_EXPORT_SIZE as i32) {
                         return Some(rgba);
                     }
                 }
             }
 
-            // Try window class icons
             for idx in [GCLP_HICON, GCLP_HICONSM] {
                 // SAFETY: Reading window class icon handle.
                 let icon_ptr = unsafe { GetClassLongPtrW(hwnd, idx) };
                 if icon_ptr != 0
-                    && let Some(rgba) = hicon_to_rgba32(icon_ptr as HICON)
+                    && let Some(rgba) = hicon_to_rgba64(icon_ptr as HICON, ICON_EXPORT_SIZE as i32)
                 {
                     return Some(rgba);
                 }
@@ -570,5 +911,16 @@ mod tests {
             extract_exe_stem_from_lnk_bytes(&utf16_bytes).as_deref(),
             Some("explorer")
         );
+    }
+
+    #[test]
+    fn box_downsampler_preserves_premultiplied_edges() {
+        // 2x2 image: two opaque white pixels + two transparent black pixels -> 1x1 must remain pure white @ ~50% alpha, not grey!
+        let src = [
+            255, 255, 255, 255, 255, 255, 255, 255, // top row white opaque
+            0, 0, 0, 0, 0, 0, 0, 0, // bottom row transparent
+        ];
+        let out = downsample_rgba_box(&src, 2, 2, 1, 1);
+        assert_eq!(out, vec![255, 255, 255, 128]);
     }
 }

@@ -8,29 +8,33 @@
 
 ```mermaid
 flowchart LR
-    subgraph App["apps/lappy-taskbar (Rune Replacement Taskbar + Settings + Poller)"]
-        MAIN["main.rs (CLI --restore/--settings, Tray, 250ms Poller)"]
+    subgraph App["apps/lappy-taskbar (Rune Replacement Taskbar + GPU Glass + Poller)"]
+        MAIN["main.rs (CLI --restore/--settings, Tray, Poller & Backdrop Capturer)"]
+        COMP["compositor.rs (BarGlassCompositor & SettingsGlassCompositor + rune-fx)"]
         STATE["state.rs (BarOverlayState, SettingsState, LiveTelemetry)"]
-        BAR["bar_ui.rs (OverlayInput::Regions Bar + Static Preview Strip)"]
-        SET["settings_ui.rs (Layout, Theme, Geometry & Shell Toggles)"]
+        BAR["bar_ui.rs (OverlayInput::Regions Glass Islands + Static Preview)"]
+        SET["settings_ui.rs (Layout, Glass Style, Frost/Refraction, Geometry & Shell)"]
     end
 
     subgraph Domain["crates/lappy-taskbar"]
-        TB["BarLayout, BarTheme, ReplacementTaskbarConfig, merge_taskbar_entries()"]
+        TB["BarLayout, BarTheme, GlassStyle, GlassParams, merge_taskbar_entries()"]
     end
 
     subgraph Win32["crates/lappy-win32 (Zero Registry)"]
         SHELL["shell.rs (ShowWindow SW_HIDE/SW_SHOW, SPI_SETWORKAREA SPIF_SENDCHANGE)"]
-        WINS["windows.rs (EnumWindows, DWMWA_CLOAKED, .lnk Discovery, HICON -> RGBA)"]
+        WINS["windows.rs (EnumWindows, UWP Child PID, 64x64 High-Res RGBA Icons)"]
+        BKG["backdrop.rs (GetDC + StretchBlt HALFTONE Strip Capture)"]
         ACT["actions.rs (SetForegroundWindow, ShellExecuteW, SendInput Chords)"]
         TEL["telemetry.rs (GetSystemTimes, GlobalMemoryStatusEx, GetSystemPowerStatus)"]
     end
 
     CORE["crates/lappy-core (RgbaColor, ThemeAccent, CustomizerModule)"]
 
+    MAIN --> COMP
     MAIN --> STATE
     MAIN --> BAR
     MAIN --> SET
+    COMP --> TB
     BAR --> TB
     BAR --> Win32
     SET --> TB

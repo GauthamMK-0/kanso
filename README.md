@@ -1,35 +1,30 @@
 # LappyTools
 
-**LappyTools** is a focused, Seelen-UI-inspired **Windows 11 Replacement Taskbar** written in Rust and powered by [**Rune** (`anomalyco/rune`)](https://github.com/anomalyco/rune) — a 120 Hz GPU-rendered native UI framework — paired with pure **in-memory** Win32 shell APIs (**zero Windows Registry edits**).
+**LappyTools** is a focused, Seelen-UI-inspired **Windows 11 Replacement Taskbar** written in Rust and powered by [**Rune** (`anomalyco/rune`)](https://github.com/anomalyco/rune) & **`rune-fx`** — featuring crisp **`64×64` high-DPI native app icons** and **real GPU Liquid Glass & Frozen Glass** optical shaders over your live desktop, with **zero Windows Registry edits**.
 
 ---
 
-## How It Works (And Why Nothing Persists After Exit)
+## Key Features
 
-1. **Pure In-Memory Replacement (`lappy-win32`)**:
-   - Hides Windows Explorer's native taskbar via `ShowWindow(Shell_TrayWnd, SW_HIDE)`.
-   - Reserves screen space along the bottom or top edge via `SystemParametersInfoW(SPI_SETWORKAREA, ..., SPIF_SENDCHANGE)` so maximized windows fit cleanly without overlapping the bar.
-   - **Never modifies the Windows Registry** (`no StuckRects3`, `no startup keys`, `no SPIF_UPDATEINIFILE`).
-   - Automatically restores `Shell_TrayWnd` and your original desktop work area on quit, tray exit, `Ctrl+C`, panic, or via `restore-taskbar.bat` / `--restore`.
-2. **Real Desktop Integration**:
-   - Reads real pinned taskbar `.lnk` shortcuts (`User Pinned\TaskBar`) and merges them with live open desktop windows (`EnumWindows` + `DWMWA_CLOAKED`).
-   - Extracts native `32×32` RGBA application icons (`WM_GETICON` / `SHGetFileInfoW` → `rune::Pixels`).
-   - Click app tiles to focus, restore, or minimize windows; launch closed pinned apps; right-click any app tile or island for a native context menu.
-   - Working **Start** (`Win`), **Search** (`Win+S`), **Task View** (`Win+Tab`), **Quick Settings** (`Win+A`), **Notifications & Calendar** (`Win+N`), **Show Desktop** (`Win+D`), live **CPU/RAM**, **Battery**, **Clock**, and **System Tray icon**.
-3. **Seelen-UI-Inspired Layouts & Themes (`lappy-taskbar` + `apps/lappy-taskbar`)**:
-   - **Layouts**: **Split Islands** (3 floating glass islands), **Floating Dock**, and **Full Bar**.
-   - **Themes**: **Obsidian**, **Frost Blue**, **Emerald**, and **Daylight**.
-   - **Click-Through Transparency**: Uses Rune's `OverlayInput::Regions` so clicks on gaps between islands or transparent areas pass directly through to windows underneath.
+1. **Real GPU Liquid Glass & Frozen Glass (`rune-fx` `Fx::lens`)**:
+   - Captures the desktop strip directly behind the taskbar at half resolution (`GetDC(NULL)` + `StretchBlt(HALFTONE)`) while excluding the overlay itself (`WDA_EXCLUDEFROMCAPTURE`, zero feedback loop), waking the GPU only when background pixels change (`0%` idle GPU).
+   - Executes real Snell's-law superellipse bevel refraction, chromatic RGB dispersion, sky Fresnel rim highlights, and Kawase pyramid frost blur directly on GPU surfaces.
+   - 4 Glass Materials: **Liquid Glass**, **Frozen Glass**, **Crystal Prism**, and **Smoked**.
+2. **True High-Resolution Native Icons (`64×64` Supersampled)**:
+   - Uses Windows Shell's `IShellItemImageFactory::GetImage(128×128)`, `PrivateExtractIconsW(128×128)`, and UWP `ApplicationFrameHost` child-PID resolution, then premultiplied-alpha area-downsamples to `64×64` RGBA for sharp rendering on high-DPI displays.
+3. **Pure In-Memory Windows 11 Replacement (`zero registry edits`)**:
+   - Hides `Shell_TrayWnd` via `ShowWindow(..., SW_HIDE)` and reserves work area via `SystemParametersInfoW(SPI_SETWORKAREA, ..., SPIF_SENDCHANGE)` (never `SPIF_UPDATEINIFILE`).
+   - Restores the native taskbar and original work area automatically on quit, tray exit, `Ctrl+C`, panic, or via `restore-taskbar.bat` / `--restore`.
 
 ---
 
 ## Quickstart
 
-### Replace Your Taskbar
+### Launch the Liquid Glass Replacement Taskbar
 ```powershell
 .\run-studio.bat
 ```
-- Click the **`⚙`** gear icon on the right island (or right-click any island / tray icon) to open **Taskbar Settings**.
+- Click **`⚙`** on the right island (or right-click any island / tray icon) to open **Taskbar Settings**.
 - Launch directly with Settings open: `.\run-studio.bat --settings`.
 
 ### Restore Native Windows Taskbar Anytime
@@ -41,6 +36,7 @@
 ### Tests & Headless Previews
 ```powershell
 cargo test --workspace
-cargo run --bin lappy-taskbar -- --snap taskbar-islands.png --scene islands --scale 2
-cargo run --bin lappy-taskbar -- --snap taskbar-dock.png --scene dock --scale 2
+cargo run --bin lappy-taskbar -- --snap taskbar-liquid.png --scene liquid --scale 2
+cargo run --bin lappy-taskbar -- --snap taskbar-frozen.png --scene frozen --scale 2
+cargo run --bin lappy-taskbar -- --snap taskbar-prism.png --scene prism --scale 2
 ```

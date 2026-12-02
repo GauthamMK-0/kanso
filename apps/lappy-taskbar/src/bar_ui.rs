@@ -1,18 +1,21 @@
-//! Seelen-UI-inspired Replacement Taskbar view (`bar_overlay_view`) and reusable
-//! shared renderer (`render_taskbar_strip`) used in both the live desktop overlay
-//! and the Settings window preview.
+//! Seelen-UI-inspired **Liquid Glass** & **Frozen Glass** Replacement Taskbar view (`bar_overlay_view`)
+//! and reusable preview strip (`render_static_preview_strip`).
 
 use std::collections::HashMap;
 
 use lappy_core::RgbaColor;
 use lappy_taskbar::{
-    BarLayout, BarPosition, BarThemePalette, ReplacementTaskbarConfig, TOOLTIP_HEADROOM_PT,
-    TaskbarEntry,
+    BarLayout, BarPosition, BarThemePalette, GlassStyle, ReplacementTaskbarConfig,
+    TOOLTIP_HEADROOM_PT, TaskbarEntry,
 };
 use lappy_win32::{actions, shell};
 use rune::tok::motion;
-use rune::{Color, Cx, El, Pixels, PopupItem, PopupMenu, PointerPress, SurfaceFit, TextStyle, Tx, col, el, oklch, row, text};
+use rune::{
+    Color, Cx, El, Pixels, PopupItem, PopupMenu, PointerPress, SurfaceFit, TextStyle, Tx, col,
+    effect, el, oklch, row, text,
+};
 
+use crate::compositor::{MARK_GLASS_ISLAND, MARK_GLASS_TOOLTIP};
 use crate::state::{BarOverlayState, LiveTelemetry, apply_bar_config_from_overlay};
 
 fn rgba_to_color(c: RgbaColor) -> Color {
@@ -24,7 +27,7 @@ fn rgba_to_color(c: RgbaColor) -> Color {
 pub fn bar_overlay_view(s: &BarOverlayState, _cx: &mut Cx<BarOverlayState>) -> El {
     let cfg = &s.config;
     let pal = cfg.theme.palette();
-    let accent = oklch(0.72, 0.16, pal.accent_hue);
+    let accent = oklch(0.74, 0.17, pal.accent_hue);
     let margin = cfg.effective_margin();
     let bar_h = cfg.bar_height.clamp(42.0, 64.0);
 
@@ -61,16 +64,24 @@ fn tooltip_strip(hovered: Option<&TaskbarEntry>, pal: BarThemePalette) -> El {
         band = band.child(
             el()
                 .key("hover-tooltip-pill")
-                .px(12.0)
-                .py(5.0)
-                .max_w(380.0)
-                .radius(9.0)
-                .fill(rgba_to_color(pal.surface))
-                .border(0.75, rgba_to_color(pal.border))
-                .shadow(2.0, 8.0, Color::BLACK.alpha(0.35))
+                .px(13.0)
+                .py(5.5)
+                .max_w(400.0)
+                .radius(10.0)
+                .clip_rounded(10.0)
+                .fill(rgba_to_color(pal.surface).alpha(0.35))
+                .border(0.85, rgba_to_color(pal.border))
+                .shadow(3.0, 12.0, Color::BLACK.alpha(0.38))
+                .child(
+                    effect(MARK_GLASS_TOOLTIP)
+                        .effect_backdrop(true)
+                        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                        .radius(10.0)
+                        .inert(),
+                )
                 .child(
                     text(&entry.tooltip)
-                        .font(TextStyle::new(11.0, 550.0))
+                        .font(TextStyle::new(11.0, 560.0))
                         .color(rgba_to_color(pal.text))
                         .truncate(),
                 ),
@@ -87,7 +98,7 @@ fn render_overlay_strip(
     margin: f32,
 ) -> El {
     let cfg = &s.config;
-    let surface = rgba_to_color(pal.surface);
+    let glass_wash = rgba_to_color(pal.surface);
     let border = rgba_to_color(pal.border);
     let radius = cfg.effective_radius();
 
@@ -95,20 +106,20 @@ fn render_overlay_strip(
     let pad_bot = if cfg.position == BarPosition::Bottom { margin } else { 0.0 };
 
     let left_cluster = build_left_cluster_overlay(pal, accent);
-    let center_dock = build_center_dock_overlay(&s.entries, &s.icons, pal, accent);
+    let center_dock = build_center_dock_overlay(&s.entries, &s.icons, pal, accent, bar_h);
     let right_cluster = build_right_cluster_overlay(&s.telemetry, cfg, pal, accent);
 
     match cfg.layout {
         BarLayout::SplitIslands => {
-            let left_island = island_shell("island-left", surface, border, radius, bar_h)
+            let left_island = island_shell("island-left", glass_wash, border, radius, bar_h)
                 .hit()
-                .px(8.0)
+                .px(9.0)
                 .on_secondary_press(|st: &mut BarOverlayState, press, tx| {
                     open_bar_context_menu(st, press, tx);
                 })
                 .child(left_cluster);
 
-            let center_island = island_shell("island-center", surface, border, radius, bar_h)
+            let center_island = island_shell("island-center", glass_wash, border, radius, bar_h)
                 .hit()
                 .px(10.0)
                 .on_secondary_press(|st: &mut BarOverlayState, press, tx| {
@@ -116,7 +127,7 @@ fn render_overlay_strip(
                 })
                 .child(center_dock);
 
-            let right_island = island_shell("island-right", surface, border, radius, bar_h)
+            let right_island = island_shell("island-right", glass_wash, border, radius, bar_h)
                 .hit()
                 .px(10.0)
                 .on_secondary_press(|st: &mut BarOverlayState, press, tx| {
@@ -130,7 +141,6 @@ fn render_overlay_strip(
                 .h_full()
                 .pt(pad_top)
                 .pb(pad_bot)
-                // Center dock first so it stays strictly centered on the display
                 .child(
                     row()
                         .key("center-slot")
@@ -155,10 +165,10 @@ fn render_overlay_strip(
                 )
         }
         BarLayout::FloatingDock => {
-            let dock = island_shell("floating-dock-pill", surface, border, radius, bar_h)
+            let dock = island_shell("floating-dock-pill", glass_wash, border, radius, bar_h)
                 .hit()
-                .px(10.0)
-                .gap(8.0)
+                .px(11.0)
+                .gap(9.0)
                 .on_secondary_press(|st: &mut BarOverlayState, press, tx| {
                     open_bar_context_menu(st, press, tx);
                 })
@@ -183,12 +193,18 @@ fn render_overlay_strip(
                 .hit()
                 .w_full()
                 .h(bar_h)
-                .px(12.0)
-                .fill(surface)
+                .px(14.0)
+                .fill(glass_wash)
                 .border(0.75, border)
                 .on_secondary_press(|st: &mut BarOverlayState, press, tx| {
                     open_bar_context_menu(st, press, tx);
                 })
+                .child(
+                    effect(MARK_GLASS_ISLAND)
+                        .effect_backdrop(true)
+                        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                        .inert(),
+                )
                 .child(
                     row()
                         .key("full-center-slot")
@@ -223,36 +239,59 @@ fn island_shell(key: &str, surface: Color, border: Color, radius: f32, bar_h: f3
         .clip_rounded(radius)
         .fill(surface)
         .border(0.85, border)
-        .shadow(3.0, 12.0, Color::BLACK.alpha(0.32))
+        .shadow(4.0, 16.0, Color::BLACK.alpha(0.36))
         .center_y()
         .motion(motion::SNAPPY)
+        .child(
+            effect(MARK_GLASS_ISLAND)
+                .effect_backdrop(true)
+                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .radius(radius)
+                .inert(),
+        )
 }
 
 fn divider(pal: BarThemePalette) -> El {
     el().w(1.0)
-        .h(20.0)
+        .h(22.0)
         .radius(0.5)
-        .fill(rgba_to_color(pal.border))
+        .fill(rgba_to_color(pal.border).alpha(0.65))
 }
 
-/// Clean geometric 4-pane Windows Start emblem built with Rune primitives (no emoji font gaps).
 fn start_grid_glyph(accent: Color, text_col: Color) -> El {
-    let sq = |c: Color| el().size(6.0, 6.0).radius(1.5).fill(c);
+    let sq = |c: Color| el().size(6.5, 6.5).radius(1.6).fill(c);
     col()
         .gap(2.0)
-        .child(row().gap(2.0).child(sq(accent)).child(sq(text_col.alpha(0.9))))
-        .child(row().gap(2.0).child(sq(text_col.alpha(0.9))).child(sq(accent)))
+        .child(row().gap(2.0).child(sq(accent)).child(sq(text_col.alpha(0.92))))
+        .child(row().gap(2.0).child(sq(text_col.alpha(0.92))).child(sq(accent)))
+}
+
+fn search_glass_glyph(muted: Color) -> El {
+    row()
+        .center_y()
+        .gap(6.0)
+        .child(
+            el().size(11.0, 11.0)
+                .radius(5.5)
+                .border(1.4, muted.alpha(0.9))
+                .fill(Color::TRANSPARENT),
+        )
+        .child(
+            text("Search")
+                .font(TextStyle::new(11.0, 540.0))
+                .color(muted),
+        )
 }
 
 fn build_left_cluster_overlay(pal: BarThemePalette, accent: Color) -> El {
     let chip = rgba_to_color(pal.chip_bg);
-    let hover = accent.alpha(0.24);
+    let hover = accent.alpha(0.28);
     let txt = rgba_to_color(pal.text);
     let muted = rgba_to_color(pal.text_muted);
 
     row()
         .key("left-cluster")
-        .gap(4.0)
+        .gap(5.0)
         .center_y()
         .child(
             el()
@@ -260,7 +299,7 @@ fn build_left_cluster_overlay(pal: BarThemePalette, accent: Color) -> El {
                 .role("button")
                 .label("Start Menu")
                 .focusable(true)
-                .size(34.0, 34.0)
+                .size(35.0, 35.0)
                 .radius(10.0)
                 .fill(chip)
                 .hover(hover)
@@ -275,21 +314,15 @@ fn build_left_cluster_overlay(pal: BarThemePalette, accent: Color) -> El {
                 .role("button")
                 .label("Search")
                 .focusable(true)
-                .h(32.0)
-                .px(10.0)
-                .radius(9.0)
+                .h(33.0)
+                .px(11.0)
+                .radius(9.5)
                 .fill(chip)
                 .hover(hover)
                 .press_scale(0.95)
                 .center_y()
-                .gap(5.0)
                 .on_press(|_: &mut BarOverlayState| actions::open_search())
-                .child(
-                    text("Search")
-                        .font(TextStyle::new(11.0, 520.0))
-                        .color(muted)
-                        .a11y_hidden(),
-                ),
+                .child(search_glass_glyph(muted).a11y_hidden()),
         )
         .child(
             el()
@@ -297,16 +330,18 @@ fn build_left_cluster_overlay(pal: BarThemePalette, accent: Color) -> El {
                 .role("button")
                 .label("Task View")
                 .focusable(true)
-                .size(32.0, 32.0)
-                .radius(9.0)
+                .size(33.0, 33.0)
+                .radius(9.5)
                 .hover(hover)
                 .press_scale(0.92)
                 .center()
                 .on_press(|_: &mut BarOverlayState| actions::open_task_view())
                 .child(
-                    text("⊞")
-                        .font(TextStyle::new(13.0, 500.0))
-                        .color(muted)
+                    row()
+                        .gap(2.0)
+                        .center_y()
+                        .child(el().size(6.0, 10.0).radius(1.5).border(1.2, muted))
+                        .child(el().size(6.0, 10.0).radius(1.5).fill(accent.alpha(0.75)))
                         .a11y_hidden(),
                 ),
         )
@@ -317,8 +352,9 @@ fn build_center_dock_overlay(
     icons: &HashMap<String, Pixels>,
     pal: BarThemePalette,
     accent: Color,
+    bar_h: f32,
 ) -> El {
-    let mut row_dock = row().key("center-app-dock").gap(4.0).center_y();
+    let mut row_dock = row().key("center-app-dock").gap(4.5).center_y();
     let chip = rgba_to_color(pal.chip_bg);
     let active_bg = rgba_to_color(pal.active_chip_bg);
     let txt = rgba_to_color(pal.text);
@@ -332,11 +368,14 @@ fn build_center_dock_overlay(
         );
     }
 
-    // Cap to 14 entries cleanly so the center dock stays sleek
-    for entry in entries.iter().take(14) {
+    let tile_sz = (bar_h - 8.0).clamp(34.0, 46.0);
+    let icon_sz = (bar_h * 0.54).clamp(22.0, 30.0);
+
+    for entry in entries.iter().take(15) {
         let is_running = !entry.windows.is_empty();
         let is_focused = entry.is_focused;
         let is_min = entry.is_minimized;
+        let multi = entry.windows.len() > 1;
 
         let tile_bg = if is_focused {
             active_bg
@@ -346,16 +385,19 @@ fn build_center_dock_overlay(
             Color::TRANSPARENT
         };
         let tile_border = if is_focused {
-            accent.alpha(0.65)
+            accent.alpha(0.78)
+        } else if is_running {
+            rgba_to_color(pal.border).alpha(0.45)
         } else {
             Color::TRANSPARENT
         };
 
         let icon_node = if let Some(pixels) = icons.get(&entry.icon_key) {
             el()
-                .size(22.0, 22.0)
-                .radius(5.0)
-                .clip_rounded(5.0)
+                .size(icon_sz, icon_sz)
+                .radius(6.5)
+                .clip_rounded(6.5)
+                .shadow(1.5, 4.0, Color::BLACK.alpha(0.32))
                 .pixels_fit(pixels, SurfaceFit::Fit)
         } else {
             let letter = entry
@@ -366,26 +408,42 @@ fn build_center_dock_overlay(
                 .to_uppercase()
                 .to_string();
             el()
-                .size(22.0, 22.0)
-                .radius(6.0)
-                .fill(oklch(0.60, 0.16, entry.accent_hue))
+                .size(icon_sz, icon_sz)
+                .radius(7.0)
+                .fill(oklch(0.62, 0.17, entry.accent_hue))
+                .border(0.6, Color::WHITE.alpha(0.35))
+                .shadow(1.5, 4.0, Color::BLACK.alpha(0.28))
                 .center()
                 .child(
                     text(letter)
-                        .font(TextStyle::new(11.0, 700.0))
+                        .font(TextStyle::new(12.0, 700.0))
                         .color(Color::WHITE)
                         .a11y_hidden(),
                 )
         };
 
-        let dot = if is_focused {
-            el().size(16.0, 3.0).radius(1.5).fill(accent)
+        let indicator = if is_focused {
+            if multi {
+                row()
+                    .gap(2.0)
+                    .child(el().size(13.0, 3.0).radius(1.5).fill(accent))
+                    .child(el().size(4.0, 3.0).radius(1.5).fill(accent.alpha(0.75)))
+            } else {
+                row().child(el().size(16.0, 3.0).radius(1.5).fill(accent))
+            }
         } else if is_running && !is_min {
-            el().size(6.0, 3.0).radius(1.5).fill(txt.alpha(0.75))
+            if multi {
+                row()
+                    .gap(2.0)
+                    .child(el().size(6.0, 3.0).radius(1.5).fill(txt.alpha(0.82)))
+                    .child(el().size(3.5, 3.0).radius(1.5).fill(txt.alpha(0.55)))
+            } else {
+                row().child(el().size(7.0, 3.0).radius(1.5).fill(txt.alpha(0.82)))
+            }
         } else if is_running {
-            el().size(4.0, 3.0).radius(1.5).fill(muted.alpha(0.6))
+            row().child(el().size(4.0, 3.0).radius(1.5).fill(muted.alpha(0.65)))
         } else {
-            el().size(4.0, 3.0).fill(Color::TRANSPARENT)
+            row().child(el().size(4.0, 3.0).fill(Color::TRANSPARENT))
         };
 
         let hover_id = entry.id.clone();
@@ -399,15 +457,15 @@ fn build_center_dock_overlay(
                 .role("button")
                 .label(entry.label.as_str())
                 .focusable(true)
-                .size(38.0, 38.0)
-                .radius(10.0)
+                .size(tile_sz, tile_sz)
+                .radius(11.0)
                 .fill(tile_bg)
-                .border(if is_focused { 0.85 } else { 0.0 }, tile_border)
-                .hover(accent.alpha(0.22))
+                .border(if is_focused || is_running { 0.85 } else { 0.0 }, tile_border)
+                .hover(accent.alpha(0.24))
                 .press_scale(0.90)
                 .motion(motion::SNAPPY)
                 .center()
-                .gap(2.0)
+                .gap(2.5)
                 .on_hover_change(move |st: &mut BarOverlayState, inside, _tx| {
                     if inside {
                         st.hovered_entry_id = Some(hover_id.clone());
@@ -426,7 +484,7 @@ fn build_center_dock_overlay(
                     open_entry_context_menu(&ctx_entry, press, tx);
                 })
                 .child(icon_node)
-                .child(dot),
+                .child(indicator),
         );
     }
 
@@ -440,7 +498,7 @@ fn build_right_cluster_overlay(
     accent: Color,
 ) -> El {
     let chip = rgba_to_color(pal.chip_bg);
-    let hover = accent.alpha(0.24);
+    let hover = accent.alpha(0.26);
     let txt = rgba_to_color(pal.text);
     let muted = rgba_to_color(pal.text_muted);
 
@@ -450,15 +508,15 @@ fn build_right_cluster_overlay(
         row_right = row_right.child(
             row()
                 .key("btn-telemetry")
-                .h(30.0)
-                .px(9.0)
-                .radius(8.0)
+                .h(31.0)
+                .px(10.0)
+                .radius(8.5)
                 .fill(chip)
                 .center_y()
                 .child(
                     text("CPU 99% · RAM 99%")
                         .live_text(&telemetry.cpu_ram_short)
-                        .font(TextStyle::new(10.5, 550.0).features("'tnum' 1"))
+                        .font(TextStyle::new(10.5, 560.0).features("'tnum' 1"))
                         .color(muted),
                 ),
         );
@@ -471,19 +529,18 @@ fn build_right_cluster_overlay(
                 .role("button")
                 .label("Quick Settings")
                 .focusable(true)
-                .h(30.0)
-                .px(8.0)
-                .radius(8.0)
+                .h(31.0)
+                .px(9.0)
+                .radius(8.5)
                 .fill(chip)
                 .hover(hover)
                 .press_scale(0.95)
                 .center_y()
-                .gap(5.0)
                 .on_press(|_: &mut BarOverlayState| actions::open_quick_settings())
                 .child(
                     text("⚡100%")
                         .live_text(&telemetry.battery_text)
-                        .font(TextStyle::new(10.5, 580.0).features("'tnum' 1"))
+                        .font(TextStyle::new(10.5, 600.0).features("'tnum' 1"))
                         .color(txt)
                         .a11y_hidden(),
                 ),
@@ -494,9 +551,10 @@ fn build_right_cluster_overlay(
                 .role("button")
                 .label("Clock & Notifications")
                 .focusable(true)
-                .h(34.0)
-                .px(9.0)
-                .radius(8.0)
+                .h(35.0)
+                .px(10.0)
+                .radius(8.5)
+                .fill(if pal.dark { Color::TRANSPARENT } else { chip })
                 .hover(hover)
                 .press_scale(0.95)
                 .center()
@@ -504,14 +562,14 @@ fn build_right_cluster_overlay(
                 .child(
                     text("88:88")
                         .live_text(&telemetry.clock_hm)
-                        .font(TextStyle::new(11.5, 650.0).features("'tnum' 1"))
+                        .font(TextStyle::new(11.5, 670.0).features("'tnum' 1"))
                         .color(txt)
                         .a11y_hidden(),
                 )
                 .child(
                     text("Wed, Dec 2")
                         .live_text(&telemetry.date_short)
-                        .font(TextStyle::new(9.0, 450.0))
+                        .font(TextStyle::new(9.0, 480.0))
                         .color(muted)
                         .a11y_hidden(),
                 ),
@@ -522,8 +580,8 @@ fn build_right_cluster_overlay(
                 .role("button")
                 .label("Taskbar Settings")
                 .focusable(true)
-                .size(30.0, 30.0)
-                .radius(8.0)
+                .size(31.0, 31.0)
+                .radius(8.5)
                 .fill(chip)
                 .hover(hover)
                 .press_scale(0.92)
@@ -536,7 +594,7 @@ fn build_right_cluster_overlay(
                 })
                 .child(
                     text("⚙")
-                        .font(TextStyle::new(13.0, 600.0))
+                        .font(TextStyle::new(14.0, 600.0))
                         .color(accent)
                         .a11y_hidden(),
                 ),
@@ -549,7 +607,7 @@ fn build_right_cluster_overlay(
                 .focusable(true)
                 .size(6.0, 26.0)
                 .radius(3.0)
-                .fill(rgba_to_color(pal.border))
+                .fill(rgba_to_color(pal.border).alpha(0.75))
                 .hover(accent)
                 .on_press(|_: &mut BarOverlayState| actions::show_desktop()),
         );
@@ -605,6 +663,7 @@ fn open_entry_context_menu(entry: &TaskbarEntry, press: PointerPress, tx: &mut T
 
 fn open_bar_context_menu(st: &mut BarOverlayState, press: PointerPress, tx: &mut Tx) {
     let layout = st.config.layout;
+    let glass = st.config.glass_style;
     let hide_label = if st.config.hide_native_taskbar {
         "Show Native Windows Taskbar"
     } else {
@@ -624,9 +683,20 @@ fn open_bar_context_menu(st: &mut BarOverlayState, press: PointerPress, tx: &mut
         },
     );
 
+    let glass_menu = PopupMenu::picker(
+        [
+            ("glass-liquid", "Liquid Glass (Refractive)"),
+            ("glass-frozen", "Frozen Glass (Frosted)"),
+            ("glass-prism", "Crystal Prism (Clear)"),
+            ("glass-smoked", "Smoked Glass"),
+        ],
+        glass.id(),
+    );
+
     let menu = PopupMenu::new()
         .item(PopupItem::new("settings", "Open LappyTools Taskbar Settings..."))
         .submenu("Taskbar Layout", layout_menu)
+        .submenu("Glass Material", glass_menu)
         .item(PopupItem::new("toggle-native", hide_label))
         .separator()
         .item(PopupItem::new("restore-quit", "Restore Windows Taskbar & Quit"));
@@ -651,6 +721,22 @@ fn open_bar_context_menu(st: &mut BarOverlayState, press: PointerPress, tx: &mut
                 st.config.layout = BarLayout::FullBar;
                 apply_bar_config_from_overlay(st.config.clone(), &st.shared_config, &st.app_handle);
             }
+            Some("glass-liquid") => {
+                st.config.select_glass_style(GlassStyle::LiquidGlass);
+                apply_bar_config_from_overlay(st.config.clone(), &st.shared_config, &st.app_handle);
+            }
+            Some("glass-frozen") => {
+                st.config.select_glass_style(GlassStyle::FrozenGlass);
+                apply_bar_config_from_overlay(st.config.clone(), &st.shared_config, &st.app_handle);
+            }
+            Some("glass-prism") => {
+                st.config.select_glass_style(GlassStyle::CrystalPrism);
+                apply_bar_config_from_overlay(st.config.clone(), &st.shared_config, &st.app_handle);
+            }
+            Some("glass-smoked") => {
+                st.config.select_glass_style(GlassStyle::SmokedGlass);
+                apply_bar_config_from_overlay(st.config.clone(), &st.shared_config, &st.app_handle);
+            }
             Some("toggle-native") => {
                 st.config.hide_native_taskbar = !st.config.hide_native_taskbar;
                 apply_bar_config_from_overlay(st.config.clone(), &st.shared_config, &st.app_handle);
@@ -668,15 +754,15 @@ fn open_bar_context_menu(st: &mut BarOverlayState, press: PointerPress, tx: &mut
     });
 }
 
-/// Non-interactive preview of the active taskbar strip used inside `settings_ui` & `--snap`.
+/// Interactive preview strip used inside `settings_ui` & `--snap` with real `Fx::lens` Liquid / Frozen Glass.
 pub fn render_static_preview_strip(
     cfg: &ReplacementTaskbarConfig,
     entries: &[TaskbarEntry],
     telemetry: &LiveTelemetry,
 ) -> El {
     let pal = cfg.theme.palette();
-    let accent = oklch(0.72, 0.16, pal.accent_hue);
-    let surface = rgba_to_color(pal.surface);
+    let accent = oklch(0.74, 0.17, pal.accent_hue);
+    let glass_wash = rgba_to_color(pal.surface);
     let border = rgba_to_color(pal.border);
     let radius = cfg.effective_radius();
     let bar_h = cfg.bar_height.clamp(42.0, 64.0);
@@ -688,29 +774,30 @@ pub fn render_static_preview_strip(
     let muted = rgba_to_color(pal.text_muted);
 
     let left_cluster = row()
-        .gap(4.0)
+        .gap(5.0)
         .center_y()
         .child(
-            el().size(32.0, 32.0)
-                .radius(9.0)
+            el().size(33.0, 33.0)
+                .radius(9.5)
                 .fill(chip)
                 .center()
                 .child(start_grid_glyph(accent, txt)),
         )
         .child(
             row()
-                .h(30.0)
-                .px(9.0)
-                .radius(8.0)
+                .h(31.0)
+                .px(10.0)
+                .radius(8.5)
                 .fill(chip)
                 .center_y()
-                .child(text("Search").font(TextStyle::new(10.5, 520.0)).color(muted)),
+                .child(search_glass_glyph(muted)),
         );
 
-    let mut dock = row().gap(4.0).center_y();
+    let mut dock = row().gap(4.5).center_y();
     for entry in entries.iter().take(5) {
         let is_running = !entry.windows.is_empty();
         let is_focused = entry.is_focused;
+        let multi = entry.windows.len() > 1;
         let bg = if is_focused {
             active_bg
         } else if is_running {
@@ -725,33 +812,42 @@ pub fn render_static_preview_strip(
             .unwrap_or('A')
             .to_uppercase()
             .to_string();
-        let dot = if is_focused {
-            el().size(14.0, 3.0).radius(1.5).fill(accent)
+        let indicator = if is_focused {
+            if multi {
+                row()
+                    .gap(2.0)
+                    .child(el().size(12.0, 3.0).radius(1.5).fill(accent))
+                    .child(el().size(4.0, 3.0).radius(1.5).fill(accent.alpha(0.75)))
+            } else {
+                row().child(el().size(15.0, 3.0).radius(1.5).fill(accent))
+            }
         } else if is_running {
-            el().size(5.0, 3.0).radius(1.5).fill(txt.alpha(0.7))
+            row().child(el().size(6.0, 3.0).radius(1.5).fill(txt.alpha(0.78)))
         } else {
-            el().size(4.0, 3.0).fill(Color::TRANSPARENT)
+            row().child(el().size(4.0, 3.0).fill(Color::TRANSPARENT))
         };
         dock = dock.child(
             col()
-                .size(34.0, 34.0)
-                .radius(9.0)
+                .size(37.0, 37.0)
+                .radius(10.0)
                 .fill(bg)
-                .border(if is_focused { 0.8 } else { 0.0 }, accent.alpha(0.65))
+                .border(if is_focused { 0.85 } else { 0.0 }, accent.alpha(0.75))
                 .center()
                 .gap(2.0)
                 .child(
-                    el().size(20.0, 20.0)
-                        .radius(5.0)
-                        .fill(oklch(0.60, 0.16, entry.accent_hue))
+                    el().size(22.0, 22.0)
+                        .radius(6.0)
+                        .fill(oklch(0.62, 0.17, entry.accent_hue))
+                        .border(0.6, Color::WHITE.alpha(0.4))
+                        .shadow(1.5, 4.0, Color::BLACK.alpha(0.28))
                         .center()
                         .child(
                             text(letter)
-                                .font(TextStyle::new(10.0, 700.0))
+                                .font(TextStyle::new(11.0, 700.0))
                                 .color(Color::WHITE),
                         ),
                 )
-                .child(dot),
+                .child(indicator),
         );
     }
 
@@ -759,33 +855,36 @@ pub fn render_static_preview_strip(
     if cfg.show_system_metrics {
         right_cluster = right_cluster.child(
             row()
-                .h(28.0)
-                .px(8.0)
-                .radius(7.0)
+                .h(29.0)
+                .px(8.5)
+                .radius(8.0)
                 .fill(chip)
                 .center_y()
                 .child(
                     text("CPU 8% · RAM 54%")
                         .live_text(&telemetry.cpu_ram_short)
-                        .font(TextStyle::new(10.0, 550.0).features("'tnum' 1"))
+                        .font(TextStyle::new(10.0, 560.0).features("'tnum' 1"))
                         .color(muted),
                 ),
         );
     }
     right_cluster = right_cluster.child(
         col()
-            .px(7.0)
+            .h(29.0)
+            .px(8.5)
+            .radius(8.0)
+            .fill(if pal.dark { Color::TRANSPARENT } else { chip })
             .center()
             .child(
                 text("14:48")
                     .live_text(&telemetry.clock_hm)
-                    .font(TextStyle::new(11.0, 650.0).features("'tnum' 1"))
+                    .font(TextStyle::new(11.0, 670.0).features("'tnum' 1"))
                     .color(txt),
             )
             .child(
                 text("Wed, Dec 2")
                     .live_text(&telemetry.date_short)
-                    .font(TextStyle::new(8.5, 450.0))
+                    .font(TextStyle::new(8.5, 480.0))
                     .color(muted),
             ),
     );
@@ -796,25 +895,37 @@ pub fn render_static_preview_strip(
             .w_full()
             .h(bar_h)
             .px(margin)
-            .child(row().w_full().h_full().center().child(
-                island_shell("pv-center", surface, border, radius, bar_h).px(8.0).child(dock),
-            ))
+            .child(
+                row().w_full().h_full().center().child(
+                    island_shell("pv-center", glass_wash, border, radius, bar_h)
+                        .px(9.0)
+                        .child(dock),
+                ),
+            )
             .child(
                 row()
                     .pin(Some(margin), Some(0.0), None, Some(0.0))
                     .center_y()
-                    .child(island_shell("pv-left", surface, border, radius, bar_h).px(7.0).child(left_cluster)),
+                    .child(
+                        island_shell("pv-left", glass_wash, border, radius, bar_h)
+                            .px(8.0)
+                            .child(left_cluster),
+                    ),
             )
             .child(
                 row()
                     .pin(None, Some(0.0), Some(margin), Some(0.0))
                     .center_y()
-                    .child(island_shell("pv-right", surface, border, radius, bar_h).px(7.0).child(right_cluster)),
+                    .child(
+                        island_shell("pv-right", glass_wash, border, radius, bar_h)
+                            .px(8.0)
+                            .child(right_cluster),
+                    ),
             ),
         BarLayout::FloatingDock => row().key("preview-bar-strip").w_full().h(bar_h).center().child(
-            island_shell("pv-dock", surface, border, radius, bar_h)
-                .px(9.0)
-                .gap(7.0)
+            island_shell("pv-dock", glass_wash, border, radius, bar_h)
+                .px(10.0)
+                .gap(8.0)
                 .child(left_cluster)
                 .child(divider(pal))
                 .child(dock)
@@ -825,9 +936,15 @@ pub fn render_static_preview_strip(
             .key("preview-bar-strip")
             .w_full()
             .h(bar_h)
-            .px(10.0)
-            .fill(surface)
+            .px(12.0)
+            .fill(glass_wash)
             .border(0.75, border)
+            .child(
+                effect(MARK_GLASS_ISLAND)
+                    .effect_backdrop(true)
+                    .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                    .inert(),
+            )
             .child(row().w_full().h_full().center().child(dock))
             .child(
                 row()

@@ -1,9 +1,9 @@
 //! Seelen-UI-inspired Windows 11 Replacement Taskbar domain model for **LappyTools**.
 //!
 //! Defines layout modes ([`BarLayout`]: Split Islands, Floating Dock, Full Bar),
-//! themes ([`BarTheme`]), positioning ([`BarPosition`]), configuration
-//! ([`ReplacementTaskbarConfig`]), and live pinned + running window merging
-//! ([`merge_taskbar_entries`]).
+//! themes ([`BarTheme`]), Liquid/Frozen Glass optical materials ([`GlassStyle`], [`GlassParams`]),
+//! positioning ([`BarPosition`]), configuration ([`ReplacementTaskbarConfig`]),
+//! and live pinned + running window merging ([`merge_taskbar_entries`]).
 
 use lappy_core::RgbaColor;
 use lappy_win32::{DesktopWindow, PinnedShortcut};
@@ -16,7 +16,7 @@ pub enum BarLayout {
     SplitIslands,
     /// Single centered floating dock pill containing Start, Apps, System telemetry & Clock.
     FloatingDock,
-    /// Sleek edge-to-edge full-width taskbar with rounded subtle elevation.
+    /// Sleek edge-to-edge full-width taskbar with optical glass sheen.
     FullBar,
 }
 
@@ -62,6 +62,103 @@ impl BarPosition {
     }
 }
 
+/// Optical material preset driving `rune_fx::Fx::lens(LensParams)`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GlassStyle {
+    /// Curved refractive bevel (`n = 1.5`), subtle dispersion, bright sky Fresnel rim, balanced frost.
+    #[default]
+    LiquidGlass,
+    /// Heavy Kawase frosted diffusion (`92%` frost), gentle soft rim, frosted Arctic glass feel.
+    FrozenGlass,
+    /// Unfrosted ultra-clear lens with pronounced chromatic prism dispersion & curved bevel magnification.
+    CrystalPrism,
+    /// Deep smoked obsidian glass with calm rim and higher tint legibility.
+    SmokedGlass,
+}
+
+/// Physical parameters passed to `rune_fx::LensParams`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GlassParams {
+    pub bevel_pt: f32,
+    pub depth_pt: f32,
+    pub dispersion: f32,
+    pub magnification: f32,
+    pub frost: f32,
+    pub rim: f32,
+    pub tint_amount: f32,
+}
+
+impl GlassStyle {
+    pub const ALL: [Self; 4] = [
+        Self::LiquidGlass,
+        Self::FrozenGlass,
+        Self::CrystalPrism,
+        Self::SmokedGlass,
+    ];
+
+    #[must_use]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::LiquidGlass => "glass-liquid",
+            Self::FrozenGlass => "glass-frozen",
+            Self::CrystalPrism => "glass-prism",
+            Self::SmokedGlass => "glass-smoked",
+        }
+    }
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::LiquidGlass => "Liquid Glass",
+            Self::FrozenGlass => "Frozen Glass",
+            Self::CrystalPrism => "Crystal Prism",
+            Self::SmokedGlass => "Smoked",
+        }
+    }
+
+    #[must_use]
+    pub const fn defaults(self) -> GlassParams {
+        match self {
+            Self::LiquidGlass => GlassParams {
+                bevel_pt: 14.0,
+                depth_pt: 16.0,
+                dispersion: 0.22,
+                magnification: 1.04,
+                frost: 0.36,
+                rim: 2.15,
+                tint_amount: 0.24,
+            },
+            Self::FrozenGlass => GlassParams {
+                bevel_pt: 9.0,
+                depth_pt: 8.0,
+                dispersion: 0.06,
+                magnification: 1.01,
+                frost: 0.92,
+                rim: 1.75,
+                tint_amount: 0.40,
+            },
+            Self::CrystalPrism => GlassParams {
+                bevel_pt: 18.0,
+                depth_pt: 22.0,
+                dispersion: 0.36,
+                magnification: 1.06,
+                frost: 0.08,
+                rim: 2.45,
+                tint_amount: 0.14,
+            },
+            Self::SmokedGlass => GlassParams {
+                bevel_pt: 6.0,
+                depth_pt: 5.0,
+                dispersion: 0.02,
+                magnification: 1.00,
+                frost: 0.70,
+                rim: 1.10,
+                tint_amount: 0.62,
+            },
+        }
+    }
+}
+
 /// Visual color palette for the replacement taskbar.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum BarTheme {
@@ -77,6 +174,7 @@ pub enum BarTheme {
 pub struct BarThemePalette {
     pub dark: bool,
     pub surface: RgbaColor,
+    pub glass_tint: RgbaColor,
     pub border: RgbaColor,
     pub chip_bg: RgbaColor,
     pub active_chip_bg: RgbaColor,
@@ -108,50 +206,54 @@ impl BarTheme {
         match self {
             Self::ObsidianGlass => BarThemePalette {
                 dark: true,
-                surface: RgbaColor::new(16, 19, 27, 232),
-                border: RgbaColor::new(255, 255, 255, 42),
-                chip_bg: RgbaColor::new(255, 255, 255, 18),
-                active_chip_bg: RgbaColor::new(56, 189, 248, 52),
-                text: RgbaColor::new(244, 247, 252, 255),
-                text_muted: RgbaColor::new(168, 179, 198, 255),
+                surface: RgbaColor::new(14, 18, 28, 72),
+                glass_tint: RgbaColor::rgb(12, 18, 30),
+                border: RgbaColor::new(255, 255, 255, 62),
+                chip_bg: RgbaColor::new(255, 255, 255, 24),
+                active_chip_bg: RgbaColor::new(56, 189, 248, 66),
+                text: RgbaColor::new(246, 249, 255, 255),
+                text_muted: RgbaColor::new(192, 204, 224, 255),
                 accent_hue: 205.0,
             },
             Self::MidnightFrost => BarThemePalette {
                 dark: true,
-                surface: RgbaColor::new(12, 26, 44, 224),
-                border: RgbaColor::new(125, 211, 252, 64),
-                chip_bg: RgbaColor::new(186, 230, 253, 22),
-                active_chip_bg: RgbaColor::new(59, 130, 246, 68),
-                text: RgbaColor::new(240, 248, 255, 255),
-                text_muted: RgbaColor::new(165, 194, 224, 255),
-                accent_hue: 225.0,
+                surface: RgbaColor::new(12, 28, 52, 76),
+                glass_tint: RgbaColor::rgb(14, 44, 88),
+                border: RgbaColor::new(150, 224, 255, 80),
+                chip_bg: RgbaColor::new(186, 230, 253, 28),
+                active_chip_bg: RgbaColor::new(59, 130, 246, 78),
+                text: RgbaColor::new(244, 250, 255, 255),
+                text_muted: RgbaColor::new(186, 214, 242, 255),
+                accent_hue: 222.0,
             },
             Self::EmeraldCarbon => BarThemePalette {
                 dark: true,
-                surface: RgbaColor::new(12, 28, 24, 230),
-                border: RgbaColor::new(110, 231, 183, 56),
-                chip_bg: RgbaColor::new(167, 243, 208, 20),
-                active_chip_bg: RgbaColor::new(16, 185, 129, 64),
-                text: RgbaColor::new(238, 252, 246, 255),
-                text_muted: RgbaColor::new(158, 208, 188, 255),
+                surface: RgbaColor::new(10, 32, 26, 74),
+                glass_tint: RgbaColor::rgb(10, 54, 42),
+                border: RgbaColor::new(130, 244, 204, 72),
+                chip_bg: RgbaColor::new(167, 243, 208, 24),
+                active_chip_bg: RgbaColor::new(16, 185, 129, 76),
+                text: RgbaColor::new(240, 253, 248, 255),
+                text_muted: RgbaColor::new(174, 224, 204, 255),
                 accent_hue: 162.0,
             },
             Self::DaylightGlass => BarThemePalette {
                 dark: false,
-                surface: RgbaColor::new(244, 247, 252, 236),
-                border: RgbaColor::new(15, 23, 42, 34),
-                chip_bg: RgbaColor::new(15, 23, 42, 14),
-                active_chip_bg: RgbaColor::new(37, 99, 235, 36),
-                text: RgbaColor::new(18, 24, 38, 255),
-                text_muted: RgbaColor::new(78, 89, 110, 255),
-                accent_hue: 245.0,
+                surface: RgbaColor::new(244, 248, 255, 168),
+                glass_tint: RgbaColor::rgb(248, 250, 255),
+                border: RgbaColor::new(255, 255, 255, 210),
+                chip_bg: RgbaColor::new(255, 255, 255, 165),
+                active_chip_bg: RgbaColor::new(255, 255, 255, 225),
+                text: RgbaColor::new(12, 18, 32, 255),
+                text_muted: RgbaColor::new(38, 48, 68, 255),
+                accent_hue: 242.0,
             },
         }
     }
 }
 
 /// Headroom above/below the bar inside the Rune overlay canvas so hover tooltip pills never clip.
-pub const TOOLTIP_HEADROOM_PT: f32 = 38.0;
+pub const TOOLTIP_HEADROOM_PT: f32 = 40.0;
 
 /// Declarative configuration for the Replacement Taskbar.
 #[derive(Clone, Debug, PartialEq)]
@@ -159,6 +261,11 @@ pub struct ReplacementTaskbarConfig {
     pub layout: BarLayout,
     pub position: BarPosition,
     pub theme: BarTheme,
+    pub glass_style: GlassStyle,
+    /// Glass frost intensity (`0.0..=1.0`, `0.36` = Liquid Glass, `0.92` = Frozen Glass).
+    pub glass_frost: f32,
+    /// Optical refraction & specular rim intensity (`0.0..=1.0`).
+    pub glass_refraction: f32,
     /// Height of the visible taskbar pills/bar (`44.0..=60.0` pt).
     pub bar_height: f32,
     /// Distance from screen edges (`0.0..=16.0` pt; forced to `0.0` in [`BarLayout::FullBar`]).
@@ -179,13 +286,18 @@ pub struct ReplacementTaskbarConfig {
 
 impl Default for ReplacementTaskbarConfig {
     fn default() -> Self {
+        let style = GlassStyle::LiquidGlass;
+        let def = style.defaults();
         Self {
             layout: BarLayout::SplitIslands,
             position: BarPosition::Bottom,
             theme: BarTheme::ObsidianGlass,
-            bar_height: 48.0,
+            glass_style: style,
+            glass_frost: def.frost,
+            glass_refraction: 0.68,
+            bar_height: 50.0,
             margin: 8.0,
-            corner_radius: 16.0,
+            corner_radius: 17.0,
             hide_native_taskbar: true,
             reserve_work_area: true,
             show_system_metrics: true,
@@ -196,6 +308,40 @@ impl Default for ReplacementTaskbarConfig {
 }
 
 impl ReplacementTaskbarConfig {
+    /// Switches [`Self::glass_style`] and updates [`Self::glass_frost`] & [`Self::glass_refraction`] to that preset.
+    pub fn select_glass_style(&mut self, style: GlassStyle) {
+        self.glass_style = style;
+        let def = style.defaults();
+        self.glass_frost = def.frost;
+        self.glass_refraction = match style {
+            GlassStyle::LiquidGlass => 0.68,
+            GlassStyle::FrozenGlass => 0.48,
+            GlassStyle::CrystalPrism => 0.92,
+            GlassStyle::SmokedGlass => 0.25,
+        };
+    }
+
+    /// Computes final `rune_fx::LensParams` values blending preset defaults with user frost & refraction sliders.
+    #[must_use]
+    pub fn resolved_glass_params(&self) -> GlassParams {
+        let base = self.glass_style.defaults();
+        let ref_scale = 0.25 + self.glass_refraction.clamp(0.0, 1.0) * 1.10;
+        let frost = self.glass_frost.clamp(0.0, 1.0);
+        GlassParams {
+            bevel_pt: (base.bevel_pt * ref_scale).clamp(4.0, 24.0),
+            depth_pt: (base.depth_pt * ref_scale).clamp(2.0, 28.0),
+            dispersion: (base.dispersion * ref_scale).clamp(0.0, 0.42),
+            magnification: 1.0 + (base.magnification - 1.0) * ref_scale,
+            frost,
+            rim: (base.rim * (0.55 + self.glass_refraction.clamp(0.0, 1.0) * 0.70)).clamp(0.6, 2.8),
+            tint_amount: if self.theme == BarTheme::DaylightGlass {
+                (base.tint_amount + 0.24).clamp(0.45, 0.78)
+            } else {
+                base.tint_amount
+            },
+        }
+    }
+
     #[must_use]
     pub fn effective_margin(&self) -> f32 {
         match self.layout {
@@ -318,7 +464,6 @@ pub fn merge_taskbar_entries(
         }
     }
 
-    // Group remaining unmatched running windows by `exe_stem` (or `hwnd` when stem unavailable).
     let mut group_order: Vec<String> = Vec::new();
     let mut groups: Vec<(String, Vec<DesktopWindow>)> = Vec::new();
 
@@ -411,7 +556,10 @@ pub fn sample_taskbar_entries() -> Vec<TaskbarEntry> {
             tooltip: "Zen Browser — GitHub · anomalyco/rune".into(),
             icon_key: "sample-zen".into(),
             launch_path: None,
-            windows: vec![mk_win(2, "Zen Browser", "zen", true, false)],
+            windows: vec![
+                mk_win(2, "Zen Browser", "zen", true, false),
+                mk_win(22, "Docs", "zen", false, false),
+            ],
             is_focused: true,
             is_minimized: false,
             accent_hue: 215.0,
@@ -499,7 +647,6 @@ mod tests {
         assert_eq!(merged[2].label, "Zen");
         assert!(merged[2].is_focused);
 
-        // Without pinned shortcuts, only running windows appear
         let running_only = merge_taskbar_entries(&pinned, &windows, false);
         assert_eq!(running_only.len(), 2);
     }
@@ -511,5 +658,21 @@ mod tests {
         cfg.layout = BarLayout::FullBar;
         assert_eq!(cfg.effective_margin(), 0.0);
         assert_eq!(cfg.effective_radius(), 0.0);
+    }
+
+    #[test]
+    fn glass_presets_adjust_frost_and_refraction() {
+        let mut cfg = ReplacementTaskbarConfig::default();
+        assert_eq!(cfg.glass_style, GlassStyle::LiquidGlass);
+        let liq = cfg.resolved_glass_params();
+
+        cfg.select_glass_style(GlassStyle::FrozenGlass);
+        let frozen = cfg.resolved_glass_params();
+        assert!(frozen.frost > liq.frost);
+
+        cfg.select_glass_style(GlassStyle::CrystalPrism);
+        let prism = cfg.resolved_glass_params();
+        assert!(prism.dispersion > frozen.dispersion);
+        assert!(prism.bevel_pt > frozen.bevel_pt);
     }
 }

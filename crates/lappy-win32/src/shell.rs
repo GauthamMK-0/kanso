@@ -8,6 +8,8 @@
 /// Physical and logical geometry of the primary monitor.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MonitorGeometry {
+    pub left_px: i32,
+    pub top_px: i32,
     pub width_pt: f32,
     pub height_pt: f32,
     pub scale: f32,
@@ -18,6 +20,8 @@ pub struct MonitorGeometry {
 impl Default for MonitorGeometry {
     fn default() -> Self {
         Self {
+            left_px: 0,
+            top_px: 0,
             width_pt: 1920.0,
             height_pt: 1080.0,
             scale: 1.0,
@@ -219,6 +223,8 @@ mod win_imp {
         let width_px = (info.rcMonitor.right - info.rcMonitor.left).max(1);
         let height_px = (info.rcMonitor.bottom - info.rcMonitor.top).max(1);
         MonitorGeometry {
+            left_px: info.rcMonitor.left,
+            top_px: info.rcMonitor.top,
             width_pt: width_px as f32 / scale,
             height_pt: height_px as f32 / scale,
             scale,
