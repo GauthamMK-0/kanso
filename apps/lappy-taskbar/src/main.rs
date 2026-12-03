@@ -12,13 +12,14 @@ pub mod settings_ui;
 pub mod state;
 
 use std::collections::HashMap;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use lappy_taskbar::{
-    BarLayout, BarPosition, BarTheme, GlassStyle, ReplacementTaskbarConfig, TaskbarEntry,
-    apply_custom_order, load_custom_order, merge_taskbar_entries, resolve_entry_activation,
+    AutoHideController, AutoHideTransition, BarLayout, BarPosition, BarTheme, GlassStyle,
+    ReplacementTaskbarConfig, TaskbarEntry, apply_custom_order, load_custom_order,
+    merge_taskbar_entries, resolve_entry_activation,
 };
 use lappy_win32::{
     ICON_EXPORT_SIZE, MonitorGeometry, SystemTelemetrySampler, capture_desktop_strip_rgba,
@@ -34,7 +35,10 @@ use rune::{
 use crate::bar_ui::bar_overlay_view;
 use crate::compositor::{BarGlassCompositor, SettingsGlassCompositor, SharedBackdrop};
 use crate::settings_ui::settings_view;
-use crate::state::{BarOverlayState, LiveTelemetry, SettingsState, execute_resolved_action};
+use crate::state::{
+    BarOverlayState, LiveTelemetry, SettingsState, execute_resolved_action,
+    sync_shell_visibility_and_work_area,
+};
 
 fn make_tray_icon_pixels() -> TrayIcon {
     let mut rgba = Vec::with_capacity(16 * 16 * 4);
@@ -164,6 +168,7 @@ fn spawn_desktop_poller(
 fn spawn_backdrop_capturer(
     bar_handle: OverlayHandle<BarOverlayState>,
     shared_config: Arc<Mutex<ReplacementTaskbarConfig>>,
+    auto_hide_revealed: Arc<AtomicBool>,
     shared_backdrop: Arc<Mutex<SharedBackdrop>>,
     monitor: MonitorGeometry,
 ) {
@@ -176,6 +181,12 @@ fn spawn_backdrop_capturer(
                 .lock()
                 .map(|g| g.clone())
                 .unwrap_or_default();
+
+            if cfg.auto_hide && !auto_hide_revealed.load(Ordering::Relaxed) {
+                last_rgba.clear();
+                std::thread::sleep(Duration::from_millis(85));
+                continue;
+            }
 
             let canvas_h_px = ((cfg.canvas_height_pt() * monitor.scale).round() as i32).max(24);
             let strip_y_px = match cfg.position {
@@ -210,10 +221,67 @@ fn spawn_backdrop_capturer(
     });
 }
 
+fn spawn_auto_hide_monitor(
+    bar_handle: OverlayHandle<BarOverlayState>,
+    shared_config: Arc<Mutex<ReplacementTaskbarConfig>>,
+    auto_hide_revealed: Arc<AtomicBool>,
+    hold_open_count: Arc<AtomicUsize>,
+    monitor: MonitorGeometry,
+) {
+    std::thread::spawn(move || {
+        let started = Instant::now();
+        let mut ctrl = AutoHideController::new(auto_hide_revealed.load(Ordering::Relaxed));
+
+        loop {
+            let cfg = shared_config
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_default();
+            let hold = hold_open_count.load(Ordering::Acquire) > 0;
+            let cursor = if cfg.auto_hide {
+                shell::cursor_position_px()
+            } else {
+                None
+            };
+            let now_ms = started.elapsed().as_millis() as u64;
+
+            match ctrl.step(
+                cfg.auto_hide,
+                cfg.position,
+                cursor,
+                monitor,
+                cfg.reserved_height_pt(),
+                hold,
+                now_ms,
+            ) {
+                AutoHideTransition::Reveal => {
+                    auto_hide_revealed.store(true, Ordering::Release);
+                    bar_handle.update(|st, tx| {
+                        st.auto_hide_revealed = true;
+                        tx.animated();
+                    });
+                }
+                AutoHideTransition::Hide => {
+                    auto_hide_revealed.store(false, Ordering::Release);
+                    bar_handle.update(|st, tx| {
+                        st.auto_hide_revealed = false;
+                        st.hovered_entry_id = None;
+                        tx.animated();
+                    });
+                }
+                AutoHideTransition::Unchanged => {}
+            }
+
+            std::thread::sleep(Duration::from_millis(35));
+        }
+    });
+}
+
 fn spawn_tray_controller(
     app_handle: AppHandle<SettingsState>,
     bar_handle: OverlayHandle<BarOverlayState>,
     shared_config: Arc<Mutex<ReplacementTaskbarConfig>>,
+    auto_hide_revealed: Arc<AtomicBool>,
 ) -> Option<Tray> {
     let spec = TraySpec::new(
         "com.lappytools.taskbar",
@@ -223,6 +291,7 @@ fn spawn_tray_controller(
     .tooltip("LappyTools Liquid Glass Taskbar (Right-click for options)")
     .menu(vec![
         TrayItem::action("settings", "Open Taskbar Settings"),
+        TrayItem::action("toggle-auto-hide", "Toggle Auto-Hide Taskbar"),
         TrayItem::action("toggle-native", "Toggle Native Windows Taskbar"),
         TrayItem::Separator,
         TrayItem::action("restore-quit", "Restore Windows Taskbar & Quit"),
@@ -238,16 +307,32 @@ fn spawn_tray_controller(
                 app_handle.open();
                 app_handle.focus();
             }
+            "toggle-auto-hide" => {
+                if let Ok(mut guard) = shared_config.lock() {
+                    guard.auto_hide = !guard.auto_hide;
+                    let updated = guard.clone();
+                    drop(guard);
+                    if !updated.auto_hide {
+                        auto_hide_revealed.store(true, Ordering::Release);
+                    }
+                    sync_shell_visibility_and_work_area(&updated);
+                    let cfg_bar = updated.clone();
+                    bar_handle.update(move |st, tx| {
+                        if !cfg_bar.auto_hide {
+                            st.auto_hide_revealed = true;
+                        }
+                        st.config = cfg_bar;
+                        tx.animated();
+                    });
+                    app_handle.update(move |st, _| st.config = updated);
+                }
+            }
             "toggle-native" => {
                 if let Ok(mut guard) = shared_config.lock() {
                     guard.hide_native_taskbar = !guard.hide_native_taskbar;
                     let updated = guard.clone();
                     drop(guard);
-                    if updated.hide_native_taskbar {
-                        shell::hide_native_taskbar(updated.include_secondary_monitors);
-                    } else {
-                        shell::restore_native_taskbar_now();
-                    }
+                    sync_shell_visibility_and_work_area(&updated);
                     let cfg_bar = updated.clone();
                     bar_handle.update(move |st, _| st.config = cfg_bar);
                     app_handle.update(move |st, _| st.config = updated);
@@ -297,13 +382,18 @@ fn main() {
     }
 
     let monitor = shell::primary_monitor_geometry();
-    let initial_config = ReplacementTaskbarConfig::default();
+    let mut initial_config = ReplacementTaskbarConfig::default();
+    if std::env::args().any(|a| a == "--auto-hide") {
+        initial_config.auto_hide = true;
+    }
     let shared_config = Arc::new(Mutex::new(initial_config.clone()));
     let shared_order = Arc::new(Mutex::new(load_custom_order()));
     let shared_entries = Arc::new(Mutex::new(Vec::<TaskbarEntry>::new()));
     let hotkeys_enabled = Arc::new(AtomicBool::new(
         !is_headless && initial_config.enable_win_number_shortcuts,
     ));
+    let auto_hide_revealed = Arc::new(AtomicBool::new(!initial_config.auto_hide));
+    let hold_open_count = Arc::new(AtomicUsize::new(0));
     let shared_telemetry = LiveTelemetry::default();
     let shared_backdrop = Arc::new(Mutex::new(SharedBackdrop::default()));
 
@@ -391,13 +481,21 @@ fn main() {
         shared_order: shared_order.clone(),
         shared_entries: shared_entries.clone(),
         hotkeys_enabled: hotkeys_enabled.clone(),
+        shared_revealed: auto_hide_revealed.clone(),
+        hold_open_count: hold_open_count.clone(),
+        auto_hide_revealed: !initial_config.auto_hide,
         monitor_width_pt: monitor.width_pt,
         ..BarOverlayState::default()
     };
     let bar_handle = app.overlay(overlay_spec, bar_state);
 
     let _tray_guard = if !is_headless {
-        spawn_tray_controller(app_handle, bar_handle.clone(), shared_config.clone())
+        spawn_tray_controller(
+            app_handle,
+            bar_handle.clone(),
+            shared_config.clone(),
+            auto_hide_revealed.clone(),
+        )
     } else {
         None
     };
@@ -407,6 +505,8 @@ fn main() {
     let order_for_init = shared_order.clone();
     let entries_for_init = shared_entries.clone();
     let hotkeys_for_init = hotkeys_enabled.clone();
+    let revealed_for_init = auto_hide_revealed.clone();
+    let hold_for_init = hold_open_count;
     let telem_for_init = shared_telemetry.clone();
     let monitor_w = monitor.width_pt;
 
@@ -417,6 +517,7 @@ fn main() {
             bar_handle: Some(bar_for_init.clone()),
             shared_config: cfg_for_init.clone(),
             hotkeys_enabled: hotkeys_for_init.clone(),
+            auto_hide_revealed: revealed_for_init.clone(),
             monitor_width_pt: monitor_w,
             is_headless,
             ..SettingsState::default()
@@ -441,7 +542,20 @@ fn main() {
                 entries_for_init,
                 telem_for_init,
             );
-            spawn_backdrop_capturer(bar_for_init, cfg_for_init, shared_backdrop, monitor);
+            spawn_auto_hide_monitor(
+                bar_for_init.clone(),
+                cfg_for_init.clone(),
+                revealed_for_init.clone(),
+                hold_for_init,
+                monitor,
+            );
+            spawn_backdrop_capturer(
+                bar_for_init,
+                cfg_for_init,
+                revealed_for_init,
+                shared_backdrop,
+                monitor,
+            );
         }
         settings
     })
@@ -505,6 +619,62 @@ mod tests {
         rt.pointer_up(wx, wy);
         rt.frame(1.0 / 60.0);
         assert!(!rt.state.config.enable_win_number_shortcuts);
+
+        let (ax, ay) = rt
+            .find("toggle-auto-hide")
+            .expect("toggle-auto-hide switch");
+        rt.pointer_down(ax, ay);
+        rt.pointer_up(ax, ay);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.config.auto_hide);
+    }
+
+    #[test]
+    fn bar_overlay_auto_hide_slides_bar_inert_when_hidden() {
+        let mut state = BarOverlayState::default();
+        state.config.auto_hide = true;
+        state.auto_hide_revealed = false;
+
+        let mut rt = Runtime::new(
+            state,
+            bar_overlay_view,
+            (1920.0, 98.0),
+            Env::new(true, 2.0),
+        );
+        rt.frame(0.0);
+
+        let (hidden_rect, hidden_opacity) = rt
+            .presented("sample-zen")
+            .expect("sample-zen node in tree");
+        assert!(
+            hidden_opacity <= 0.01 && hidden_rect[1] > 98.0,
+            "hidden bar should slide below overlay canvas with zero opacity, got y={}, opacity={}",
+            hidden_rect[1],
+            hidden_opacity
+        );
+
+        // Moving pointer over the normal dock position while hidden must not hover or trigger bar items.
+        rt.pointer_move(960.0, 70.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.hovered_entry_id.is_none());
+
+        rt.update(|st, tx| {
+            st.auto_hide_revealed = true;
+            tx.animated();
+        });
+        for _ in 0..45 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let (shown_rect, shown_opacity) = rt
+            .presented("sample-zen")
+            .expect("sample-zen presented after reveal");
+        assert!(shown_opacity > 0.99 && shown_rect[1] < 98.0);
+
+        let (zx, zy) = rt.find("sample-zen").expect("revealed sample-zen center");
+        rt.pointer_move(zx, zy);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.hovered_entry_id.as_deref(), Some("sample-zen"));
     }
 
     #[test]

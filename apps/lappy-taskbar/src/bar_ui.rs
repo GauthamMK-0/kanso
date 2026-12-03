@@ -34,22 +34,42 @@ pub fn bar_overlay_view(s: &BarOverlayState, _cx: &mut Cx<BarOverlayState>) -> E
     let accent = oklch(0.74, 0.17, pal.accent_hue);
     let margin = cfg.effective_margin();
     let bar_h = cfg.bar_height.clamp(42.0, 64.0);
+    let bar_visible = !cfg.auto_hide || s.auto_hide_revealed;
 
     let tooltip_row = tooltip_strip(
-        s.hovered_entry_id
-            .as_deref()
-            .and_then(|id| s.entries.iter().enumerate().find(|(_, e)| e.id == id)),
+        if bar_visible {
+            s.hovered_entry_id
+                .as_deref()
+                .and_then(|id| s.entries.iter().enumerate().find(|(_, e)| e.id == id))
+        } else {
+            None
+        },
         cfg.enable_win_number_shortcuts,
         pal,
     );
 
     let strip = render_overlay_strip(s, pal, accent, bar_h, margin);
+    let slide_dist = bar_h + margin + 14.0;
+    let slide_y = if bar_visible {
+        0.0
+    } else if cfg.position == BarPosition::Bottom {
+        slide_dist
+    } else {
+        -slide_dist
+    };
 
-    let bar_row = el()
+    let mut bar_row = el()
         .key("bar-row")
         .w_full()
         .h(bar_h + margin)
+        .offset(0.0, slide_y)
+        .opacity(if bar_visible { 1.0 } else { 0.0 })
+        .motion(motion::SNAPPY)
         .child(strip);
+
+    if !bar_visible {
+        bar_row = bar_row.inert();
+    }
 
     let root = col().key("taskbar-overlay-root").w_full().h_full();
     match cfg.position {
@@ -523,6 +543,7 @@ fn build_center_dock_overlay(
                 .on_drag(move |st: &mut BarOverlayState, d, tx| match d.phase {
                     Phase::Down => {
                         if let Some(orig_idx) = st.entries.iter().position(|e| e.id == drag_id) {
+                            st.acquire_hold_open();
                             st.dragging = Some(DragIconState {
                                 entry_id: drag_id.clone(),
                                 original_idx: orig_idx,
@@ -569,6 +590,7 @@ fn build_center_dock_overlay(
                         let Some(drag) = st.dragging.take() else {
                             return;
                         };
+                        st.release_hold_open();
                         if d.cancelled() {
                             if drag.moved && drag.current_idx != drag.original_idx {
                                 if let Ok(mut order) = st.shared_order.lock() {
@@ -600,8 +622,8 @@ fn build_center_dock_overlay(
                         }
                     }
                 })
-                .on_secondary_press(move |_: &mut BarOverlayState, press, tx| {
-                    open_entry_context_menu(&ctx_entry, idx, visible_len, press, tx);
+                .on_secondary_press(move |st: &mut BarOverlayState, press, tx| {
+                    open_entry_context_menu(st, &ctx_entry, idx, visible_len, press, tx);
                 })
                 .child(icon_node)
                 .child(indicator),
@@ -735,7 +757,18 @@ fn build_right_cluster_overlay(
     row_right
 }
 
+fn sync_overlay_menu_config(st: &BarOverlayState) {
+    apply_bar_config_from_overlay(
+        st.config.clone(),
+        &st.shared_config,
+        &st.hotkeys_enabled,
+        &st.shared_revealed,
+        &st.app_handle,
+    );
+}
+
 fn open_entry_context_menu(
+    st: &BarOverlayState,
     entry: &TaskbarEntry,
     idx: usize,
     total: usize,
@@ -771,7 +804,9 @@ fn open_entry_context_menu(
         }
     }
 
+    st.acquire_hold_open();
     tx.popup_menu(menu, press, move |st: &mut BarOverlayState, picked, tx| {
+        st.release_hold_open();
         match picked {
             Some("focus") => {
                 if let Some(h) = hwnd {
@@ -832,6 +867,11 @@ fn open_bar_context_menu(st: &mut BarOverlayState, press: PointerPress, tx: &mut
     } else {
         "Hide Native Windows Taskbar"
     };
+    let auto_hide_label = if st.config.auto_hide {
+        "Disable Auto-Hide Taskbar"
+    } else {
+        "Enable Auto-Hide Taskbar"
+    };
 
     let layout_menu = PopupMenu::picker(
         [
@@ -860,12 +900,15 @@ fn open_bar_context_menu(st: &mut BarOverlayState, press: PointerPress, tx: &mut
         .item(PopupItem::new("settings", "Open LappyTools Taskbar Settings..."))
         .submenu("Taskbar Layout", layout_menu)
         .submenu("Glass Material", glass_menu)
+        .item(PopupItem::new("toggle-auto-hide", auto_hide_label))
         .item(PopupItem::new("toggle-native", hide_label))
         .item(PopupItem::new("reset-order", "Reset Icon Order"))
         .separator()
         .item(PopupItem::new("restore-quit", "Restore Windows Taskbar & Quit"));
 
+    st.acquire_hold_open();
     tx.popup_menu(menu, press, |st: &mut BarOverlayState, picked, tx| {
+        st.release_hold_open();
         match picked {
             Some("settings") => {
                 if let Some(ref handle) = st.app_handle {
@@ -875,75 +918,42 @@ fn open_bar_context_menu(st: &mut BarOverlayState, press: PointerPress, tx: &mut
             }
             Some("layout-islands") => {
                 st.config.layout = BarLayout::SplitIslands;
-                apply_bar_config_from_overlay(
-                    st.config.clone(),
-                    &st.shared_config,
-                    &st.hotkeys_enabled,
-                    &st.app_handle,
-                );
+                sync_overlay_menu_config(st);
             }
             Some("layout-dock") => {
                 st.config.layout = BarLayout::FloatingDock;
-                apply_bar_config_from_overlay(
-                    st.config.clone(),
-                    &st.shared_config,
-                    &st.hotkeys_enabled,
-                    &st.app_handle,
-                );
+                sync_overlay_menu_config(st);
             }
             Some("layout-full") => {
                 st.config.layout = BarLayout::FullBar;
-                apply_bar_config_from_overlay(
-                    st.config.clone(),
-                    &st.shared_config,
-                    &st.hotkeys_enabled,
-                    &st.app_handle,
-                );
+                sync_overlay_menu_config(st);
             }
             Some("glass-liquid") => {
                 st.config.select_glass_style(GlassStyle::LiquidGlass);
-                apply_bar_config_from_overlay(
-                    st.config.clone(),
-                    &st.shared_config,
-                    &st.hotkeys_enabled,
-                    &st.app_handle,
-                );
+                sync_overlay_menu_config(st);
             }
             Some("glass-frozen") => {
                 st.config.select_glass_style(GlassStyle::FrozenGlass);
-                apply_bar_config_from_overlay(
-                    st.config.clone(),
-                    &st.shared_config,
-                    &st.hotkeys_enabled,
-                    &st.app_handle,
-                );
+                sync_overlay_menu_config(st);
             }
             Some("glass-prism") => {
                 st.config.select_glass_style(GlassStyle::CrystalPrism);
-                apply_bar_config_from_overlay(
-                    st.config.clone(),
-                    &st.shared_config,
-                    &st.hotkeys_enabled,
-                    &st.app_handle,
-                );
+                sync_overlay_menu_config(st);
             }
             Some("glass-smoked") => {
                 st.config.select_glass_style(GlassStyle::SmokedGlass);
-                apply_bar_config_from_overlay(
-                    st.config.clone(),
-                    &st.shared_config,
-                    &st.hotkeys_enabled,
-                    &st.app_handle,
-                );
+                sync_overlay_menu_config(st);
+            }
+            Some("toggle-auto-hide") => {
+                st.config.auto_hide = !st.config.auto_hide;
+                if !st.config.auto_hide {
+                    st.auto_hide_revealed = true;
+                }
+                sync_overlay_menu_config(st);
             }
             Some("toggle-native") => {
                 st.config.hide_native_taskbar = !st.config.hide_native_taskbar;
-                apply_bar_config_from_overlay(
-                    st.config.clone(),
-                    &st.shared_config,
-                    &st.hotkeys_enabled,
-                    &st.app_handle,
-                );
+                sync_overlay_menu_config(st);
             }
             Some("reset-order") => {
                 if let Ok(mut order) = st.shared_order.lock() {

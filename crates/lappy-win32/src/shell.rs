@@ -117,6 +117,19 @@ pub fn restore_native_taskbar_now() {
     }
 }
 
+/// Returns the current global cursor position in physical screen pixels (`GetCursorPos`).
+#[must_use]
+pub fn cursor_position_px() -> Option<(i32, i32)> {
+    #[cfg(target_os = "windows")]
+    {
+        win_imp::cursor_position_px()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
+    }
+}
+
 /// Installs Ctrl+C / Console close and panic hooks that automatically call [`restore_native_taskbar_now`].
 pub fn install_emergency_restore_hooks() {
     #[cfg(target_os = "windows")]
@@ -139,7 +152,7 @@ mod win_imp {
     use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
     use windows_sys::Win32::UI::HiDpi::GetDpiForSystem;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        FindWindowExW, FindWindowW, GetWindowRect, IsWindowVisible, SPI_SETWORKAREA,
+        FindWindowExW, FindWindowW, GetCursorPos, GetWindowRect, IsWindowVisible, SPI_SETWORKAREA,
         SPIF_SENDCHANGE, SW_HIDE, SW_SHOWNOACTIVATE, ShowWindow, SystemParametersInfoW,
     };
 
@@ -213,6 +226,16 @@ mod win_imp {
             let dpi = GetDpiForSystem();
             let scale = if dpi > 0 { dpi as f32 / 96.0 } else { 1.0 };
             Some((info, scale))
+        }
+    }
+
+    pub fn cursor_position_px() -> Option<(i32, i32)> {
+        let mut pt = POINT { x: 0, y: 0 };
+        // SAFETY: `pt` is a stack-allocated valid `POINT` struct filled by `GetCursorPos`.
+        if unsafe { GetCursorPos(&raw mut pt) } != 0 {
+            Some((pt.x, pt.y))
+        } else {
+            None
         }
     }
 

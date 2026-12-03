@@ -2,7 +2,7 @@
 //! the Settings window (`SettingsState`), and the background Win32 poller thread.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use lappy_taskbar::{
@@ -76,6 +76,9 @@ pub struct BarOverlayState {
     pub shared_order: Arc<Mutex<Vec<String>>>,
     pub shared_entries: Arc<Mutex<Vec<TaskbarEntry>>>,
     pub hotkeys_enabled: Arc<AtomicBool>,
+    pub shared_revealed: Arc<AtomicBool>,
+    pub hold_open_count: Arc<AtomicUsize>,
+    pub auto_hide_revealed: bool,
     pub dragging: Option<DragIconState>,
     pub persist_order: bool,
     pub monitor_width_pt: f32,
@@ -94,6 +97,9 @@ impl Default for BarOverlayState {
             shared_order: Arc::new(Mutex::new(Vec::new())),
             shared_entries: Arc::new(Mutex::new(sample_taskbar_entries())),
             hotkeys_enabled: Arc::new(AtomicBool::new(true)),
+            shared_revealed: Arc::new(AtomicBool::new(true)),
+            hold_open_count: Arc::new(AtomicUsize::new(0)),
+            auto_hide_revealed: true,
             dragging: None,
             persist_order: !cfg!(test),
             monitor_width_pt: 1920.0,
@@ -102,6 +108,20 @@ impl Default for BarOverlayState {
 }
 
 impl BarOverlayState {
+    /// Increments the active interaction hold counter so popup menus and drags do not auto-hide.
+    pub fn acquire_hold_open(&self) {
+        self.hold_open_count.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Decrements the active interaction hold counter safely.
+    pub fn release_hold_open(&self) {
+        let _ = self
+            .hold_open_count
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                Some(n.saturating_sub(1))
+            });
+    }
+
     /// Mirrors the current ordered entry list for the global `Win + 1..0` hotkey handler.
     pub fn sync_shared_entries(&self) {
         if let Ok(mut guard) = self.shared_entries.lock() {
@@ -125,6 +145,7 @@ pub struct SettingsState {
     pub bar_handle: Option<OverlayHandle<BarOverlayState>>,
     pub shared_config: Arc<Mutex<ReplacementTaskbarConfig>>,
     pub hotkeys_enabled: Arc<AtomicBool>,
+    pub auto_hide_revealed: Arc<AtomicBool>,
     pub monitor_width_pt: f32,
     pub is_headless: bool,
     pub status_line: String,
@@ -139,10 +160,27 @@ impl Default for SettingsState {
             bar_handle: None,
             shared_config: Arc::new(Mutex::new(ReplacementTaskbarConfig::default())),
             hotkeys_enabled: Arc::new(AtomicBool::new(true)),
+            auto_hide_revealed: Arc::new(AtomicBool::new(true)),
             monitor_width_pt: 1920.0,
             is_headless: cfg!(test),
             status_line: "Ready · In-memory replacement active (no registry edits)".to_owned(),
         }
+    }
+}
+
+/// Applies Win32 taskbar visibility and work-area reservation cleanly (zero registry writes).
+pub fn sync_shell_visibility_and_work_area(cfg: &ReplacementTaskbarConfig) {
+    if cfg.hide_native_taskbar {
+        shell::hide_native_taskbar(cfg.include_secondary_monitors);
+    } else {
+        shell::restore_native_taskbar_now();
+    }
+
+    if cfg.effective_reserve_work_area() {
+        let bottom = cfg.position == lappy_taskbar::BarPosition::Bottom;
+        shell::reserve_work_area(bottom, cfg.reserved_height_pt());
+    } else {
+        shell::restore_work_area();
     }
 }
 
@@ -156,32 +194,29 @@ impl SettingsState {
             self.config.enable_win_number_shortcuts && !self.is_headless,
             Ordering::Release,
         );
+        if !self.config.auto_hide {
+            self.auto_hide_revealed.store(true, Ordering::Release);
+        }
 
         if !self.is_headless {
-            if self.config.hide_native_taskbar {
-                shell::hide_native_taskbar(self.config.include_secondary_monitors);
-            } else {
-                shell::restore_native_taskbar_now();
-            }
-
-            if self.config.reserve_work_area {
-                let bottom = self.config.position == lappy_taskbar::BarPosition::Bottom;
-                shell::reserve_work_area(bottom, self.config.reserved_height_pt());
-            } else {
-                shell::restore_work_area();
-            }
+            sync_shell_visibility_and_work_area(&self.config);
         }
 
         self.status_line = format!(
-            "{} · {} · {} · {} pt height · {}",
+            "{} · {} · {} · {} pt height · {}{}",
             self.config.layout.label(),
             self.config.theme.label(),
             self.config.position.label(),
             self.config.bar_height.round() as i32,
             if self.config.hide_native_taskbar {
-                "Native hidden (in-memory)"
+                "Native hidden"
             } else {
                 "Native visible"
+            },
+            if self.config.auto_hide {
+                " · Auto-Hide"
+            } else {
+                ""
             }
         );
 
@@ -198,8 +233,12 @@ impl SettingsState {
                 inset: 0.0,
             }));
             handle.resize((self.monitor_width_pt, cfg.canvas_height_pt()));
-            handle.update(move |st, _| {
+            handle.update(move |st, tx| {
+                if !cfg.auto_hide {
+                    st.auto_hide_revealed = true;
+                }
                 st.config = cfg;
+                tx.animated();
             });
             handle.show();
         }
@@ -211,23 +250,17 @@ pub fn apply_bar_config_from_overlay(
     cfg: ReplacementTaskbarConfig,
     shared: &Arc<Mutex<ReplacementTaskbarConfig>>,
     hotkeys_enabled: &Arc<AtomicBool>,
+    auto_hide_revealed: &Arc<AtomicBool>,
     app_handle: &Option<AppHandle<SettingsState>>,
 ) {
     if let Ok(mut guard) = shared.lock() {
         *guard = cfg.clone();
     }
     hotkeys_enabled.store(cfg.enable_win_number_shortcuts, Ordering::Release);
-    if cfg.hide_native_taskbar {
-        shell::hide_native_taskbar(cfg.include_secondary_monitors);
-    } else {
-        shell::restore_native_taskbar_now();
+    if !cfg.auto_hide {
+        auto_hide_revealed.store(true, Ordering::Release);
     }
-    if cfg.reserve_work_area {
-        let bottom = cfg.position == lappy_taskbar::BarPosition::Bottom;
-        shell::reserve_work_area(bottom, cfg.reserved_height_pt());
-    } else {
-        shell::restore_work_area();
-    }
+    sync_shell_visibility_and_work_area(&cfg);
     if let Some(app) = app_handle {
         app.update(move |st, _| {
             st.config = cfg;

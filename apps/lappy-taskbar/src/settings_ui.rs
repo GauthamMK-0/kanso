@@ -330,6 +330,17 @@ pub fn settings_view(s: &SettingsState, cx: &mut Cx<SettingsState>) -> El {
                     s.apply_config();
                 },
             ),
+            toggle_row(
+                p,
+                "toggle-auto-hide",
+                "Auto-Hide Floating Taskbar",
+                Some("Hides off-screen until your pointer approaches the screen edge"),
+                cfg.auto_hide,
+                |s| {
+                    s.config.auto_hide = !s.config.auto_hide;
+                    s.apply_config();
+                },
+            ),
         ],
     );
 

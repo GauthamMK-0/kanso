@@ -19,7 +19,7 @@ pub use hotkeys::{
     WinNumberHotkey, map_vk_to_taskbar_slot, start_win_number_hook, stop_win_number_hook,
 };
 pub use shell::{
-    MonitorGeometry, compute_reserved_work_area, hide_native_taskbar,
+    MonitorGeometry, compute_reserved_work_area, cursor_position_px, hide_native_taskbar,
     install_emergency_restore_hooks, keep_native_taskbar_hidden, primary_monitor_geometry,
     reserve_work_area, restore_native_taskbar_now, restore_work_area,
 };

@@ -46,3 +46,14 @@ This document describes the architecture, high-resolution icon pipeline, and GPU
 - **Global `Win + 1..0` Hook (`crates/lappy-win32/src/hotkeys.rs`)**:
   - Dedicated background `WH_KEYBOARD_LL` thread intercepts `Win + 1..9` / `Win + 0` (plus `Shift` for new instances) off-thread via an `mpsc` channel, suppresses accidental Start Menu popups with `LLKHF_INJECTED` `VK_NONAME`, and leaves all other chords (`Win+D`, `Win+Tab`, `Ctrl+Win+*`, `Alt+Win+*`) untouched.
   - Cycles focus across grouped windows, restores/toggles single windows, or launches pinned `.lnk` paths against the current custom-ordered `entries` vector; cleanly unhooks on app quit (`stop_win_number_hook()`).
+
+---
+
+## 5. Auto-Hide Floating Taskbar (`AutoHideController`)
+
+- **Edge Proximity & Hysteresis (`crates/lappy-taskbar/src/lib.rs`, `crates/lappy-win32/src/shell.rs`)**:
+  - Polls global cursor coordinates via `GetCursorPos` every `35 ms` against primary monitor geometry (`AUTO_HIDE_REVEAL_ZONE_PT = 6 pt`, `AUTO_HIDE_KEEP_OPEN_PAD_PT = 28 pt`, collapse delay `AUTO_HIDE_DELAY_MS = 380 ms`).
+  - Re-entering the keep-open zone cancels any pending collapse timer, and an interaction hold counter (`hold_open_count`) prevents collapsing while dragging an icon or browsing a right-click context menu.
+- **Spring Slide, Click-Through & Idle Culling (`apps/lappy-taskbar/src/bar_ui.rs`, `compositor.rs`)**:
+  - `bar_overlay_view` animates `.offset(0.0, slide_y)` and `.opacity(0.0 / 1.0)` on `motion::SNAPPY` and marks `bar_row.inert()` when hidden so desktop apps beneath remain clickable.
+  - `BarGlassCompositor` skips offscreen `KIND_EFFECT` slots and `spawn_backdrop_capturer` pauses screen captures while collapsed (`0%` idle GPU); `effective_reserve_work_area()` releases `SPI_SETWORKAREA` so windows expand edge-to-edge.

@@ -6,7 +6,7 @@
 //! and live pinned + running window merging ([`merge_taskbar_entries`]).
 
 use lappy_core::RgbaColor;
-use lappy_win32::{DesktopWindow, PinnedShortcut};
+use lappy_win32::{DesktopWindow, MonitorGeometry, PinnedShortcut};
 
 /// Visual structure of the replacement taskbar.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -284,6 +284,8 @@ pub struct ReplacementTaskbarConfig {
     pub include_secondary_monitors: bool,
     /// Whether global `Win + 1`..`Win + 0` (and `Win + Shift + 1..0`) shortcuts control this taskbar.
     pub enable_win_number_shortcuts: bool,
+    /// Whether the taskbar automatically slides out of view until the cursor approaches its edge.
+    pub auto_hide: bool,
 }
 
 impl Default for ReplacementTaskbarConfig {
@@ -306,6 +308,7 @@ impl Default for ReplacementTaskbarConfig {
             show_pinned_apps: true,
             include_secondary_monitors: false,
             enable_win_number_shortcuts: true,
+            auto_hide: false,
         }
     }
 }
@@ -373,6 +376,117 @@ impl ReplacementTaskbarConfig {
     #[must_use]
     pub fn canvas_height_pt(&self) -> f32 {
         self.reserved_height_pt() + TOOLTIP_HEADROOM_PT
+    }
+
+    /// Whether desktop work-area reservation should currently be active (`auto_hide` gives windows full screen).
+    #[must_use]
+    pub const fn effective_reserve_work_area(&self) -> bool {
+        self.reserve_work_area && !self.auto_hide
+    }
+}
+
+/// Edge trigger strip thickness (in logical points) that wakes the hidden floating taskbar.
+pub const AUTO_HIDE_REVEAL_ZONE_PT: f32 = 6.0;
+/// Extra hysteresis margin (in logical points) above/below the visible bar while open so tooltips
+/// and cursor overshoot do not trigger premature hiding.
+pub const AUTO_HIDE_KEEP_OPEN_PAD_PT: f32 = 28.0;
+/// Grace delay (ms) after leaving the keep-open zone before sliding the taskbar away.
+pub const AUTO_HIDE_DELAY_MS: u64 = 380;
+
+/// Transition emitted by [`AutoHideController::step`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AutoHideTransition {
+    Unchanged,
+    Reveal,
+    Hide,
+}
+
+/// Pure hysteresis proximity controller for auto-hide floating taskbar reveal and collapse.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AutoHideController {
+    is_revealed: bool,
+    leave_since_ms: Option<u64>,
+    hide_delay_ms: u64,
+}
+
+impl AutoHideController {
+    /// Creates a new controller with initial visibility (`true` when auto-hide is disabled).
+    #[must_use]
+    pub const fn new(initially_revealed: bool) -> Self {
+        Self {
+            is_revealed: initially_revealed,
+            leave_since_ms: None,
+            hide_delay_ms: AUTO_HIDE_DELAY_MS,
+        }
+    }
+
+    /// Returns whether the taskbar should currently be revealed.
+    #[must_use]
+    pub const fn is_revealed(&self) -> bool {
+        self.is_revealed
+    }
+
+    /// Advances the controller state for the current pointer position and timestamp (`now_ms`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn step(
+        &mut self,
+        enabled: bool,
+        position: BarPosition,
+        cursor_px: Option<(i32, i32)>,
+        monitor: MonitorGeometry,
+        bar_reserved_pt: f32,
+        hold_open: bool,
+        now_ms: u64,
+    ) -> AutoHideTransition {
+        if !enabled {
+            self.leave_since_ms = None;
+            if !self.is_revealed {
+                self.is_revealed = true;
+                return AutoHideTransition::Reveal;
+            }
+            return AutoHideTransition::Unchanged;
+        }
+
+        let reveal_px = (AUTO_HIDE_REVEAL_ZONE_PT * monitor.scale).round().max(4.0) as i32;
+        let keep_px = ((bar_reserved_pt + AUTO_HIDE_KEEP_OPEN_PAD_PT) * monitor.scale)
+            .round()
+            .max(reveal_px as f32) as i32;
+
+        let (in_reveal_zone, in_keep_open_zone) = match cursor_px {
+            Some((cx, cy)) => {
+                let in_x = cx >= monitor.left_px && cx < monitor.left_px + monitor.width_px;
+                let edge_dist_px = match position {
+                    BarPosition::Bottom => (monitor.top_px + monitor.height_px - 1) - cy,
+                    BarPosition::Top => cy - monitor.top_px,
+                };
+                let valid = in_x && edge_dist_px >= 0;
+                (valid && edge_dist_px <= reveal_px, valid && edge_dist_px <= keep_px)
+            }
+            None => (false, false),
+        };
+
+        if !self.is_revealed {
+            if hold_open || in_reveal_zone {
+                self.is_revealed = true;
+                self.leave_since_ms = None;
+                return AutoHideTransition::Reveal;
+            }
+            return AutoHideTransition::Unchanged;
+        }
+
+        if hold_open || in_keep_open_zone {
+            self.leave_since_ms = None;
+            return AutoHideTransition::Unchanged;
+        }
+
+        let since = *self.leave_since_ms.get_or_insert(now_ms);
+        if now_ms.saturating_sub(since) >= self.hide_delay_ms {
+            self.is_revealed = false;
+            self.leave_since_ms = None;
+            AutoHideTransition::Hide
+        } else {
+            AutoHideTransition::Unchanged
+        }
     }
 }
 
@@ -906,5 +1020,105 @@ mod tests {
         assert_eq!(shortcut_label_for_index(0), Some("Win+1"));
         assert_eq!(shortcut_label_for_index(9), Some("Win+0"));
         assert_eq!(shortcut_label_for_index(10), None);
+    }
+
+    #[test]
+    fn auto_hide_reveals_at_edge_holds_with_hysteresis_and_hides_after_delay() {
+        let mon = MonitorGeometry {
+            left_px: 0,
+            top_px: 0,
+            width_pt: 1920.0,
+            height_pt: 1080.0,
+            scale: 1.0,
+            width_px: 1920,
+            height_px: 1080,
+        };
+        let mut ctrl = AutoHideController::new(false);
+        assert!(!ctrl.is_revealed());
+
+        // Far from bottom edge stays hidden.
+        assert_eq!(
+            ctrl.step(true, BarPosition::Bottom, Some((500, 600)), mon, 58.0, false, 100),
+            AutoHideTransition::Unchanged
+        );
+
+        // Moving inside bottom 6pt reveal zone reveals immediately.
+        assert_eq!(
+            ctrl.step(true, BarPosition::Bottom, Some((500, 1077)), mon, 58.0, false, 150),
+            AutoHideTransition::Reveal
+        );
+        assert!(ctrl.is_revealed());
+
+        // Moving up within bar + hysteresis padding (1079 - 1015 = 64 <= 86) stays revealed.
+        assert_eq!(
+            ctrl.step(true, BarPosition::Bottom, Some((500, 1015)), mon, 58.0, false, 200),
+            AutoHideTransition::Unchanged
+        );
+
+        // Leaving keep-open zone starts the hide timer without hiding immediately.
+        assert_eq!(
+            ctrl.step(true, BarPosition::Bottom, Some((500, 700)), mon, 58.0, false, 300),
+            AutoHideTransition::Unchanged
+        );
+        assert_eq!(
+            ctrl.step(true, BarPosition::Bottom, Some((500, 700)), mon, 58.0, false, 500),
+            AutoHideTransition::Unchanged
+        );
+
+        // Re-entering keep-open zone cancels the pending timer.
+        assert_eq!(
+            ctrl.step(true, BarPosition::Bottom, Some((500, 1030)), mon, 58.0, false, 550),
+            AutoHideTransition::Unchanged
+        );
+        assert_eq!(
+            ctrl.step(true, BarPosition::Bottom, Some((500, 700)), mon, 58.0, false, 600),
+            AutoHideTransition::Unchanged
+        );
+
+        // Reaching delay threshold while hold_open=true keeps it open.
+        assert_eq!(
+            ctrl.step(true, BarPosition::Bottom, Some((500, 700)), mon, 58.0, true, 1000),
+            AutoHideTransition::Unchanged
+        );
+
+        // Releasing hold_open starts fresh delay, then hides cleanly once elapsed.
+        assert_eq!(
+            ctrl.step(true, BarPosition::Bottom, Some((500, 700)), mon, 58.0, false, 1050),
+            AutoHideTransition::Unchanged
+        );
+        assert_eq!(
+            ctrl.step(true, BarPosition::Bottom, Some((500, 700)), mon, 58.0, false, 1430),
+            AutoHideTransition::Hide
+        );
+        assert!(!ctrl.is_revealed());
+
+        // Top edge reveal also works and disabling auto-hide forces reveal.
+        assert_eq!(
+            ctrl.step(true, BarPosition::Top, Some((500, 2)), mon, 58.0, false, 1500),
+            AutoHideTransition::Reveal
+        );
+        assert_eq!(
+            ctrl.step(true, BarPosition::Top, Some((500, 700)), mon, 58.0, false, 1550),
+            AutoHideTransition::Unchanged
+        );
+        assert_eq!(
+            ctrl.step(true, BarPosition::Top, Some((500, 700)), mon, 58.0, false, 1930),
+            AutoHideTransition::Hide
+        );
+        assert_eq!(
+            ctrl.step(false, BarPosition::Top, Some((500, 700)), mon, 58.0, false, 2000),
+            AutoHideTransition::Reveal
+        );
+    }
+
+    #[test]
+    fn auto_hide_disables_effective_work_area_reservation() {
+        let mut cfg = ReplacementTaskbarConfig::default();
+        assert!(cfg.effective_reserve_work_area());
+        cfg.auto_hide = true;
+        assert!(!cfg.effective_reserve_work_area());
+        cfg.auto_hide = false;
+        cfg.reserve_work_area = false;
+        assert!(!cfg.effective_reserve_work_area());
     }
 }

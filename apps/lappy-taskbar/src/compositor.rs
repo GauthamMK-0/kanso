@@ -206,12 +206,19 @@ impl Compositor<BarOverlayState> for BarGlassCompositor {
         let cfg = f.rt.state.config.clone();
         let marks = &f.rt.marks;
 
+        let max_y_px = size.1 as f32;
         let slots: Vec<(u32, Instance, u32)> = f
             .rt
             .instances
             .iter()
             .enumerate()
-            .filter(|(_, i)| i.params[1] == KIND_EFFECT)
+            .filter(|(_, i)| {
+                i.params[1] == KIND_EFFECT
+                    && i.rect[2] > 0.0
+                    && i.rect[3] > 0.0
+                    && i.rect[1] < max_y_px
+                    && i.rect[1] + i.rect[3] > 0.0
+            })
             .map(|(n, i)| (n as u32, *i, marks.get(n).copied().unwrap_or(1)))
             .collect();
 
@@ -309,12 +316,19 @@ impl Compositor<SettingsState> for SettingsGlassCompositor {
         let cfg = &f.rt.state.config;
         let marks = &f.rt.marks;
 
+        let max_y_px = size.1 as f32;
         let slots: Vec<(u32, Instance, u32)> = f
             .rt
             .instances
             .iter()
             .enumerate()
-            .filter(|(_, i)| i.params[1] == KIND_EFFECT)
+            .filter(|(_, i)| {
+                i.params[1] == KIND_EFFECT
+                    && i.rect[2] > 0.0
+                    && i.rect[3] > 0.0
+                    && i.rect[1] < max_y_px
+                    && i.rect[1] + i.rect[3] > 0.0
+            })
             .map(|(n, i)| (n as u32, *i, marks.get(n).copied().unwrap_or(1)))
             .collect();
 
