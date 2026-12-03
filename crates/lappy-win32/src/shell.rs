@@ -125,6 +125,30 @@ pub fn init_dpi_awareness() {
     }
 }
 
+/// Returns `true` when `stem` (case-insensitive) belongs to a Windows 11 Start / Search / Shell flyout host.
+#[must_use]
+pub fn is_shell_flyout_exe_stem(stem: &str) -> bool {
+    let trimmed = stem.trim();
+    trimmed.eq_ignore_ascii_case("startmenuexperiencehost")
+        || trimmed.eq_ignore_ascii_case("searchhost")
+        || trimmed.eq_ignore_ascii_case("searchapp")
+        || trimmed.eq_ignore_ascii_case("shellexperiencehost")
+}
+
+/// Returns `true` while the Windows Start Menu, Search, Quick Settings, or Notification flyout
+/// is currently open and uncloaked in the foreground.
+#[must_use]
+pub fn is_windows_shell_flyout_open() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        win_imp::is_windows_shell_flyout_open()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
 /// Returns the current global cursor position in physical screen pixels (`GetCursorPos`).
 #[must_use]
 pub fn cursor_position_px() -> Option<(i32, i32)> {
@@ -149,21 +173,29 @@ pub fn install_emergency_restore_hooks() {
 #[cfg(target_os = "windows")]
 mod win_imp {
     use super::*;
+    use std::cell::Cell;
     use std::ffi::c_void;
     use std::mem::{MaybeUninit, size_of};
+    use std::path::Path;
     use std::ptr::null_mut;
     use std::sync::{Mutex, Once};
-    use windows_sys::Win32::Foundation::{BOOL, HWND, POINT, RECT};
+    use windows_sys::Win32::Foundation::{BOOL, CloseHandle, HWND, POINT, RECT};
+    use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
     use windows_sys::Win32::Graphics::Gdi::{
         GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
     };
     use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+        QueryFullProcessImageNameW,
+    };
     use windows_sys::Win32::UI::HiDpi::{
         DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForSystem, SetProcessDpiAwarenessContext,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        FindWindowExW, FindWindowW, GetCursorPos, GetWindowRect, IsWindowVisible, SPI_SETWORKAREA,
-        SPIF_SENDCHANGE, SW_HIDE, SW_SHOWNOACTIVATE, ShowWindow, SystemParametersInfoW,
+        FindWindowExW, FindWindowW, GetCursorPos, GetForegroundWindow, GetWindowRect,
+        GetWindowThreadProcessId, IsWindowVisible, SPI_SETWORKAREA, SPIF_SENDCHANGE, SW_HIDE,
+        SW_SHOWNOACTIVATE, ShowWindow, SystemParametersInfoW,
     };
 
     const SHELL_TRAY_WND: &[u16] = &[
@@ -244,6 +276,73 @@ mod win_imp {
         unsafe {
             let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         }
+    }
+
+    pub fn is_windows_shell_flyout_open() -> bool {
+        thread_local! {
+            static LAST_FG: Cell<(isize, bool)> = const { Cell::new((0, false)) };
+        }
+
+        // SAFETY: Querying foreground handle, visibility, and DWM cloaking flag on a live HWND.
+        let fg = unsafe { GetForegroundWindow() };
+        if fg.is_null() || unsafe { IsWindowVisible(fg) } == 0 {
+            return false;
+        }
+
+        let mut cloaked: u32 = 0;
+        // SAFETY: `DWMWA_CLOAKED` writes one `u32` into `cloaked`.
+        let hr = unsafe {
+            DwmGetWindowAttribute(
+                fg,
+                DWMWA_CLOAKED as u32,
+                (&raw mut cloaked).cast::<c_void>(),
+                size_of::<u32>() as u32,
+            )
+        };
+        if hr >= 0 && cloaked != 0 {
+            return false;
+        }
+
+        let fg_key = fg as isize;
+        if let Some(cached) = LAST_FG.with(|cell| {
+            let (last_hwnd, is_flyout) = cell.get();
+            (last_hwnd == fg_key).then_some(is_flyout)
+        }) {
+            return cached;
+        }
+
+        let mut pid: u32 = 0;
+        // SAFETY: `fg` is a valid foreground window handle.
+        unsafe {
+            GetWindowThreadProcessId(fg, &raw mut pid);
+        }
+
+        let mut is_flyout = false;
+        if pid != 0 {
+            // SAFETY: Requesting limited info strictly to read the executable image path.
+            let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+            if !handle.is_null() {
+                let mut buf = [0u16; 512];
+                let mut len = buf.len() as u32;
+                // SAFETY: `buf` is a writable UTF-16 buffer of length `len`.
+                let ok = unsafe {
+                    QueryFullProcessImageNameW(handle, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &raw mut len)
+                };
+                // SAFETY: Valid process handle opened above.
+                unsafe {
+                    CloseHandle(handle);
+                }
+                if ok != 0 && len > 0 {
+                    let path_str = String::from_utf16_lossy(&buf[..len as usize]);
+                    if let Some(stem) = Path::new(&path_str).file_stem().and_then(|s| s.to_str()) {
+                        is_flyout = is_shell_flyout_exe_stem(stem);
+                    }
+                }
+            }
+        }
+
+        LAST_FG.with(|cell| cell.set((fg_key, is_flyout)));
+        is_flyout
     }
 
     pub fn cursor_position_px() -> Option<(i32, i32)> {
@@ -433,5 +532,16 @@ mod tests {
         assert_eq!(compute_reserved_work_area(mon, false, 56), [0, 56, 1920, 1080]);
         // Clamps absurd values to 1/3 of screen height
         assert_eq!(compute_reserved_work_area(mon, true, 900), [0, 0, 1920, 720]);
+    }
+
+    #[test]
+    fn recognizes_windows_shell_flyout_process_stems() {
+        assert!(is_shell_flyout_exe_stem("StartMenuExperienceHost"));
+        assert!(is_shell_flyout_exe_stem("SearchHost"));
+        assert!(is_shell_flyout_exe_stem("searchapp"));
+        assert!(is_shell_flyout_exe_stem("ShellExperienceHost"));
+        assert!(!is_shell_flyout_exe_stem("explorer"));
+        assert!(!is_shell_flyout_exe_stem("chrome"));
+        assert!(!is_shell_flyout_exe_stem(""));
     }
 }

@@ -259,7 +259,8 @@ fn spawn_auto_hide_monitor(
                 .lock()
                 .map(|g| g.clone())
                 .unwrap_or_default();
-            let hold = hold_open_count.load(Ordering::Acquire) > 0;
+            let hold = hold_open_count.load(Ordering::Acquire) > 0
+                || (cfg.auto_hide && shell::is_windows_shell_flyout_open());
             let cursor = if cfg.auto_hide {
                 shell::cursor_position_px()
             } else {

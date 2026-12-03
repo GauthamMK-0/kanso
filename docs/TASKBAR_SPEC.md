@@ -54,7 +54,7 @@ This document describes the architecture, high-resolution icon pipeline, and GPU
 - **Edge Proximity & Hysteresis (`crates/lappy-taskbar/src/lib.rs`, `crates/lappy-win32/src/shell.rs`)**:
   - Initializes Per-Monitor V2 DPI awareness (`init_dpi_awareness`) so `GetCursorPos` and monitor bounds share exact physical pixels.
   - Polls global cursor coordinates every `16 ms` against live monitor geometry (`AUTO_HIDE_REVEAL_ZONE_PT = 4 pt` including slight negative overshoot, `AUTO_HIDE_KEEP_OPEN_PAD_PT = 10 pt`, collapse delay `AUTO_HIDE_DELAY_MS = 220 ms`).
-  - Re-entering the keep-open zone cancels any pending collapse timer, and an interaction hold counter (`hold_open_count`) prevents collapsing while dragging an icon or browsing a right-click context menu.
+  - Re-entering the keep-open zone cancels any pending collapse timer, and both an interaction hold counter (`hold_open_count`) and live foreground detection (`is_windows_shell_flyout_open()` for `StartMenuExperienceHost`, `SearchHost`, `SearchApp`, and `ShellExperienceHost`) reveal and hold the taskbar open while the Start Menu, Search, Quick Settings, or Notifications flyout is active or while dragging/browsing context menus.
 - **Spring Slide, Pre-Reveal Backdrop & Click-Through (`apps/lappy-taskbar/src/bar_ui.rs`, `compositor.rs`)**:
   - Pre-captures live desktop pixels immediately before triggering `AutoHideTransition::Reveal` so the rising glass refracts cleanly on frame 1 without stale backdrop flash or DX12 offscreen-opacity layer glitches.
   - `bar_overlay_view` animates `.offset(0.0, slide_y)` cleanly beyond shadow bounds (`+64 pt`) on `motion::SNAPPY` and marks `bar_row.inert()` when hidden so desktop apps beneath remain clickable.
