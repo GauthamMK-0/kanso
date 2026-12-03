@@ -386,12 +386,12 @@ impl ReplacementTaskbarConfig {
 }
 
 /// Edge trigger strip thickness (in logical points) that wakes the hidden floating taskbar.
-pub const AUTO_HIDE_REVEAL_ZONE_PT: f32 = 6.0;
+pub const AUTO_HIDE_REVEAL_ZONE_PT: f32 = 4.0;
 /// Extra hysteresis margin (in logical points) above/below the visible bar while open so tooltips
 /// and cursor overshoot do not trigger premature hiding.
-pub const AUTO_HIDE_KEEP_OPEN_PAD_PT: f32 = 28.0;
+pub const AUTO_HIDE_KEEP_OPEN_PAD_PT: f32 = 10.0;
 /// Grace delay (ms) after leaving the keep-open zone before sliding the taskbar away.
-pub const AUTO_HIDE_DELAY_MS: u64 = 380;
+pub const AUTO_HIDE_DELAY_MS: u64 = 220;
 
 /// Transition emitted by [`AutoHideController::step`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -459,7 +459,9 @@ impl AutoHideController {
                     BarPosition::Bottom => (monitor.top_px + monitor.height_px - 1) - cy,
                     BarPosition::Top => cy - monitor.top_px,
                 };
-                let valid = in_x && edge_dist_px >= 0;
+                // Allow slight negative overshoot (-reveal_px) so pushing the pointer hard under
+                // the bottom/top monitor edge reliably wakes and keeps the taskbar open.
+                let valid = in_x && edge_dist_px >= -reveal_px;
                 (valid && edge_dist_px <= reveal_px, valid && edge_dist_px <= keep_px)
             }
             None => (false, false),
@@ -1042,32 +1044,32 @@ mod tests {
             AutoHideTransition::Unchanged
         );
 
-        // Moving inside bottom 6pt reveal zone reveals immediately.
+        // Pushing to the bottom edge (1077 or slightly under at 1080) reveals immediately.
         assert_eq!(
-            ctrl.step(true, BarPosition::Bottom, Some((500, 1077)), mon, 58.0, false, 150),
+            ctrl.step(true, BarPosition::Bottom, Some((500, 1080)), mon, 58.0, false, 150),
             AutoHideTransition::Reveal
         );
         assert!(ctrl.is_revealed());
 
-        // Moving up within bar + hysteresis padding (1079 - 1015 = 64 <= 86) stays revealed.
+        // Moving up within bar + hysteresis padding (1079 - 1015 = 64 <= 68) stays revealed.
         assert_eq!(
             ctrl.step(true, BarPosition::Bottom, Some((500, 1015)), mon, 58.0, false, 200),
             AutoHideTransition::Unchanged
         );
 
-        // Leaving keep-open zone starts the hide timer without hiding immediately.
+        // Leaving keep-open zone starts the hide timer without hiding immediately (< 220 ms).
         assert_eq!(
             ctrl.step(true, BarPosition::Bottom, Some((500, 700)), mon, 58.0, false, 300),
             AutoHideTransition::Unchanged
         );
         assert_eq!(
-            ctrl.step(true, BarPosition::Bottom, Some((500, 700)), mon, 58.0, false, 500),
+            ctrl.step(true, BarPosition::Bottom, Some((500, 700)), mon, 58.0, false, 450),
             AutoHideTransition::Unchanged
         );
 
         // Re-entering keep-open zone cancels the pending timer.
         assert_eq!(
-            ctrl.step(true, BarPosition::Bottom, Some((500, 1030)), mon, 58.0, false, 550),
+            ctrl.step(true, BarPosition::Bottom, Some((500, 1030)), mon, 58.0, false, 500),
             AutoHideTransition::Unchanged
         );
         assert_eq!(
@@ -1077,36 +1079,36 @@ mod tests {
 
         // Reaching delay threshold while hold_open=true keeps it open.
         assert_eq!(
-            ctrl.step(true, BarPosition::Bottom, Some((500, 700)), mon, 58.0, true, 1000),
+            ctrl.step(true, BarPosition::Bottom, Some((500, 700)), mon, 58.0, true, 900),
             AutoHideTransition::Unchanged
         );
 
-        // Releasing hold_open starts fresh delay, then hides cleanly once elapsed.
+        // Releasing hold_open starts fresh delay, then hides cleanly once 220 ms elapsed.
         assert_eq!(
-            ctrl.step(true, BarPosition::Bottom, Some((500, 700)), mon, 58.0, false, 1050),
+            ctrl.step(true, BarPosition::Bottom, Some((500, 700)), mon, 58.0, false, 950),
             AutoHideTransition::Unchanged
         );
         assert_eq!(
-            ctrl.step(true, BarPosition::Bottom, Some((500, 700)), mon, 58.0, false, 1430),
+            ctrl.step(true, BarPosition::Bottom, Some((500, 700)), mon, 58.0, false, 1170),
             AutoHideTransition::Hide
         );
         assert!(!ctrl.is_revealed());
 
         // Top edge reveal also works and disabling auto-hide forces reveal.
         assert_eq!(
-            ctrl.step(true, BarPosition::Top, Some((500, 2)), mon, 58.0, false, 1500),
+            ctrl.step(true, BarPosition::Top, Some((500, 2)), mon, 58.0, false, 1200),
             AutoHideTransition::Reveal
         );
         assert_eq!(
-            ctrl.step(true, BarPosition::Top, Some((500, 700)), mon, 58.0, false, 1550),
+            ctrl.step(true, BarPosition::Top, Some((500, 700)), mon, 58.0, false, 1250),
             AutoHideTransition::Unchanged
         );
         assert_eq!(
-            ctrl.step(true, BarPosition::Top, Some((500, 700)), mon, 58.0, false, 1930),
+            ctrl.step(true, BarPosition::Top, Some((500, 700)), mon, 58.0, false, 1470),
             AutoHideTransition::Hide
         );
         assert_eq!(
-            ctrl.step(false, BarPosition::Top, Some((500, 700)), mon, 58.0, false, 2000),
+            ctrl.step(false, BarPosition::Top, Some((500, 700)), mon, 58.0, false, 1500),
             AutoHideTransition::Reveal
         );
     }

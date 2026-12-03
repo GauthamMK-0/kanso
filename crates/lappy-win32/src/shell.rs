@@ -117,6 +117,14 @@ pub fn restore_native_taskbar_now() {
     }
 }
 
+/// Enables Per-Monitor V2 DPI awareness so Win32 monitor rectangles and `GetCursorPos` share true physical pixels.
+pub fn init_dpi_awareness() {
+    #[cfg(target_os = "windows")]
+    {
+        win_imp::init_dpi_awareness();
+    }
+}
+
 /// Returns the current global cursor position in physical screen pixels (`GetCursorPos`).
 #[must_use]
 pub fn cursor_position_px() -> Option<(i32, i32)> {
@@ -150,7 +158,9 @@ mod win_imp {
         GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
     };
     use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
-    use windows_sys::Win32::UI::HiDpi::GetDpiForSystem;
+    use windows_sys::Win32::UI::HiDpi::{
+        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForSystem, SetProcessDpiAwarenessContext,
+    };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         FindWindowExW, FindWindowW, GetCursorPos, GetWindowRect, IsWindowVisible, SPI_SETWORKAREA,
         SPIF_SENDCHANGE, SW_HIDE, SW_SHOWNOACTIVATE, ShowWindow, SystemParametersInfoW,
@@ -226,6 +236,13 @@ mod win_imp {
             let dpi = GetDpiForSystem();
             let scale = if dpi > 0 { dpi as f32 / 96.0 } else { 1.0 };
             Some((info, scale))
+        }
+    }
+
+    pub fn init_dpi_awareness() {
+        // SAFETY: Opts this process into Per-Monitor V2 DPI awareness cleanly before window/cursor queries.
+        unsafe {
+            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         }
     }
 

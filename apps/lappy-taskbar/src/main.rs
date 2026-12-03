@@ -12,7 +12,7 @@ pub mod settings_ui;
 pub mod state;
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -163,6 +163,44 @@ fn spawn_desktop_poller(
     });
 }
 
+/// Captures desktop pixels directly behind the taskbar strip and writes them into `shared_backdrop`.
+fn capture_and_store_backdrop(
+    cfg: &ReplacementTaskbarConfig,
+    monitor: MonitorGeometry,
+    shared_backdrop: &Arc<Mutex<SharedBackdrop>>,
+    last_rgba: &mut Vec<u8>,
+    gen_counter: &AtomicU64,
+) -> bool {
+    let canvas_h_px = ((cfg.canvas_height_pt() * monitor.scale).round() as i32).max(24);
+    let strip_y_px = match cfg.position {
+        BarPosition::Bottom => monitor.top_px + monitor.height_px - canvas_h_px,
+        BarPosition::Top => monitor.top_px,
+    };
+    let dst_w = (monitor.width_px as u32 / 2).clamp(256, 1920);
+    let dst_h = (canvas_h_px as u32 / 2).clamp(24, 180);
+
+    if let Some(captured) = capture_desktop_strip_rgba(
+        monitor.left_px,
+        strip_y_px,
+        monitor.width_px,
+        canvas_h_px,
+        dst_w,
+        dst_h,
+    ) && captured.rgba != *last_rgba
+    {
+        *last_rgba = captured.rgba.clone();
+        let next_gen = gen_counter.fetch_add(1, Ordering::AcqRel);
+        if let Ok(mut guard) = shared_backdrop.lock() {
+            guard.generation = next_gen;
+            guard.width = captured.width;
+            guard.height = captured.height;
+            guard.rgba = captured.rgba;
+        }
+        return true;
+    }
+    false
+}
+
 /// Captures the live desktop pixels directly beneath the taskbar (`WDA_EXCLUDEFROMCAPTURE` excludes
 /// our own overlay) and wakes `bar_handle` only when background pixels actually change.
 fn spawn_backdrop_capturer(
@@ -170,11 +208,10 @@ fn spawn_backdrop_capturer(
     shared_config: Arc<Mutex<ReplacementTaskbarConfig>>,
     auto_hide_revealed: Arc<AtomicBool>,
     shared_backdrop: Arc<Mutex<SharedBackdrop>>,
-    monitor: MonitorGeometry,
+    backdrop_gen: Arc<AtomicU64>,
 ) {
     std::thread::spawn(move || {
         let mut last_rgba: Vec<u8> = Vec::new();
-        let mut gen_counter: u64 = 1;
 
         loop {
             let cfg = shared_config
@@ -188,31 +225,14 @@ fn spawn_backdrop_capturer(
                 continue;
             }
 
-            let canvas_h_px = ((cfg.canvas_height_pt() * monitor.scale).round() as i32).max(24);
-            let strip_y_px = match cfg.position {
-                BarPosition::Bottom => monitor.top_px + monitor.height_px - canvas_h_px,
-                BarPosition::Top => monitor.top_px,
-            };
-            let dst_w = (monitor.width_px as u32 / 2).clamp(256, 1920);
-            let dst_h = (canvas_h_px as u32 / 2).clamp(24, 180);
-
-            if let Some(captured) = capture_desktop_strip_rgba(
-                monitor.left_px,
-                strip_y_px,
-                monitor.width_px,
-                canvas_h_px,
-                dst_w,
-                dst_h,
-            ) && captured.rgba != last_rgba
-            {
-                last_rgba = captured.rgba.clone();
-                if let Ok(mut guard) = shared_backdrop.lock() {
-                    guard.generation = gen_counter;
-                    guard.width = captured.width;
-                    guard.height = captured.height;
-                    guard.rgba = captured.rgba;
-                }
-                gen_counter = gen_counter.wrapping_add(1);
+            let monitor = shell::primary_monitor_geometry();
+            if capture_and_store_backdrop(
+                &cfg,
+                monitor,
+                &shared_backdrop,
+                &mut last_rgba,
+                &backdrop_gen,
+            ) {
                 bar_handle.update_if(|_, _| true);
             }
 
@@ -226,11 +246,13 @@ fn spawn_auto_hide_monitor(
     shared_config: Arc<Mutex<ReplacementTaskbarConfig>>,
     auto_hide_revealed: Arc<AtomicBool>,
     hold_open_count: Arc<AtomicUsize>,
-    monitor: MonitorGeometry,
+    shared_backdrop: Arc<Mutex<SharedBackdrop>>,
+    backdrop_gen: Arc<AtomicU64>,
 ) {
     std::thread::spawn(move || {
         let started = Instant::now();
         let mut ctrl = AutoHideController::new(auto_hide_revealed.load(Ordering::Relaxed));
+        let mut reveal_rgba_scratch: Vec<u8> = Vec::new();
 
         loop {
             let cfg = shared_config
@@ -243,6 +265,7 @@ fn spawn_auto_hide_monitor(
             } else {
                 None
             };
+            let monitor = shell::primary_monitor_geometry();
             let now_ms = started.elapsed().as_millis() as u64;
 
             match ctrl.step(
@@ -255,6 +278,14 @@ fn spawn_auto_hide_monitor(
                 now_ms,
             ) {
                 AutoHideTransition::Reveal => {
+                    reveal_rgba_scratch.clear();
+                    let _ = capture_and_store_backdrop(
+                        &cfg,
+                        monitor,
+                        &shared_backdrop,
+                        &mut reveal_rgba_scratch,
+                        &backdrop_gen,
+                    );
                     auto_hide_revealed.store(true, Ordering::Release);
                     bar_handle.update(|st, tx| {
                         st.auto_hide_revealed = true;
@@ -272,7 +303,7 @@ fn spawn_auto_hide_monitor(
                 AutoHideTransition::Unchanged => {}
             }
 
-            std::thread::sleep(Duration::from_millis(35));
+            std::thread::sleep(Duration::from_millis(16));
         }
     });
 }
@@ -378,6 +409,7 @@ fn main() {
     }
 
     if !is_headless {
+        shell::init_dpi_awareness();
         shell::install_emergency_restore_hooks();
     }
 
@@ -396,6 +428,7 @@ fn main() {
     let hold_open_count = Arc::new(AtomicUsize::new(0));
     let shared_telemetry = LiveTelemetry::default();
     let shared_backdrop = Arc::new(Mutex::new(SharedBackdrop::default()));
+    let backdrop_gen = Arc::new(AtomicU64::new(1));
 
     let spec = AppSpec::<SettingsState> {
         min_size: Some((720.0, 560.0)),
@@ -547,14 +580,15 @@ fn main() {
                 cfg_for_init.clone(),
                 revealed_for_init.clone(),
                 hold_for_init,
-                monitor,
+                shared_backdrop.clone(),
+                backdrop_gen.clone(),
             );
             spawn_backdrop_capturer(
                 bar_for_init,
                 cfg_for_init,
                 revealed_for_init,
                 shared_backdrop,
-                monitor,
+                backdrop_gen,
             );
         }
         settings
@@ -643,14 +677,13 @@ mod tests {
         );
         rt.frame(0.0);
 
-        let (hidden_rect, hidden_opacity) = rt
+        let (hidden_rect, _hidden_opacity) = rt
             .presented("sample-zen")
             .expect("sample-zen node in tree");
         assert!(
-            hidden_opacity <= 0.01 && hidden_rect[1] > 98.0,
-            "hidden bar should slide below overlay canvas with zero opacity, got y={}, opacity={}",
-            hidden_rect[1],
-            hidden_opacity
+            hidden_rect[1] >= 98.0,
+            "hidden bar should slide completely below overlay canvas, got y={}",
+            hidden_rect[1]
         );
 
         // Moving pointer over the normal dock position while hidden must not hover or trigger bar items.

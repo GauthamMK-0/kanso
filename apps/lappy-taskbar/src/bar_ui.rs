@@ -49,7 +49,7 @@ pub fn bar_overlay_view(s: &BarOverlayState, _cx: &mut Cx<BarOverlayState>) -> E
     );
 
     let strip = render_overlay_strip(s, pal, accent, bar_h, margin);
-    let slide_dist = bar_h + margin + 14.0;
+    let slide_dist = bar_h + margin + 64.0;
     let slide_y = if bar_visible {
         0.0
     } else if cfg.position == BarPosition::Bottom {
@@ -63,7 +63,6 @@ pub fn bar_overlay_view(s: &BarOverlayState, _cx: &mut Cx<BarOverlayState>) -> E
         .w_full()
         .h(bar_h + margin)
         .offset(0.0, slide_y)
-        .opacity(if bar_visible { 1.0 } else { 0.0 })
         .motion(motion::SNAPPY)
         .child(strip);
 

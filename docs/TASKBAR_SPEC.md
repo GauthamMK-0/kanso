@@ -52,8 +52,10 @@ This document describes the architecture, high-resolution icon pipeline, and GPU
 ## 5. Auto-Hide Floating Taskbar (`AutoHideController`)
 
 - **Edge Proximity & Hysteresis (`crates/lappy-taskbar/src/lib.rs`, `crates/lappy-win32/src/shell.rs`)**:
-  - Polls global cursor coordinates via `GetCursorPos` every `35 ms` against primary monitor geometry (`AUTO_HIDE_REVEAL_ZONE_PT = 6 pt`, `AUTO_HIDE_KEEP_OPEN_PAD_PT = 28 pt`, collapse delay `AUTO_HIDE_DELAY_MS = 380 ms`).
+  - Initializes Per-Monitor V2 DPI awareness (`init_dpi_awareness`) so `GetCursorPos` and monitor bounds share exact physical pixels.
+  - Polls global cursor coordinates every `16 ms` against live monitor geometry (`AUTO_HIDE_REVEAL_ZONE_PT = 4 pt` including slight negative overshoot, `AUTO_HIDE_KEEP_OPEN_PAD_PT = 10 pt`, collapse delay `AUTO_HIDE_DELAY_MS = 220 ms`).
   - Re-entering the keep-open zone cancels any pending collapse timer, and an interaction hold counter (`hold_open_count`) prevents collapsing while dragging an icon or browsing a right-click context menu.
-- **Spring Slide, Click-Through & Idle Culling (`apps/lappy-taskbar/src/bar_ui.rs`, `compositor.rs`)**:
-  - `bar_overlay_view` animates `.offset(0.0, slide_y)` and `.opacity(0.0 / 1.0)` on `motion::SNAPPY` and marks `bar_row.inert()` when hidden so desktop apps beneath remain clickable.
+- **Spring Slide, Pre-Reveal Backdrop & Click-Through (`apps/lappy-taskbar/src/bar_ui.rs`, `compositor.rs`)**:
+  - Pre-captures live desktop pixels immediately before triggering `AutoHideTransition::Reveal` so the rising glass refracts cleanly on frame 1 without stale backdrop flash or DX12 offscreen-opacity layer glitches.
+  - `bar_overlay_view` animates `.offset(0.0, slide_y)` cleanly beyond shadow bounds (`+64 pt`) on `motion::SNAPPY` and marks `bar_row.inert()` when hidden so desktop apps beneath remain clickable.
   - `BarGlassCompositor` skips offscreen `KIND_EFFECT` slots and `spawn_backdrop_capturer` pauses screen captures while collapsed (`0%` idle GPU); `effective_reserve_work_area()` releases `SPI_SETWORKAREA` so windows expand edge-to-edge.
