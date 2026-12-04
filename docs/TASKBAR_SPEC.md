@@ -28,10 +28,13 @@ This document describes the architecture, high-resolution icon pipeline, and GPU
 ## 3. GPU Liquid & Frozen Glass Compositor (`apps/lappy-taskbar/src/compositor.rs`)
 
 - **`GlassStyle` Presets**:
-  - `LiquidGlass`: Curved bevel refraction (`14 pt`), depth (`16 pt`), RGB dispersion (`0.22`), Fresnel rim (`2.15`), light frost (`36%`).
-  - `FrozenGlass`: Heavy Kawase pyramid blur (`92%` frost), soft rim (`1.75`), diffused Arctic glass tint.
-  - `CrystalPrism`: High dispersion (`0.36`), curved edge magnification (`1.06×`), clear optical body (`8%` frost).
-  - `SmokedGlass`: High legibility smoked dark tint (`62%`), subtle bevel & calm rim.
+  - `LiquidGlass`: Optical bevel refraction (`11 pt`), depth (`10 pt`), subtle RGB dispersion (`0.14`), silk Fresnel rim (`0.86`), balanced frost (`46%`), luminance-preserving architectural tint (`14%`).
+  - `FrozenGlass`: Heavy Kawase pyramid blur (`90%` frost), soft silk rim (`0.68`), diffused Arctic glass veil.
+  - `CrystalPrism`: Higher optical dispersion (`0.24`), curved edge magnification (`1.035×`), crystal body (`14%` frost), crisp rim (`1.08`).
+  - `SmokedGlass`: High-legibility smoked translucent surface (`74%` frost, `40%` tint), quiet bevel & low rim (`0.48`).
+- **Luxury Geometry & Surface Discipline (`apps/lappy-taskbar/src/bar_ui.rs`)**:
+  - Zero double shadows (`shadow: 0.0` in `Fx::lens`, single wide ambient shadow + `0.5 pt` hairline border on `island_shell`).
+  - Box-free dock tiles with concentric corner radii (`outer_radius - 6 pt`), native uncropped icon silhouettes, subtle hover lift (`scale 1.09`, `-1.5 pt`), and delicate hairline dividers (`0.75 pt`) in the right system cluster.
 - **Layouts (`BarLayout`) & Themes (`BarTheme`)**:
   - `SplitIslands`, `FloatingDock`, `FullBar` across `ObsidianGlass`, `MidnightFrost`, `EmeraldCarbon`, `DaylightGlass`.
 

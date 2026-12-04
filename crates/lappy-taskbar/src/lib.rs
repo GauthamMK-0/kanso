@@ -120,40 +120,40 @@ impl GlassStyle {
     pub const fn defaults(self) -> GlassParams {
         match self {
             Self::LiquidGlass => GlassParams {
-                bevel_pt: 14.0,
-                depth_pt: 16.0,
-                dispersion: 0.22,
-                magnification: 1.04,
-                frost: 0.36,
-                rim: 2.15,
-                tint_amount: 0.24,
-            },
-            Self::FrozenGlass => GlassParams {
-                bevel_pt: 9.0,
-                depth_pt: 8.0,
-                dispersion: 0.06,
-                magnification: 1.01,
-                frost: 0.92,
-                rim: 1.75,
-                tint_amount: 0.40,
-            },
-            Self::CrystalPrism => GlassParams {
-                bevel_pt: 18.0,
-                depth_pt: 22.0,
-                dispersion: 0.36,
-                magnification: 1.06,
-                frost: 0.08,
-                rim: 2.45,
+                bevel_pt: 11.0,
+                depth_pt: 10.0,
+                dispersion: 0.14,
+                magnification: 1.02,
+                frost: 0.46,
+                rim: 0.86,
                 tint_amount: 0.14,
             },
+            Self::FrozenGlass => GlassParams {
+                bevel_pt: 8.0,
+                depth_pt: 6.0,
+                dispersion: 0.04,
+                magnification: 1.01,
+                frost: 0.90,
+                rim: 0.68,
+                tint_amount: 0.22,
+            },
+            Self::CrystalPrism => GlassParams {
+                bevel_pt: 13.0,
+                depth_pt: 14.0,
+                dispersion: 0.24,
+                magnification: 1.035,
+                frost: 0.14,
+                rim: 1.08,
+                tint_amount: 0.08,
+            },
             Self::SmokedGlass => GlassParams {
-                bevel_pt: 6.0,
-                depth_pt: 5.0,
+                bevel_pt: 6.5,
+                depth_pt: 4.5,
                 dispersion: 0.02,
                 magnification: 1.00,
-                frost: 0.70,
-                rim: 1.10,
-                tint_amount: 0.62,
+                frost: 0.74,
+                rim: 0.48,
+                tint_amount: 0.40,
             },
         }
     }
@@ -206,47 +206,47 @@ impl BarTheme {
         match self {
             Self::ObsidianGlass => BarThemePalette {
                 dark: true,
-                surface: RgbaColor::new(14, 18, 28, 72),
-                glass_tint: RgbaColor::rgb(12, 18, 30),
-                border: RgbaColor::new(255, 255, 255, 62),
-                chip_bg: RgbaColor::new(255, 255, 255, 24),
-                active_chip_bg: RgbaColor::new(56, 189, 248, 66),
-                text: RgbaColor::new(246, 249, 255, 255),
-                text_muted: RgbaColor::new(192, 204, 224, 255),
+                surface: RgbaColor::new(18, 20, 26, 36),
+                glass_tint: RgbaColor::rgb(175, 188, 212),
+                border: RgbaColor::new(255, 255, 255, 28),
+                chip_bg: RgbaColor::new(255, 255, 255, 16),
+                active_chip_bg: RgbaColor::new(255, 255, 255, 30),
+                text: RgbaColor::new(248, 250, 255, 255),
+                text_muted: RgbaColor::new(188, 198, 216, 230),
                 accent_hue: 205.0,
             },
             Self::MidnightFrost => BarThemePalette {
                 dark: true,
-                surface: RgbaColor::new(12, 28, 52, 76),
-                glass_tint: RgbaColor::rgb(14, 44, 88),
-                border: RgbaColor::new(150, 224, 255, 80),
-                chip_bg: RgbaColor::new(186, 230, 253, 28),
-                active_chip_bg: RgbaColor::new(59, 130, 246, 78),
-                text: RgbaColor::new(244, 250, 255, 255),
-                text_muted: RgbaColor::new(186, 214, 242, 255),
+                surface: RgbaColor::new(14, 24, 44, 42),
+                glass_tint: RgbaColor::rgb(155, 195, 245),
+                border: RgbaColor::new(186, 224, 255, 38),
+                chip_bg: RgbaColor::new(200, 232, 255, 18),
+                active_chip_bg: RgbaColor::new(147, 197, 253, 38),
+                text: RgbaColor::new(246, 251, 255, 255),
+                text_muted: RgbaColor::new(184, 212, 242, 235),
                 accent_hue: 222.0,
             },
             Self::EmeraldCarbon => BarThemePalette {
                 dark: true,
-                surface: RgbaColor::new(10, 32, 26, 74),
-                glass_tint: RgbaColor::rgb(10, 54, 42),
-                border: RgbaColor::new(130, 244, 204, 72),
-                chip_bg: RgbaColor::new(167, 243, 208, 24),
-                active_chip_bg: RgbaColor::new(16, 185, 129, 76),
-                text: RgbaColor::new(240, 253, 248, 255),
-                text_muted: RgbaColor::new(174, 224, 204, 255),
+                surface: RgbaColor::new(10, 28, 24, 42),
+                glass_tint: RgbaColor::rgb(155, 222, 198),
+                border: RgbaColor::new(167, 243, 208, 34),
+                chip_bg: RgbaColor::new(180, 245, 220, 16),
+                active_chip_bg: RgbaColor::new(110, 231, 183, 34),
+                text: RgbaColor::new(242, 253, 248, 255),
+                text_muted: RgbaColor::new(176, 224, 206, 235),
                 accent_hue: 162.0,
             },
             Self::DaylightGlass => BarThemePalette {
                 dark: false,
-                surface: RgbaColor::new(244, 248, 255, 168),
-                glass_tint: RgbaColor::rgb(248, 250, 255),
-                border: RgbaColor::new(255, 255, 255, 210),
-                chip_bg: RgbaColor::new(255, 255, 255, 165),
-                active_chip_bg: RgbaColor::new(255, 255, 255, 225),
-                text: RgbaColor::new(12, 18, 32, 255),
-                text_muted: RgbaColor::new(38, 48, 68, 255),
-                accent_hue: 242.0,
+                surface: RgbaColor::new(252, 253, 255, 120),
+                glass_tint: RgbaColor::rgb(252, 253, 255),
+                border: RgbaColor::new(255, 255, 255, 165),
+                chip_bg: RgbaColor::new(15, 23, 42, 14),
+                active_chip_bg: RgbaColor::new(15, 23, 42, 24),
+                text: RgbaColor::new(15, 20, 32, 255),
+                text_muted: RgbaColor::new(52, 62, 82, 235),
+                accent_hue: 220.0,
             },
         }
     }
@@ -302,9 +302,9 @@ impl Default for ReplacementTaskbarConfig {
             theme: BarTheme::ObsidianGlass,
             glass_style: style,
             glass_frost: def.frost,
-            glass_refraction: 0.68,
-            bar_height: 50.0,
-            margin: 8.0,
+            glass_refraction: 0.58,
+            bar_height: 52.0,
+            margin: 10.0,
             corner_radius: 17.0,
             hide_native_taskbar: true,
             reserve_work_area: true,
@@ -325,9 +325,9 @@ impl ReplacementTaskbarConfig {
         let def = style.defaults();
         self.glass_frost = def.frost;
         self.glass_refraction = match style {
-            GlassStyle::LiquidGlass => 0.68,
-            GlassStyle::FrozenGlass => 0.48,
-            GlassStyle::CrystalPrism => 0.92,
+            GlassStyle::LiquidGlass => 0.58,
+            GlassStyle::FrozenGlass => 0.40,
+            GlassStyle::CrystalPrism => 0.82,
             GlassStyle::SmokedGlass => 0.25,
         };
     }
@@ -336,17 +336,17 @@ impl ReplacementTaskbarConfig {
     #[must_use]
     pub fn resolved_glass_params(&self) -> GlassParams {
         let base = self.glass_style.defaults();
-        let ref_scale = 0.25 + self.glass_refraction.clamp(0.0, 1.0) * 1.10;
+        let ref_scale = 0.35 + self.glass_refraction.clamp(0.0, 1.0) * 0.90;
         let frost = self.glass_frost.clamp(0.0, 1.0);
         GlassParams {
-            bevel_pt: (base.bevel_pt * ref_scale).clamp(4.0, 24.0),
-            depth_pt: (base.depth_pt * ref_scale).clamp(2.0, 28.0),
-            dispersion: (base.dispersion * ref_scale).clamp(0.0, 0.42),
+            bevel_pt: (base.bevel_pt * ref_scale).clamp(4.0, 18.0),
+            depth_pt: (base.depth_pt * ref_scale).clamp(2.0, 18.0),
+            dispersion: (base.dispersion * ref_scale).clamp(0.0, 0.30),
             magnification: 1.0 + (base.magnification - 1.0) * ref_scale,
             frost,
-            rim: (base.rim * (0.55 + self.glass_refraction.clamp(0.0, 1.0) * 0.70)).clamp(0.6, 2.8),
+            rim: (base.rim * (0.45 + self.glass_refraction.clamp(0.0, 1.0) * 0.65)).clamp(0.25, 1.40),
             tint_amount: if self.theme == BarTheme::DaylightGlass {
-                (base.tint_amount + 0.24).clamp(0.45, 0.78)
+                (base.tint_amount + 0.18).clamp(0.32, 0.60)
             } else {
                 base.tint_amount
             },
@@ -956,7 +956,7 @@ mod tests {
     #[test]
     fn full_bar_forces_zero_margin_and_radius() {
         let mut cfg = ReplacementTaskbarConfig::default();
-        assert_eq!(cfg.effective_margin(), 8.0);
+        assert_eq!(cfg.effective_margin(), 10.0);
         cfg.layout = BarLayout::FullBar;
         assert_eq!(cfg.effective_margin(), 0.0);
         assert_eq!(cfg.effective_radius(), 0.0);

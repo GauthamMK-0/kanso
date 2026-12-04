@@ -74,13 +74,13 @@ fn build_lens_fx(cfg: &ReplacementTaskbarConfig, is_tooltip: bool) -> Fx {
     let scale = if is_tooltip { 0.65 } else { 1.0 };
 
     Fx::lens(LensParams {
-        bevel: (gp.bevel_pt * scale).clamp(4.0, 24.0),
-        depth: (gp.depth_pt * scale).clamp(2.0, 28.0),
+        bevel: (gp.bevel_pt * scale).clamp(4.0, 18.0),
+        depth: (gp.depth_pt * scale).clamp(2.0, 18.0),
         dispersion: gp.dispersion * scale,
         magnification: gp.magnification,
         presence: 1.0,
         frost: gp.frost,
-        shadow: if is_tooltip { 0.25 } else { 0.36 },
+        shadow: 0.0,
         rim: gp.rim,
         light_angle: -2.09,
         tint: rgb(tint_hex),
