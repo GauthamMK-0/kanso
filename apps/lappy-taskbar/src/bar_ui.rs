@@ -871,6 +871,11 @@ fn open_bar_context_menu(st: &mut BarOverlayState, press: PointerPress, tx: &mut
     } else {
         "Enable Auto-Hide Taskbar"
     };
+    let screenshot_label = if st.config.hide_in_screenshots {
+        "Show Taskbar in Screenshots"
+    } else {
+        "Hide Taskbar in Screenshots"
+    };
 
     let layout_menu = PopupMenu::picker(
         [
@@ -900,6 +905,7 @@ fn open_bar_context_menu(st: &mut BarOverlayState, press: PointerPress, tx: &mut
         .submenu("Taskbar Layout", layout_menu)
         .submenu("Glass Material", glass_menu)
         .item(PopupItem::new("toggle-auto-hide", auto_hide_label))
+        .item(PopupItem::new("toggle-screenshots", screenshot_label))
         .item(PopupItem::new("toggle-native", hide_label))
         .item(PopupItem::new("reset-order", "Reset Icon Order"))
         .separator()
@@ -948,6 +954,10 @@ fn open_bar_context_menu(st: &mut BarOverlayState, press: PointerPress, tx: &mut
                 if !st.config.auto_hide {
                     st.auto_hide_revealed = true;
                 }
+                sync_overlay_menu_config(st);
+            }
+            Some("toggle-screenshots") => {
+                st.config.hide_in_screenshots = !st.config.hide_in_screenshots;
                 sync_overlay_menu_config(st);
             }
             Some("toggle-native") => {

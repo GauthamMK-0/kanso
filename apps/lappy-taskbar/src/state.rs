@@ -233,6 +233,7 @@ impl SettingsState {
                 inset: 0.0,
             }));
             handle.resize((self.monitor_width_pt, cfg.canvas_height_pt()));
+            let exclude_capture = cfg.hide_in_screenshots;
             handle.update(move |st, tx| {
                 if !cfg.auto_hide {
                     st.auto_hide_revealed = true;
@@ -240,6 +241,7 @@ impl SettingsState {
                 st.config = cfg;
                 tx.animated();
             });
+            handle.set_exclude_from_capture(exclude_capture);
             handle.show();
         }
     }
@@ -264,6 +266,9 @@ pub fn apply_bar_config_from_overlay(
     if let Some(app) = app_handle {
         app.update(move |st, _| {
             st.config = cfg;
+            if let Some(ref bar) = st.bar_handle {
+                bar.set_exclude_from_capture(st.config.hide_in_screenshots);
+            }
         });
     }
 }

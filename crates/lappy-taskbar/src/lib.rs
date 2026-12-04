@@ -286,6 +286,10 @@ pub struct ReplacementTaskbarConfig {
     pub enable_win_number_shortcuts: bool,
     /// Whether the taskbar automatically slides out of view until the cursor approaches its edge.
     pub auto_hide: bool,
+    /// Excludes the taskbar from Windows screenshots and screen captures (`WDA_EXCLUDEFROMCAPTURE`)
+    /// while enabling live continuous desktop refraction (`true`), or keeps the taskbar visible
+    /// in screenshots (`WDA_NONE`) while pausing continuous backdrop re-capture to prevent feedback (`false`).
+    pub hide_in_screenshots: bool,
 }
 
 impl Default for ReplacementTaskbarConfig {
@@ -309,6 +313,7 @@ impl Default for ReplacementTaskbarConfig {
             include_secondary_monitors: false,
             enable_win_number_shortcuts: true,
             auto_hide: false,
+            hide_in_screenshots: true,
         }
     }
 }

@@ -29,7 +29,8 @@
 .\run-studio.bat
 ```
 - Click **`⚙`** on the right island (or right-click any island / tray icon) to open **Taskbar Settings**.
-- Launch directly with Settings open: `.\run-studio.bat --settings` (or start with auto-hide enabled: `.\run-studio.bat --auto-hide`).
+- Launch directly with Settings open: `.\run-studio.bat --settings` (optional flags: `--auto-hide`, `--show-in-screenshots`).
+- Toggle **Hide Taskbar in Screenshots** anytime in Settings or the bar/tray right-click menu (`WDA_EXCLUDEFROMCAPTURE` hides it from screenshots while streaming live desktop refraction; turning it off keeps the bar visible in screenshots and pauses continuous capture to avoid feedback).
 
 ### Restore Native Windows Taskbar Anytime
 - Click **Restore Taskbar & Quit** in Settings, right-click the bar/tray icon, or run:

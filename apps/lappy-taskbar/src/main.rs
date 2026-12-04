@@ -219,6 +219,10 @@ fn spawn_backdrop_capturer(
                 .map(|g| g.clone())
                 .unwrap_or_default();
 
+            if !cfg.hide_in_screenshots {
+                std::thread::sleep(Duration::from_millis(85));
+                continue;
+            }
             if cfg.auto_hide && !auto_hide_revealed.load(Ordering::Relaxed) {
                 last_rgba.clear();
                 std::thread::sleep(Duration::from_millis(85));
@@ -324,6 +328,7 @@ fn spawn_tray_controller(
     .menu(vec![
         TrayItem::action("settings", "Open Taskbar Settings"),
         TrayItem::action("toggle-auto-hide", "Toggle Auto-Hide Taskbar"),
+        TrayItem::action("toggle-screenshots", "Toggle Hide in Screenshots"),
         TrayItem::action("toggle-native", "Toggle Native Windows Taskbar"),
         TrayItem::Separator,
         TrayItem::action("restore-quit", "Restore Windows Taskbar & Quit"),
@@ -356,6 +361,17 @@ fn spawn_tray_controller(
                         st.config = cfg_bar;
                         tx.animated();
                     });
+                    app_handle.update(move |st, _| st.config = updated);
+                }
+            }
+            "toggle-screenshots" => {
+                if let Ok(mut guard) = shared_config.lock() {
+                    guard.hide_in_screenshots = !guard.hide_in_screenshots;
+                    let updated = guard.clone();
+                    drop(guard);
+                    bar_handle.set_exclude_from_capture(updated.hide_in_screenshots);
+                    let cfg_bar = updated.clone();
+                    bar_handle.update(move |st, _| st.config = cfg_bar);
                     app_handle.update(move |st, _| st.config = updated);
                 }
             }
@@ -419,6 +435,9 @@ fn main() {
     if std::env::args().any(|a| a == "--auto-hide") {
         initial_config.auto_hide = true;
     }
+    if std::env::args().any(|a| a == "--show-in-screenshots") {
+        initial_config.hide_in_screenshots = false;
+    }
     let shared_config = Arc::new(Mutex::new(initial_config.clone()));
     let shared_order = Arc::new(Mutex::new(load_custom_order()));
     let shared_entries = Arc::new(Mutex::new(Vec::<TaskbarEntry>::new()));
@@ -461,7 +480,7 @@ fn main() {
         ],
         ..AppSpec::new(
             "LappyTools Taskbar Settings",
-            (780.0, 810.0),
+            (780.0, 845.0),
             SettingsState::default,
             settings_view,
         )
@@ -499,9 +518,8 @@ fn main() {
         display: DisplayTarget::Primary,
         level: OverlayLevel::AboveStatus,
         input: OverlayInput::Regions,
-        // Crucial: excludes our overlay from Desktop DC captures (`BitBlt`/`StretchBlt`) so
-        // capturing desktop pixels behind the taskbar never creates a feedback loop!
-        exclude_from_capture: true,
+        // Excludes the overlay from Desktop DC captures (`WDA_EXCLUDEFROMCAPTURE`) unless toggled off.
+        exclude_from_capture: initial_config.hide_in_screenshots,
         ..OverlayOptions::default()
     })
     .compositor(BarGlassCompositor::new(shared_backdrop.clone()));
@@ -558,6 +576,15 @@ fn main() {
         };
 
         if !is_headless {
+            // Capture a clean desktop backdrop before showing the overlay (in case capture exclusion starts off).
+            let mut initial_rgba = Vec::new();
+            let _ = capture_and_store_backdrop(
+                &settings.config,
+                monitor,
+                &shared_backdrop,
+                &mut initial_rgba,
+                &backdrop_gen,
+            );
             settings.apply_config();
             let entries_for_hook = entries_for_init.clone();
             hotkeys::start_win_number_hook(hotkeys_for_init, move |hk| {
@@ -608,7 +635,7 @@ mod tests {
         let mut rt = Runtime::new(
             SettingsState::default(),
             settings_view,
-            (780.0, 760.0),
+            (780.0, 845.0),
             Env::new(true, 2.0),
         );
         rt.frame(0.0);
@@ -662,6 +689,14 @@ mod tests {
         rt.pointer_up(ax, ay);
         rt.frame(1.0 / 60.0);
         assert!(rt.state.config.auto_hide);
+
+        let (sx, sy) = rt
+            .find("toggle-hide-screenshots")
+            .expect("toggle-hide-screenshots switch");
+        rt.pointer_down(sx, sy);
+        rt.pointer_up(sx, sy);
+        rt.frame(1.0 / 60.0);
+        assert!(!rt.state.config.hide_in_screenshots);
     }
 
     #[test]

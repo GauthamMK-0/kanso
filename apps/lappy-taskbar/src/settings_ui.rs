@@ -341,6 +341,17 @@ pub fn settings_view(s: &SettingsState, cx: &mut Cx<SettingsState>) -> El {
                     s.apply_config();
                 },
             ),
+            toggle_row(
+                p,
+                "toggle-hide-screenshots",
+                "Hide Taskbar in Screenshots",
+                Some("Excludes bar from screen captures (off = stays visible in screenshots)"),
+                cfg.hide_in_screenshots,
+                |s| {
+                    s.config.hide_in_screenshots = !s.config.hide_in_screenshots;
+                    s.apply_config();
+                },
+            ),
         ],
     );
 
