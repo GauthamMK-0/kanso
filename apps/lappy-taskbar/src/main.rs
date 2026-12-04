@@ -17,12 +17,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use lappy_taskbar::{
-    AutoHideController, AutoHideTransition, BarLayout, BarPosition, BarTheme, GlassStyle,
-    ReplacementTaskbarConfig, TaskbarEntry, apply_custom_order, load_custom_order,
+    AutoHideController, AutoHideTransition, BackdropPacer, BarLayout, BarPosition, BarTheme,
+    GlassStyle, ReplacementTaskbarConfig, TaskbarEntry, apply_custom_order, load_custom_order,
     merge_taskbar_entries, resolve_entry_activation,
 };
 use lappy_win32::{
-    ICON_EXPORT_SIZE, MonitorGeometry, SystemTelemetrySampler, capture_desktop_strip_rgba,
+    DesktopStripCapturer, ICON_EXPORT_SIZE, MonitorGeometry, SystemTelemetrySampler,
     discover_pinned_shortcuts, enumerate_taskbar_windows, extract_file_icon_rgba,
     extract_window_icon_rgba, hotkeys, init_com_apartment, shell,
 };
@@ -163,12 +163,14 @@ fn spawn_desktop_poller(
     });
 }
 
-/// Captures desktop pixels directly behind the taskbar strip and writes them into `shared_backdrop`.
-fn capture_and_store_backdrop(
+/// Captures desktop `BGRA8` pixels directly behind the taskbar strip with persistent GDI handles
+/// and updates `shared_backdrop` in place (zero allocations, zero swizzle).
+fn capture_and_store_backdrop_bgra(
+    capturer: &mut DesktopStripCapturer,
     cfg: &ReplacementTaskbarConfig,
     monitor: MonitorGeometry,
     shared_backdrop: &Arc<Mutex<SharedBackdrop>>,
-    last_rgba: &mut Vec<u8>,
+    last_bgra: &mut Vec<u8>,
     gen_counter: &AtomicU64,
 ) -> bool {
     let canvas_h_px = ((cfg.canvas_height_pt() * monitor.scale).round() as i32).max(24);
@@ -176,42 +178,46 @@ fn capture_and_store_backdrop(
         BarPosition::Bottom => monitor.top_px + monitor.height_px - canvas_h_px,
         BarPosition::Top => monitor.top_px,
     };
-    let dst_w = (monitor.width_px as u32 / 2).clamp(256, 1920);
-    let dst_h = (canvas_h_px as u32 / 2).clamp(24, 180);
+    let dst_w = (monitor.width_px as u32 / 3).clamp(256, 768);
+    let dst_h = (canvas_h_px as u32 / 2).clamp(24, 96);
 
-    if let Some(captured) = capture_desktop_strip_rgba(
+    if capturer.capture_bgra_into(
         monitor.left_px,
         strip_y_px,
         monitor.width_px,
         canvas_h_px,
         dst_w,
         dst_h,
-    ) && captured.rgba != *last_rgba
-    {
-        *last_rgba = captured.rgba.clone();
+        last_bgra,
+    ) {
         let next_gen = gen_counter.fetch_add(1, Ordering::AcqRel);
         if let Ok(mut guard) = shared_backdrop.lock() {
             guard.generation = next_gen;
-            guard.width = captured.width;
-            guard.height = captured.height;
-            guard.rgba = captured.rgba;
+            guard.width = dst_w;
+            guard.height = dst_h;
+            guard.bgra.clear();
+            guard.bgra.extend_from_slice(last_bgra);
         }
         return true;
     }
     false
 }
 
-/// Captures the live desktop pixels directly beneath the taskbar (`WDA_EXCLUDEFROMCAPTURE` excludes
-/// our own overlay) and wakes `bar_handle` only when background pixels actually change.
+/// Captures live desktop pixels beneath the taskbar (`WDA_EXCLUDEFROMCAPTURE` when enabled),
+/// driving Rune's compositor display link at 60–120 Hz during scrolling/switching with zero UI rebuilds.
 fn spawn_backdrop_capturer(
     bar_handle: OverlayHandle<BarOverlayState>,
     shared_config: Arc<Mutex<ReplacementTaskbarConfig>>,
     auto_hide_revealed: Arc<AtomicBool>,
     shared_backdrop: Arc<Mutex<SharedBackdrop>>,
     backdrop_gen: Arc<AtomicU64>,
+    backdrop_animating: Arc<AtomicBool>,
 ) {
     std::thread::spawn(move || {
-        let mut last_rgba: Vec<u8> = Vec::new();
+        let mut capturer = DesktopStripCapturer::new();
+        let mut last_bgra: Vec<u8> = Vec::new();
+        let started = Instant::now();
+        let mut pacer = BackdropPacer::new(0);
 
         loop {
             let cfg = shared_config
@@ -220,27 +226,50 @@ fn spawn_backdrop_capturer(
                 .unwrap_or_default();
 
             if !cfg.hide_in_screenshots {
-                std::thread::sleep(Duration::from_millis(85));
+                backdrop_animating.store(false, Ordering::Release);
+                std::thread::sleep(Duration::from_millis(80));
                 continue;
             }
             if cfg.auto_hide && !auto_hide_revealed.load(Ordering::Relaxed) {
-                last_rgba.clear();
-                std::thread::sleep(Duration::from_millis(85));
+                last_bgra.clear();
+                backdrop_animating.store(false, Ordering::Release);
+                std::thread::sleep(Duration::from_millis(80));
                 continue;
             }
 
             let monitor = shell::primary_monitor_geometry();
-            if capture_and_store_backdrop(
+            let now_ms = started.elapsed().as_millis() as u64;
+            if capture_and_store_backdrop_bgra(
+                &mut capturer,
                 &cfg,
                 monitor,
                 &shared_backdrop,
-                &mut last_rgba,
+                &mut last_bgra,
                 &backdrop_gen,
             ) {
-                bar_handle.update_if(|_, _| true);
+                pacer.record_activity(now_ms, shell::foreground_window_id());
+                // Wake Rune's display link once per motion burst; subsequent frames stream at VSync via `animating()`.
+                if !backdrop_animating.swap(true, Ordering::AcqRel) {
+                    bar_handle.update_if(|_, _| true);
+                }
+            } else if !pacer.should_animate_compositor(now_ms)
+                && backdrop_animating.load(Ordering::Acquire)
+            {
+                backdrop_animating.store(false, Ordering::Release);
             }
 
-            std::thread::sleep(Duration::from_millis(85));
+            let target_sleep = pacer.next_sleep_ms(started.elapsed().as_millis() as u64);
+            let mut slept = 0u64;
+            while slept < target_sleep {
+                let step = (target_sleep - slept).min(16);
+                std::thread::sleep(Duration::from_millis(step));
+                slept += step;
+                let fg = shell::foreground_window_id();
+                if pacer.fg_changed(fg) {
+                    pacer.record_activity(started.elapsed().as_millis() as u64, fg);
+                    break;
+                }
+            }
         }
     });
 }
@@ -256,7 +285,8 @@ fn spawn_auto_hide_monitor(
     std::thread::spawn(move || {
         let started = Instant::now();
         let mut ctrl = AutoHideController::new(auto_hide_revealed.load(Ordering::Relaxed));
-        let mut reveal_rgba_scratch: Vec<u8> = Vec::new();
+        let mut reveal_capturer = DesktopStripCapturer::new();
+        let mut reveal_bgra_scratch: Vec<u8> = Vec::new();
 
         loop {
             let cfg = shared_config
@@ -283,12 +313,13 @@ fn spawn_auto_hide_monitor(
                 now_ms,
             ) {
                 AutoHideTransition::Reveal => {
-                    reveal_rgba_scratch.clear();
-                    let _ = capture_and_store_backdrop(
+                    reveal_bgra_scratch.clear();
+                    let _ = capture_and_store_backdrop_bgra(
+                        &mut reveal_capturer,
                         &cfg,
                         monitor,
                         &shared_backdrop,
-                        &mut reveal_rgba_scratch,
+                        &mut reveal_bgra_scratch,
                         &backdrop_gen,
                     );
                     auto_hide_revealed.store(true, Ordering::Release);
@@ -449,6 +480,7 @@ fn main() {
     let shared_telemetry = LiveTelemetry::default();
     let shared_backdrop = Arc::new(Mutex::new(SharedBackdrop::default()));
     let backdrop_gen = Arc::new(AtomicU64::new(1));
+    let backdrop_animating = Arc::new(AtomicBool::new(false));
 
     let spec = AppSpec::<SettingsState> {
         min_size: Some((720.0, 560.0)),
@@ -522,7 +554,10 @@ fn main() {
         exclude_from_capture: initial_config.hide_in_screenshots,
         ..OverlayOptions::default()
     })
-    .compositor(BarGlassCompositor::new(shared_backdrop.clone()));
+    .compositor(BarGlassCompositor::new(
+        shared_backdrop.clone(),
+        backdrop_animating.clone(),
+    ));
 
     let app_handle = app.handle();
     let bar_state = BarOverlayState {
@@ -577,12 +612,14 @@ fn main() {
 
         if !is_headless {
             // Capture a clean desktop backdrop before showing the overlay (in case capture exclusion starts off).
-            let mut initial_rgba = Vec::new();
-            let _ = capture_and_store_backdrop(
+            let mut initial_capturer = DesktopStripCapturer::new();
+            let mut initial_bgra = Vec::new();
+            let _ = capture_and_store_backdrop_bgra(
+                &mut initial_capturer,
                 &settings.config,
                 monitor,
                 &shared_backdrop,
-                &mut initial_rgba,
+                &mut initial_bgra,
                 &backdrop_gen,
             );
             settings.apply_config();
@@ -617,6 +654,7 @@ fn main() {
                 revealed_for_init,
                 shared_backdrop,
                 backdrop_gen,
+                backdrop_animating,
             );
         }
         settings

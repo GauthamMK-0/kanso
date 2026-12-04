@@ -13,6 +13,61 @@ pub struct CapturedStrip {
     pub rgba: Vec<u8>,
 }
 
+/// Fast non-black pixel detector for raw `BGRA8` desktop strips (rejects locked/headless all-zero frames).
+#[must_use]
+pub fn bgra_has_non_black(bytes: &[u8]) -> bool {
+    bytes.chunks_exact(4).any(|px| (px[0] | px[1] | px[2]) != 0)
+}
+
+/// Persistent Win32 GDI screen strip capturer reusing DCs and top-down `BGRA8` DIB memory across frames
+/// for zero-allocation, zero-swizzle 60–120 Hz desktop refraction.
+pub struct DesktopStripCapturer {
+    #[cfg(target_os = "windows")]
+    inner: win_imp::PersistentCapturer,
+}
+
+impl Default for DesktopStripCapturer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DesktopStripCapturer {
+    /// Creates a new reusable capturer (GDI resources are allocated lazily on first capture).
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            #[cfg(target_os = "windows")]
+            inner: win_imp::PersistentCapturer::default(),
+        }
+    }
+
+    /// Captures `[x, y, src_w, src_h]` into `out` (`dst_w × dst_h` raw `BGRA8`), returning `true`
+    /// only when capture succeeds, contains visible pixels, and differs from `out`'s previous contents.
+    #[allow(clippy::too_many_arguments)]
+    pub fn capture_bgra_into(
+        &mut self,
+        x: i32,
+        y: i32,
+        src_w: i32,
+        src_h: i32,
+        dst_w: u32,
+        dst_h: u32,
+        out: &mut Vec<u8>,
+    ) -> bool {
+        #[cfg(target_os = "windows")]
+        {
+            self.inner
+                .capture_bgra_into(x, y, src_w, src_h, dst_w, dst_h, out)
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = (x, y, src_w, src_h, dst_w, dst_h, out);
+            false
+        }
+    }
+}
+
 /// Captures a rectangle `[x, y, src_w, src_h]` from the desktop screen DC, downsampling cleanly
 /// via `HALFTONE` `StretchBlt` to `dst_w × dst_h` RGBA (`alpha = 255`).
 ///
@@ -45,10 +100,190 @@ mod win_imp {
     use std::mem::{MaybeUninit, size_of};
     use std::ptr::null_mut;
     use windows_sys::Win32::Graphics::Gdi::{
-        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection,
-        DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, HALFTONE, ReleaseDC, SRCCOPY, SelectObject,
-        SetStretchBltMode, StretchBlt,
+        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, COLORONCOLOR, CreateCompatibleDC,
+        CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, HALFTONE, HBITMAP, HDC,
+        HGDIOBJ, ReleaseDC, SRCCOPY, SelectObject, SetStretchBltMode, StretchBlt,
     };
+
+    #[derive(Default)]
+    pub struct PersistentCapturer {
+        screen_dc: HDC,
+        mem_dc: HDC,
+        hbm: HBITMAP,
+        prev_obj: HGDIOBJ,
+        bits: *mut u8,
+        dst_w: u32,
+        dst_h: u32,
+    }
+
+    impl PersistentCapturer {
+        fn release_dib(&mut self) {
+            if !self.mem_dc.is_null() && !self.prev_obj.is_null() {
+                // SAFETY: Restoring original GDI object before deleting our DIB bitmap.
+                unsafe {
+                    SelectObject(self.mem_dc, self.prev_obj);
+                }
+                self.prev_obj = null_mut();
+            }
+            if !self.hbm.is_null() {
+                // SAFETY: Deleting DIB bitmap owned by this capturer.
+                unsafe {
+                    DeleteObject(self.hbm.cast());
+                }
+                self.hbm = null_mut();
+            }
+            self.bits = null_mut();
+            self.dst_w = 0;
+            self.dst_h = 0;
+        }
+
+        fn ensure_ready(&mut self, dst_w: u32, dst_h: u32) -> bool {
+            // SAFETY: Acquiring reusable screen/memory DCs and top-down 32bpp `BGRA8` DIB surface.
+            unsafe {
+                if self.screen_dc.is_null() {
+                    self.screen_dc = GetDC(null_mut());
+                    if self.screen_dc.is_null() {
+                        return false;
+                    }
+                }
+                if self.mem_dc.is_null() {
+                    self.mem_dc = CreateCompatibleDC(self.screen_dc);
+                    if self.mem_dc.is_null() {
+                        return false;
+                    }
+                    let _ = SetStretchBltMode(self.mem_dc, COLORONCOLOR);
+                }
+                if self.dst_w != dst_w || self.dst_h != dst_h || self.bits.is_null() {
+                    self.release_dib();
+                    let bmi = BITMAPINFO {
+                        bmiHeader: BITMAPINFOHEADER {
+                            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                            biWidth: dst_w as i32,
+                            biHeight: -(dst_h as i32), // top-down
+                            biPlanes: 1,
+                            biBitCount: 32,
+                            biCompression: BI_RGB,
+                            biSizeImage: 0,
+                            biXPelsPerMeter: 0,
+                            biYPelsPerMeter: 0,
+                            biClrUsed: 0,
+                            biClrImportant: 0,
+                        },
+                        bmiColors: [MaybeUninit::zeroed().assume_init(); 1],
+                    };
+                    let mut bits: *mut c_void = null_mut();
+                    let hbm = CreateDIBSection(
+                        self.mem_dc,
+                        &raw const bmi,
+                        DIB_RGB_COLORS,
+                        &raw mut bits,
+                        null_mut(),
+                        0,
+                    );
+                    if hbm.is_null() || bits.is_null() {
+                        if !hbm.is_null() {
+                            DeleteObject(hbm.cast());
+                        }
+                        return false;
+                    }
+                    self.prev_obj = SelectObject(self.mem_dc, hbm.cast());
+                    self.hbm = hbm;
+                    self.bits = bits.cast::<u8>();
+                    self.dst_w = dst_w;
+                    self.dst_h = dst_h;
+                }
+                true
+            }
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        pub fn capture_bgra_into(
+            &mut self,
+            x: i32,
+            y: i32,
+            src_w: i32,
+            src_h: i32,
+            dst_w: u32,
+            dst_h: u32,
+            out: &mut Vec<u8>,
+        ) -> bool {
+            if src_w <= 0 || src_h <= 0 || dst_w == 0 || dst_h == 0 {
+                return false;
+            }
+            if !self.ensure_ready(dst_w, dst_h) {
+                return false;
+            }
+
+            // SAFETY: Blits desktop strip into our persistent top-down DIB buffer (`byte_len` bytes).
+            let ok = unsafe {
+                if src_w == dst_w as i32 && src_h == dst_h as i32 {
+                    BitBlt(
+                        self.mem_dc,
+                        0,
+                        0,
+                        dst_w as i32,
+                        dst_h as i32,
+                        self.screen_dc,
+                        x,
+                        y,
+                        SRCCOPY,
+                    )
+                } else {
+                    StretchBlt(
+                        self.mem_dc,
+                        0,
+                        0,
+                        dst_w as i32,
+                        dst_h as i32,
+                        self.screen_dc,
+                        x,
+                        y,
+                        src_w,
+                        src_h,
+                        SRCCOPY,
+                    )
+                }
+            };
+            if ok == 0 {
+                return false;
+            }
+
+            let byte_len = (dst_w as usize) * (dst_h as usize) * 4;
+            // SAFETY: `self.bits` points to `dst_w * dst_h * 4` valid bytes owned by `self.hbm`.
+            let raw = unsafe { std::slice::from_raw_parts(self.bits, byte_len) };
+
+            if !bgra_has_non_black(raw) {
+                return false;
+            }
+            if out.as_slice() == raw {
+                return false;
+            }
+
+            out.clear();
+            out.extend_from_slice(raw);
+            true
+        }
+    }
+
+    impl Drop for PersistentCapturer {
+        fn drop(&mut self) {
+            self.release_dib();
+            if !self.mem_dc.is_null() {
+                // SAFETY: Deleting memory DC owned by this capturer.
+                unsafe {
+                    DeleteDC(self.mem_dc);
+                }
+                self.mem_dc = null_mut();
+            }
+            if !self.screen_dc.is_null() {
+                // SAFETY: Releasing desktop screen DC acquired via `GetDC(null_mut())`.
+                unsafe {
+                    ReleaseDC(null_mut(), self.screen_dc);
+                }
+                self.screen_dc = null_mut();
+            }
+        }
+    }
 
     pub fn capture_desktop_strip_rgba(
         x: i32,
@@ -163,5 +398,17 @@ mod win_imp {
                 rgba,
             })
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bgra_non_black_check_detects_visible_pixels() {
+        assert!(!bgra_has_non_black(&[0, 0, 0, 255, 0, 0, 0, 0]));
+        assert!(bgra_has_non_black(&[0, 0, 0, 0, 12, 0, 0, 0]));
+        assert!(bgra_has_non_black(&[0, 1, 0, 0]));
     }
 }

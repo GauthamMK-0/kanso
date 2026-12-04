@@ -18,9 +18,10 @@ This document describes the architecture, high-resolution icon pipeline, and GPU
   - Resolves UWP `ApplicationFrameHost.exe` child window PIDs via `EnumChildWindows`.
   - Queries `IShellItemImageFactory::GetImage(128×128, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK)` first, falling back to `PrivateExtractIconsW(128×128)` and `SHGetFileInfoW`.
   - Downsamples via premultiplied-alpha box filtering (`downsample_rgba_box`) to crisp `64×64` straight RGBA uploaded to `rune::Pixels`.
-- **Live Desktop Backdrop Capture (`backdrop.rs`, `apps/lappy-taskbar/src/state.rs`)**:
+- **Live Desktop Backdrop Capture (`backdrop.rs`, `apps/lappy-taskbar/src/state.rs`, `compositor.rs`)**:
   - Overlay toggles `exclude_from_capture` (`WDA_EXCLUDEFROMCAPTURE` vs `WDA_NONE`) live via `OverlayHandle::set_exclude_from_capture` when switching **Hide Taskbar in Screenshots** (`hide_in_screenshots`, default `true`; CLI flag `--show-in-screenshots`).
-  - While `hide_in_screenshots` is `true`, continuously captures the desktop strip beneath the bar using `GetDC(NULL)` + `StretchBlt(..., HALFTONE)` at half resolution, uploading to GPU only when pixels change (`0%` idle GPU).
+  - Reuses persistent GDI DCs and a top-down `BGRA8` DIB section (`DesktopStripCapturer`, `COLORONCOLOR`, `BitBlt`/`StretchBlt`), uploading directly as `wgpu::TextureFormat::Bgra8Unorm` with zero `.clone()` copies or CPU swizzle.
+  - `BackdropPacer` ramps capture from **125 Hz (`8 ms`)** motion bursts down to `16 ms` coasting and `48 ms` idle (waking immediately on `foreground_window_id()` switches), driving `BarGlassCompositor::animating()` at native display-link VSync with **zero UI/Taffy tree rebuilds** while sliding back to `0%` GPU at rest.
   - When `hide_in_screenshots` is `false` (bar stays visible in screenshots), captures a clean backdrop before showing the overlay (and before auto-hide reveal) while pausing continuous background captures so the visible bar never enters a capture feedback loop.
 
 ---

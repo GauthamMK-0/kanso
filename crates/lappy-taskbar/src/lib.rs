@@ -497,6 +497,68 @@ impl AutoHideController {
     }
 }
 
+/// Active burst capture cadence (125 Hz) while scrolling or switching windows.
+pub const BACKDROP_ACTIVE_SLEEP_MS: u64 = 8;
+/// Coast cadence (60 Hz) right after motion stops so momentum scrolling stays silky.
+pub const BACKDROP_COAST_SLEEP_MS: u64 = 16;
+/// Calm idle polling interval once the desktop background settles.
+pub const BACKDROP_IDLE_SLEEP_MS: u64 = 48;
+/// How long `BarGlassCompositor::animating()` stays active after a backdrop pixel change.
+pub const BACKDROP_COMPOSITOR_HOLD_MS: u64 = 280;
+
+/// Adaptive cadence controller ramping backdrop captures between 125 Hz motion bursts and calm 0% GPU idle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BackdropPacer {
+    last_change_ms: u64,
+    last_fg_hwnd: isize,
+}
+
+impl BackdropPacer {
+    /// Creates a new pacer initialized at `now_ms`.
+    #[must_use]
+    pub const fn new(now_ms: u64) -> Self {
+        Self {
+            last_change_ms: now_ms,
+            last_fg_hwnd: 0,
+        }
+    }
+
+    /// Marks desktop activity (changed backdrop pixels or window switch) at `now_ms`.
+    pub fn record_activity(&mut self, now_ms: u64, fg_hwnd: isize) {
+        self.last_change_ms = now_ms;
+        self.last_fg_hwnd = fg_hwnd;
+    }
+
+    /// Returns `true` and updates stored foreground handle when active window focus changed.
+    pub fn fg_changed(&mut self, fg_hwnd: isize) -> bool {
+        if fg_hwnd != self.last_fg_hwnd {
+            self.last_fg_hwnd = fg_hwnd;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Optimal sleep interval (ms) before the next capture attempt.
+    #[must_use]
+    pub const fn next_sleep_ms(&self, now_ms: u64) -> u64 {
+        let elapsed = now_ms.saturating_sub(self.last_change_ms);
+        if elapsed < 120 {
+            BACKDROP_ACTIVE_SLEEP_MS
+        } else if elapsed < 350 {
+            BACKDROP_COAST_SLEEP_MS
+        } else {
+            BACKDROP_IDLE_SLEEP_MS
+        }
+    }
+
+    /// Returns `true` while Rune's display link should keep ticking the glass shader without UI rebuilds.
+    #[must_use]
+    pub const fn should_animate_compositor(&self, now_ms: u64) -> bool {
+        now_ms.saturating_sub(self.last_change_ms) < BACKDROP_COMPOSITOR_HOLD_MS
+    }
+}
+
 /// Merged pinned shortcut + live running window group rendered as a single taskbar icon tile.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TaskbarEntry {
@@ -1127,5 +1189,24 @@ mod tests {
         cfg.auto_hide = false;
         cfg.reserve_work_area = false;
         assert!(!cfg.effective_reserve_work_area());
+    }
+
+    #[test]
+    fn backdrop_pacer_ramps_from_120hz_burst_to_calm_idle_and_wakes_on_fg_change() {
+        let mut pacer = BackdropPacer::new(1000);
+        assert_eq!(pacer.next_sleep_ms(1050), BACKDROP_ACTIVE_SLEEP_MS);
+        assert!(pacer.should_animate_compositor(1050));
+
+        assert_eq!(pacer.next_sleep_ms(1200), BACKDROP_COAST_SLEEP_MS);
+        assert!(pacer.should_animate_compositor(1200));
+
+        assert_eq!(pacer.next_sleep_ms(1400), BACKDROP_IDLE_SLEEP_MS);
+        assert!(!pacer.should_animate_compositor(1400));
+
+        assert!(pacer.fg_changed(42));
+        assert!(!pacer.fg_changed(42));
+        pacer.record_activity(1500, 42);
+        assert_eq!(pacer.next_sleep_ms(1520), BACKDROP_ACTIVE_SLEEP_MS);
+        assert!(pacer.should_animate_compositor(1520));
     }
 }

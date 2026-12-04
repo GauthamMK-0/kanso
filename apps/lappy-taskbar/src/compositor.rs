@@ -2,6 +2,7 @@
 //! across both the live desktop Replacement Taskbar (`BarGlassCompositor`) and the Settings
 //! window preview (`SettingsGlassCompositor`).
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use lappy_taskbar::ReplacementTaskbarConfig;
@@ -15,13 +16,13 @@ use crate::state::{BarOverlayState, SettingsState};
 pub const MARK_GLASS_ISLAND: u32 = 100;
 pub const MARK_GLASS_TOOLTIP: u32 = 101;
 
-/// Shared captured live desktop strip behind the taskbar overlay (`Rgba8Unorm`, straight RGBA).
+/// Shared captured live desktop strip behind the taskbar overlay (`Bgra8Unorm`, straight BGRA).
 #[derive(Clone, Debug)]
 pub struct SharedBackdrop {
     pub generation: u64,
     pub width: u32,
     pub height: u32,
-    pub rgba: Vec<u8>,
+    pub bgra: Vec<u8>,
 }
 
 impl Default for SharedBackdrop {
@@ -32,15 +33,20 @@ impl Default for SharedBackdrop {
             generation: 0,
             width: w,
             height: h,
-            rgba: synthesize_ambient_backdrop(w, h, true, 205.0),
+            bgra: synthesize_ambient_backdrop_bgra(w, h, true, 205.0),
         }
     }
 }
 
-/// Generates a rich multi-tone ambient fallback strip so glass refraction & frost look luminous
-/// before the first live desktop capture arrives (or in headless tests).
+/// Generates a rich multi-tone ambient fallback strip in native `BGRA8` byte order so glass
+/// refraction & frost look luminous before the first live desktop capture arrives.
 #[must_use]
-pub fn synthesize_ambient_backdrop(width: u32, height: u32, dark: bool, accent_hue: f32) -> Vec<u8> {
+pub fn synthesize_ambient_backdrop_bgra(
+    width: u32,
+    height: u32,
+    dark: bool,
+    accent_hue: f32,
+) -> Vec<u8> {
     let mut out = Vec::with_capacity((width * height * 4) as usize);
     let hue_shift = (accent_hue / 360.0) * std::f32::consts::TAU;
     for y in 0..height {
@@ -62,7 +68,7 @@ pub fn synthesize_ambient_backdrop(width: u32, height: u32, dark: bool, accent_h
                     (228.0 + (1.0 - ny) * 24.0) as u8,
                 )
             };
-            out.extend_from_slice(&[r, g, b, 255]);
+            out.extend_from_slice(&[b, g, r, 255]);
         }
     }
     out
@@ -100,17 +106,19 @@ pub struct BarGlassCompositor {
     desktop_tex: Option<(u32, u32, wgpu::Texture, wgpu::TextureView)>,
     uploaded_gen: u64,
     shared_backdrop: Arc<Mutex<SharedBackdrop>>,
+    backdrop_animating: Arc<AtomicBool>,
 }
 
 impl BarGlassCompositor {
     #[must_use]
-    pub fn new(shared_backdrop: Arc<Mutex<SharedBackdrop>>) -> Self {
+    pub fn new(shared_backdrop: Arc<Mutex<SharedBackdrop>>, backdrop_animating: Arc<AtomicBool>) -> Self {
         Self {
             device_key: None,
             fx: None,
             desktop_tex: None,
             uploaded_gen: u64::MAX,
             shared_backdrop,
+            backdrop_animating,
         }
     }
 
@@ -119,27 +127,75 @@ impl BarGlassCompositor {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
     ) -> &wgpu::TextureView {
-        let (bd_gen, w, h, rgba) = {
-            if let Ok(guard) = self.shared_backdrop.lock() {
-                (
-                    guard.generation,
-                    guard.width.max(1),
-                    guard.height.max(1),
-                    guard.rgba.clone(),
-                )
-            } else {
-                (0, 256, 48, synthesize_ambient_backdrop(256, 48, true, 205.0))
+        if let Ok(guard) = self.shared_backdrop.lock() {
+            let bd_gen = guard.generation;
+            let w = guard.width.max(1);
+            let h = guard.height.max(1);
+
+            let dims_match = self
+                .desktop_tex
+                .as_ref()
+                .is_some_and(|(tw, th, _, _)| *tw == w && *th == h);
+
+            if dims_match && self.uploaded_gen == bd_gen {
+                drop(guard);
+                return &self.desktop_tex.as_ref().expect("desktop_tex initialized").3;
             }
-        };
 
-        let needs_recreate = self
-            .desktop_tex
-            .as_ref()
-            .is_none_or(|(tw, th, _, _)| *tw != w || *th != h);
+            if !dims_match {
+                let tex = device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("lappy desktop backdrop"),
+                    size: wgpu::Extent3d {
+                        width: w,
+                        height: h,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Bgra8Unorm,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
+                });
+                let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+                self.desktop_tex = Some((w, h, tex, view));
+                self.uploaded_gen = u64::MAX;
+            }
 
-        if needs_recreate {
+            if self.uploaded_gen != bd_gen
+                && let Some((tw, th, ref tex, _)) = self.desktop_tex
+                && guard.bgra.len() >= (tw * th * 4) as usize
+            {
+                queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: tex,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    &guard.bgra[..(tw * th * 4) as usize],
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(4 * tw),
+                        rows_per_image: Some(th),
+                    },
+                    wgpu::Extent3d {
+                        width: tw,
+                        height: th,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                self.uploaded_gen = bd_gen;
+            }
+            return &self.desktop_tex.as_ref().expect("desktop_tex initialized").3;
+        }
+
+        // Poisoned-lock fallback (only hit on panic during mutex hold).
+        if self.desktop_tex.is_none() {
+            let (w, h) = (256u32, 48u32);
+            let bgra = synthesize_ambient_backdrop_bgra(w, h, true, 205.0);
             let tex = device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("lappy desktop backdrop"),
+                label: Some("lappy desktop backdrop fallback"),
                 size: wgpu::Extent3d {
                     width: w,
                     height: h,
@@ -148,39 +204,31 @@ impl BarGlassCompositor {
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba8Unorm,
+                format: wgpu::TextureFormat::Bgra8Unorm,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                 view_formats: &[],
             });
-            let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
-            self.desktop_tex = Some((w, h, tex, view));
-            self.uploaded_gen = u64::MAX;
-        }
-
-        if self.uploaded_gen != bd_gen
-            && let Some((tw, th, ref tex, _)) = self.desktop_tex
-            && rgba.len() >= (tw * th * 4) as usize
-        {
             queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
-                    texture: tex,
+                    texture: &tex,
                     mip_level: 0,
                     origin: wgpu::Origin3d::ZERO,
                     aspect: wgpu::TextureAspect::All,
                 },
-                &rgba[..(tw * th * 4) as usize],
+                &bgra,
                 wgpu::TexelCopyBufferLayout {
                     offset: 0,
-                    bytes_per_row: Some(4 * tw),
-                    rows_per_image: Some(th),
+                    bytes_per_row: Some(4 * w),
+                    rows_per_image: Some(h),
                 },
                 wgpu::Extent3d {
-                    width: tw,
-                    height: th,
+                    width: w,
+                    height: h,
                     depth_or_array_layers: 1,
                 },
             );
-            self.uploaded_gen = bd_gen;
+            let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+            self.desktop_tex = Some((w, h, tex, view));
         }
 
         &self.desktop_tex.as_ref().expect("desktop_tex initialized").3
@@ -189,7 +237,7 @@ impl BarGlassCompositor {
 
 impl Compositor<BarOverlayState> for BarGlassCompositor {
     fn animating(&self) -> bool {
-        false
+        self.backdrop_animating.load(Ordering::Relaxed)
     }
 
     fn render(&mut self, f: &mut Frame<'_, BarOverlayState>) {
@@ -221,6 +269,19 @@ impl Compositor<BarOverlayState> for BarGlassCompositor {
             })
             .map(|(n, i)| (n as u32, *i, marks.get(n).copied().unwrap_or(1)))
             .collect();
+
+        if slots.is_empty() {
+            let clear = f.rt.clear_color();
+            f.ui.prepare(
+                device,
+                queue,
+                &mut f.rt.text.atlas,
+                &f.rt.instances,
+                size,
+            );
+            f.ui.draw_with_backdrop(f.encoder, f.target, clear, &mut |_, _| {});
+            return;
+        }
 
         let layers: Vec<FxLayer> = slots
             .iter()

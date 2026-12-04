@@ -14,15 +14,15 @@ pub mod shell;
 pub mod telemetry;
 pub mod windows;
 
-pub use backdrop::{CapturedStrip, capture_desktop_strip_rgba};
+pub use backdrop::{CapturedStrip, DesktopStripCapturer, bgra_has_non_black, capture_desktop_strip_rgba};
 pub use hotkeys::{
     WinNumberHotkey, map_vk_to_taskbar_slot, start_win_number_hook, stop_win_number_hook,
 };
 pub use shell::{
-    MonitorGeometry, compute_reserved_work_area, cursor_position_px, hide_native_taskbar,
-    init_dpi_awareness, install_emergency_restore_hooks, is_shell_flyout_exe_stem,
-    is_windows_shell_flyout_open, keep_native_taskbar_hidden, primary_monitor_geometry,
-    reserve_work_area, restore_native_taskbar_now, restore_work_area,
+    MonitorGeometry, compute_reserved_work_area, cursor_position_px, foreground_window_id,
+    hide_native_taskbar, init_dpi_awareness, install_emergency_restore_hooks,
+    is_shell_flyout_exe_stem, is_windows_shell_flyout_open, keep_native_taskbar_hidden,
+    primary_monitor_geometry, reserve_work_area, restore_native_taskbar_now, restore_work_area,
 };
 pub use telemetry::{SystemMetricsSnapshot, SystemTelemetrySampler};
 pub use windows::{

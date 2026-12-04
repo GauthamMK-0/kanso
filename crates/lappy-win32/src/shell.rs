@@ -149,6 +149,20 @@ pub fn is_windows_shell_flyout_open() -> bool {
     }
 }
 
+/// Returns the current foreground `HWND` identifier (`0` if unavailable), used to wake glass
+/// capture immediately on Alt-Tab and window switches.
+#[must_use]
+pub fn foreground_window_id() -> isize {
+    #[cfg(target_os = "windows")]
+    {
+        win_imp::foreground_window_id()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        0
+    }
+}
+
 /// Returns the current global cursor position in physical screen pixels (`GetCursorPos`).
 #[must_use]
 pub fn cursor_position_px() -> Option<(i32, i32)> {
@@ -343,6 +357,11 @@ mod win_imp {
 
         LAST_FG.with(|cell| cell.set((fg_key, is_flyout)));
         is_flyout
+    }
+
+    pub fn foreground_window_id() -> isize {
+        // SAFETY: Querying current foreground HWND integer handle has no pointer dereferences.
+        unsafe { GetForegroundWindow() as isize }
     }
 
     pub fn cursor_position_px() -> Option<(i32, i32)> {
