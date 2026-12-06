@@ -10,5 +10,7 @@ Thumbs.db
 
 # Temporary snapshots & test outputs
 *.snap.png
+/studio-*.png
+/taskbar-*.png
 /artifacts/
 /tmp/

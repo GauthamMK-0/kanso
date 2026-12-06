@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify-windows:
+    name: Windows Build, Clippy, Tests & Registry Guard
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain & Clippy
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Zero-Registry Safety Guard
+        shell: pwsh
+        run: ./scripts/check-registry-guard.ps1
+
+      - name: Workspace Check (deny warnings)
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo check --workspace --all-targets
+
+      - name: Workspace Clippy (advisory)
+        run: cargo clippy --workspace --all-targets
+
+      - name: Run Workspace Tests
+        run: cargo test --workspace
+
+      - name: Build Workspace
+        run: cargo build --workspace
