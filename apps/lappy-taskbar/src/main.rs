@@ -36,7 +36,7 @@ use crate::bar_ui::bar_overlay_view;
 use crate::compositor::{BarGlassCompositor, SettingsGlassCompositor, SharedBackdrop};
 use crate::settings_ui::settings_view;
 use crate::state::{
-    BarOverlayState, LiveTelemetry, SettingsState, execute_resolved_action,
+    BarOverlayState, LiveTelemetry, SettingsState, SettingsTab, execute_resolved_action,
     sync_shell_visibility_and_work_area,
 };
 
@@ -483,36 +483,54 @@ fn main() {
     let backdrop_animating = Arc::new(AtomicBool::new(false));
 
     let spec = AppSpec::<SettingsState> {
-        min_size: Some((720.0, 560.0)),
+        min_size: Some((860.0, 560.0)),
         scenes: &[
             ("liquid", |s| {
                 s.is_headless = true;
+                s.active_tab = SettingsTab::Appearance;
                 s.config.layout = BarLayout::SplitIslands;
                 s.config.theme = BarTheme::ObsidianGlass;
                 s.config.select_glass_style(GlassStyle::LiquidGlass);
             }),
             ("frozen", |s| {
                 s.is_headless = true;
+                s.active_tab = SettingsTab::Appearance;
                 s.config.layout = BarLayout::FloatingDock;
                 s.config.theme = BarTheme::MidnightFrost;
                 s.config.select_glass_style(GlassStyle::FrozenGlass);
             }),
             ("prism", |s| {
                 s.is_headless = true;
+                s.active_tab = SettingsTab::Appearance;
                 s.config.layout = BarLayout::FullBar;
                 s.config.theme = BarTheme::EmeraldCarbon;
                 s.config.select_glass_style(GlassStyle::CrystalPrism);
             }),
             ("light", |s| {
                 s.is_headless = true;
+                s.active_tab = SettingsTab::Appearance;
                 s.config.layout = BarLayout::SplitIslands;
                 s.config.theme = BarTheme::DaylightGlass;
                 s.config.select_glass_style(GlassStyle::FrozenGlass);
             }),
+            ("shell", |s| {
+                s.is_headless = true;
+                s.active_tab = SettingsTab::ShellPrivacy;
+                s.config.layout = BarLayout::SplitIslands;
+                s.config.theme = BarTheme::ObsidianGlass;
+                s.config.select_glass_style(GlassStyle::LiquidGlass);
+            }),
+            ("shortcuts", |s| {
+                s.is_headless = true;
+                s.active_tab = SettingsTab::Shortcuts;
+                s.config.layout = BarLayout::SplitIslands;
+                s.config.theme = BarTheme::MidnightFrost;
+                s.config.select_glass_style(GlassStyle::FrozenGlass);
+            }),
         ],
         ..AppSpec::new(
-            "LappyTools Taskbar Settings",
-            (780.0, 845.0),
+            "LappyTools Studio",
+            (940.0, 640.0),
             SettingsState::default,
             settings_view,
         )
@@ -596,6 +614,7 @@ fn main() {
     let hold_for_init = hold_open_count;
     let telem_for_init = shared_telemetry.clone();
     let monitor_w = monitor.width_pt;
+    let monitor_scale = monitor.scale;
 
     app.init(move || {
         let mut settings = SettingsState {
@@ -603,9 +622,11 @@ fn main() {
             telemetry: telem_for_init.clone(),
             bar_handle: Some(bar_for_init.clone()),
             shared_config: cfg_for_init.clone(),
+            shared_order: order_for_init.clone(),
             hotkeys_enabled: hotkeys_for_init.clone(),
             auto_hide_revealed: revealed_for_init.clone(),
             monitor_width_pt: monitor_w,
+            monitor_scale,
             is_headless,
             ..SettingsState::default()
         };
@@ -670,13 +691,13 @@ mod tests {
 
     #[test]
     fn settings_controls_update_layout_glass_theme_edge_and_native_hide() {
-        let mut rt = Runtime::new(
-            SettingsState::default(),
-            settings_view,
-            (780.0, 845.0),
-            Env::new(true, 2.0),
-        );
+        let initial = SettingsState::default();
+        if let Ok(mut guard) = initial.shared_order.lock() {
+            *guard = vec!["sample-code".to_owned(), "sample-explorer".to_owned()];
+        }
+        let mut rt = Runtime::new(initial, settings_view, (940.0, 640.0), Env::new(true, 2.0));
         rt.frame(0.0);
+        assert_eq!(rt.state.active_tab, SettingsTab::Appearance);
         assert_eq!(rt.state.config.layout, BarLayout::SplitIslands);
         assert_eq!(rt.state.config.glass_style, GlassStyle::LiquidGlass);
 
@@ -704,6 +725,29 @@ mod tests {
         rt.frame(1.0 / 60.0);
         assert_eq!(rt.state.config.position, BarPosition::Top);
 
+        // Navigate to Dimensions tab & verify geometry + reset icon order
+        let (dim_x, dim_y) = rt.find("nav-dimensions").expect("nav-dimensions tab");
+        rt.pointer_down(dim_x, dim_y);
+        rt.pointer_up(dim_x, dim_y);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.active_tab, SettingsTab::Dimensions);
+        assert!(rt.find("slider-height").is_some());
+        assert!(rt.find("slider-radius").is_some());
+        assert!(rt.find("slider-margin").is_some());
+
+        let (rox, roy) = rt.find("btn-reset-order").expect("btn-reset-order button");
+        rt.pointer_down(rox, roy);
+        rt.pointer_up(rox, roy);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.shared_order.lock().expect("order lock").is_empty());
+
+        // Navigate to Shell & Privacy tab & verify all integration/privacy toggles
+        let (sh_x, sh_y) = rt.find("nav-shell").expect("nav-shell tab");
+        rt.pointer_down(sh_x, sh_y);
+        rt.pointer_up(sh_x, sh_y);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.active_tab, SettingsTab::ShellPrivacy);
+
         let (nx, ny) = rt
             .find("toggle-hide-native")
             .expect("toggle-hide-native switch");
@@ -712,13 +756,25 @@ mod tests {
         rt.frame(1.0 / 60.0);
         assert!(!rt.state.config.hide_native_taskbar);
 
-        let (wx, wy) = rt
-            .find("toggle-win-shortcuts")
-            .expect("toggle-win-shortcuts switch");
-        rt.pointer_down(wx, wy);
-        rt.pointer_up(wx, wy);
+        let (wax, way) = rt
+            .find("toggle-work-area")
+            .expect("toggle-work-area switch");
+        rt.pointer_down(wax, way);
+        rt.pointer_up(wax, way);
         rt.frame(1.0 / 60.0);
-        assert!(!rt.state.config.enable_win_number_shortcuts);
+        assert!(!rt.state.config.reserve_work_area);
+
+        let (px, py) = rt.find("toggle-pinned").expect("toggle-pinned switch");
+        rt.pointer_down(px, py);
+        rt.pointer_up(px, py);
+        rt.frame(1.0 / 60.0);
+        assert!(!rt.state.config.show_pinned_apps);
+
+        let (mx, my) = rt.find("toggle-metrics").expect("toggle-metrics switch");
+        rt.pointer_down(mx, my);
+        rt.pointer_up(mx, my);
+        rt.frame(1.0 / 60.0);
+        assert!(!rt.state.config.show_system_metrics);
 
         let (ax, ay) = rt
             .find("toggle-auto-hide")
@@ -735,6 +791,75 @@ mod tests {
         rt.pointer_up(sx, sy);
         rt.frame(1.0 / 60.0);
         assert!(!rt.state.config.hide_in_screenshots);
+
+        // Navigate to Shortcuts tab & verify Win+1..0 switch + reference card
+        let (sc_x, sc_y) = rt.find("nav-shortcuts").expect("nav-shortcuts tab");
+        rt.pointer_down(sc_x, sc_y);
+        rt.pointer_up(sc_x, sc_y);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.active_tab, SettingsTab::Shortcuts);
+        assert!(rt.find("sec-shortcut-ref").is_some());
+
+        let (wx, wy) = rt
+            .find("toggle-win-shortcuts")
+            .expect("toggle-win-shortcuts switch");
+        rt.pointer_down(wx, wy);
+        rt.pointer_up(wx, wy);
+        rt.frame(1.0 / 60.0);
+        assert!(!rt.state.config.enable_win_number_shortcuts);
+
+        // Navigate to Diagnostics tab & verify reset to defaults restores full config
+        let (dg_x, dg_y) = rt.find("nav-diagnostics").expect("nav-diagnostics tab");
+        rt.pointer_down(dg_x, dg_y);
+        rt.pointer_up(dg_x, dg_y);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.active_tab, SettingsTab::Diagnostics);
+        assert!(rt.find("diag-registry").is_some());
+
+        let (rdx, rdy) = rt
+            .find("btn-reset-defaults")
+            .expect("btn-reset-defaults button");
+        rt.pointer_down(rdx, rdy);
+        rt.pointer_up(rdx, rdy);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.config, ReplacementTaskbarConfig::default());
+    }
+
+    #[test]
+    fn settings_all_tabs_render_cleanly_in_dark_and_light_themes() {
+        let mut rt = Runtime::new(
+            SettingsState::default(),
+            settings_view,
+            (940.0, 640.0),
+            Env::new(true, 2.0),
+        );
+        for theme in [BarTheme::ObsidianGlass, BarTheme::DaylightGlass] {
+            rt.update(|st, _| {
+                st.config.theme = theme;
+            });
+            rt.frame(1.0 / 60.0);
+            for (tab, expected_section) in [
+                (SettingsTab::Appearance, "sec-glass"),
+                (SettingsTab::Dimensions, "sec-arrangement"),
+                (SettingsTab::ShellPrivacy, "sec-privacy"),
+                (SettingsTab::Shortcuts, "sec-shortcut-ref"),
+                (SettingsTab::Diagnostics, "sec-recovery"),
+            ] {
+                let (nx, ny) = rt.find(tab.id()).expect("sidebar nav item");
+                rt.pointer_down(nx, ny);
+                rt.pointer_up(nx, ny);
+                rt.frame(1.0 / 60.0);
+                assert_eq!(rt.state.active_tab, tab);
+                assert!(
+                    rt.find(expected_section).is_some(),
+                    "missing section {} on tab {:?}",
+                    expected_section,
+                    tab
+                );
+                assert!(rt.find("btn-hide-settings").is_some());
+                assert!(rt.find("btn-restore-quit").is_some());
+            }
+        }
     }
 
     #[test]

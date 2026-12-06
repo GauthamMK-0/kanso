@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use lappy_taskbar::{
     EntryAction, ReplacementTaskbarConfig, TaskbarEntry, resolve_entry_activation,
-    sample_taskbar_entries,
+    sample_taskbar_entries, save_custom_order,
 };
 use lappy_win32::{SystemMetricsSnapshot, actions, shell};
 use rune::{
@@ -137,16 +137,68 @@ impl BarOverlayState {
     }
 }
 
-/// Runtime state owned by the optional LappyTools Taskbar Settings window & `--snap` previews.
+/// Navigation pages in the two-pane LappyTools Studio window.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SettingsTab {
+    #[default]
+    Appearance,
+    Dimensions,
+    ShellPrivacy,
+    Shortcuts,
+    Diagnostics,
+}
+
+impl SettingsTab {
+    pub const TASKBAR_GROUP: [Self; 3] = [Self::Appearance, Self::Dimensions, Self::ShellPrivacy];
+    pub const WORKSPACE_GROUP: [Self; 2] = [Self::Shortcuts, Self::Diagnostics];
+
+    #[must_use]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Appearance => "nav-appearance",
+            Self::Dimensions => "nav-dimensions",
+            Self::ShellPrivacy => "nav-shell",
+            Self::Shortcuts => "nav-shortcuts",
+            Self::Diagnostics => "nav-diagnostics",
+        }
+    }
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Appearance => "Appearance",
+            Self::Dimensions => "Dimensions",
+            Self::ShellPrivacy => "Shell & Privacy",
+            Self::Shortcuts => "Shortcuts",
+            Self::Diagnostics => "Diagnostics",
+        }
+    }
+
+    #[must_use]
+    pub const fn subtitle(self) -> &'static str {
+        match self {
+            Self::Appearance => "Layout structure, glass optics, and color palette",
+            Self::Dimensions => "Bar sizing, corner rounding, floating offset, and slot ordering",
+            Self::ShellPrivacy => "Native Windows shell integration, behavior, and screenshot privacy",
+            Self::Shortcuts => "Global Win + 1..0 keybindings and direct gesture reference",
+            Self::Diagnostics => "In-memory safety checks, live display telemetry, and instant recovery",
+        }
+    }
+}
+
+/// Runtime state owned by the LappyTools Studio / Settings window & `--snap` previews.
 pub struct SettingsState {
+    pub active_tab: SettingsTab,
     pub config: ReplacementTaskbarConfig,
     pub preview_entries: Vec<TaskbarEntry>,
     pub telemetry: LiveTelemetry,
     pub bar_handle: Option<OverlayHandle<BarOverlayState>>,
     pub shared_config: Arc<Mutex<ReplacementTaskbarConfig>>,
+    pub shared_order: Arc<Mutex<Vec<String>>>,
     pub hotkeys_enabled: Arc<AtomicBool>,
     pub auto_hide_revealed: Arc<AtomicBool>,
     pub monitor_width_pt: f32,
+    pub monitor_scale: f32,
     pub is_headless: bool,
     pub status_line: String,
 }
@@ -154,14 +206,17 @@ pub struct SettingsState {
 impl Default for SettingsState {
     fn default() -> Self {
         Self {
+            active_tab: SettingsTab::default(),
             config: ReplacementTaskbarConfig::default(),
             preview_entries: sample_taskbar_entries(),
             telemetry: LiveTelemetry::default(),
             bar_handle: None,
             shared_config: Arc::new(Mutex::new(ReplacementTaskbarConfig::default())),
+            shared_order: Arc::new(Mutex::new(Vec::new())),
             hotkeys_enabled: Arc::new(AtomicBool::new(true)),
             auto_hide_revealed: Arc::new(AtomicBool::new(true)),
             monitor_width_pt: 1920.0,
+            monitor_scale: 1.0,
             is_headless: cfg!(test),
             status_line: "Ready · In-memory replacement active (no registry edits)".to_owned(),
         }
@@ -244,6 +299,23 @@ impl SettingsState {
             handle.set_exclude_from_capture(exclude_capture);
             handle.show();
         }
+    }
+
+    /// Clears custom drag-reordered icon slots and persists the empty order in AppData.
+    pub fn reset_custom_icon_order(&mut self) {
+        if let Ok(mut guard) = self.shared_order.lock() {
+            guard.clear();
+        }
+        if !self.is_headless {
+            save_custom_order(&[]);
+        }
+        self.status_line = "Icon order reset to default".to_owned();
+    }
+
+    /// Restores all taskbar settings to curated defaults and applies them immediately.
+    pub fn reset_config_to_defaults(&mut self) {
+        self.config = ReplacementTaskbarConfig::default();
+        self.apply_config();
     }
 }
 
