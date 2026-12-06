@@ -1,46 +1,43 @@
 # LappyTools Roadmap
 
-LappyTools is structured as a multi-phase Windows UI & shell customization suite built on [**Rune** (`anomalyco/rune`)](https://github.com/anomalyco/rune).
+**LappyTools** is an in-memory, zero-registry Windows 11 desktop customization suite built on [**Rune** (`anomalyco/rune`)](https://github.com/anomalyco/rune) and **`rune-fx`**.
 
 ```mermaid
 flowchart LR
-    P1["Phase 1: Taskbar Backdrop, Appearance & Hybrid Rune Overlay (Current)"] --> P2["Phase 2: Dynamic Window States & Taskbar Geometry"]
-    P2 --> P3["Phase 3: Custom Rune Status Bar & Desktop Widgets"]
-    P3 --> P4["Phase 4: Window Manager, DWM Frame Styler & Quick Launcher"]
+    P1["Phase 1: Core Architecture & Studio Foundation (Done)"] --> P2["Phase 2: Replacement Taskbar & Liquid Glass (Done)"]
+    P2 --> P3["Phase 3: Ergonomics, Performance, Studio Shell & CI (Current)"]
+    P3 --> P4["Phase 4: Multi-Monitor & Expanded Desktop Customizers"]
 ```
 
 ---
 
-## Phase 1 — Taskbar Backdrop, Appearance & Hybrid Overlay (Current)
-- [x] Establish modular Cargo workspace (`lappy-core`, `lappy-win32`, `lappy-taskbar`, `apps/lappy-taskbar`).
-- [x] Integrate `anomalyco/rune` with Windows GPU rendering (`wgpu` D3D12) and headless snapshot/tree tooling.
-- [x] Implement safe Win32 taskbar handle discovery (`Shell_TrayWnd`, `Shell_SecondaryTrayWnd`) and composition/DWM styling (`SetWindowCompositionAttribute` + `DwmSetWindowAttribute`).
-- [x] Support 5 backdrop modes (`Native`, `Clear`, `Blur`, `Acrylic`, `Solid`), 6 semantic OKLCH/RGBA accent tints, continuous opacity, blur $\sigma$, corner radius, floating margins, and specular borders.
-- [x] Build the Rune Studio UI with a live 120 Hz `backdrop_blur` taskbar preview canvas, preset switcher, and hybrid Rune GPU overlay bar modes (`Off`, `TopPill`, `BottomDock`, `CompactHud`).
-- [x] Integrate live system telemetry widgets (`clock_hm`, `clock_hms`, `active_window` title, CPU/RAM load via `rune::LiveText` and `rune::Live<[f32; 4]>`) across both the Studio and the desktop `App::overlay` bar.
-- [x] Provide comprehensive unit tests and headless PNG/element-tree verification.
+## Phase 1 — Core Workspace & Glass Foundation (`v0.1` · Completed)
+- [x] Modular Cargo workspace (`lappy-core`, `lappy-win32`, `lappy-taskbar`, `apps/lappy-taskbar`) with strict zero-registry discipline.
+- [x] Pure in-memory native taskbar hiding (`Shell_TrayWnd`), work-area reservation (`SPI_SETWORKAREA` + `SPIF_SENDCHANGE`), and automatic crash/Ctrl+C/quit restoration.
+- [x] `64×64` premultiplied-alpha supersampled icon extraction across Win32, `.lnk` shortcuts, and UWP `ApplicationFrameHost` windows.
+- [x] `rune-fx` `Fx::lens` Liquid Glass, Frozen Glass, Crystal Prism, and Smoked presets across Split Islands, Floating Dock, and Full Bar layouts.
 
 ---
 
-## Phase 2 — Dynamic Window States & Taskbar Geometry (`v0.2`)
-- [ ] **Foreground & Maximized Window Watcher**: Hook `SetWinEventHook` (`EVENT_SYSTEM_FOREGROUND`, `EVENT_OBJECT_LOCATIONCHANGE`) to detect when a window is maximized on a monitor, when the Start Menu or Search flyout is open, or when Battery Saver is active.
-- [ ] **State-Driven Backdrop Rules**: Automatically transition taskbar backdrop (e.g., `Clear` on desktop $\rightarrow$ `Acrylic` or `Solid` when a window is maximized).
-- [ ] **Taskbar Segmentation & Rounded Regions**: Apply dynamic `SetWindowRgn` / DWM geometry clipping (similar to RoundedTB) to split the native taskbar into independent app-dock and system-tray islands.
-- [ ] **Taskbar Icon Centering & Visibility Controls**: Toggle Start button, Search box, Task View button, and system tray clock visibility.
+## Phase 2 — Taskbar Ergonomics & Shell Integration (`v0.2` · Completed)
+- [x] **Drag-to-Reorder & Context Menus**: Horizontal slot dragging (`>= 6 pt`), Move Left / Move Right menu actions, and `%LOCALAPPDATA%\LappyTools\taskbar_order.txt` persistence.
+- [x] **Global `Win + 1..0` Shortcuts**: Off-thread `WH_KEYBOARD_LL` hook supporting focus, multi-window cycling, minimize toggle, and `Win + Shift + 1..0` new instances with hover key badges.
+- [x] **Auto-Hide Floating Taskbar**: Per-Monitor V2 DPI edge proximity (`4 pt`), hysteresis keep-open zone, interaction hold guards, and automatic Start/Search/Quick Settings flyout reveal.
+- [x] **Screenshot Privacy Toggle**: Live `WDA_EXCLUDEFROMCAPTURE` vs `WDA_NONE` switching with feedback-loop capture prevention.
 
 ---
 
-## Phase 3 — Custom Rune Status Bar & Desktop Widgets (`v0.3`)
-- [ ] **Multi-Monitor Rune Edge Overlays**: Mount persistent non-activating Rune overlay bars (`WS_EX_NOACTIVATE`) with `SHAppBarMessage` work-area reservation.
-- [ ] **Built-In Bar Widgets**:
-  - Active Window Title & App Icon (`rune::ImageCache::app_icon`)
-  - Virtual Desktop / Workspace Switcher with Rune matched-geometry (`El::matched`) pill indicator
-  - Live CPU / Memory / GPU / Battery telemetry using `rune::LiveText` & `rune::Live<f32>` (zero view rebuilds)
-  - Media Session Controller (Windows `GlobalSystemMediaTransportControlsSessionManager`) with album art & spring play/pause transitions
+## Phase 3 — Optical Luxury, Streaming Performance, Studio Shell & Guardrails (`v0.3` · Completed)
+- [x] **High-Framerate Zero-Copy Glass**: Persistent `DesktopStripCapturer` (`COLORONCOLOR`, direct `BGRA8` -> `Bgra8Unorm`), `BackdropPacer` (`125 Hz` bursts -> calm idle), and compositor `animating()` VSync streaming.
+- [x] **Luxury Optical Calibration**: Luminance-preserving tints, balanced Fresnel rims, single-shadow concentric geometry, and crisp Daylight Glass light-mode legibility.
+- [x] **Two-Pane LappyTools Studio UI**: Scalable `(940 × 640 pt)` desktop shell (`Appearance`, `Dimensions`, `Shell & Privacy`, `Shortcuts`, `Diagnostics`) fitting laptops cleanly.
+- [x] **AI Agent Guardrails & GitHub Actions CI**: `AGENTS.md`, `DESIGN_SYSTEM.md`, `scripts/check-registry-guard.ps1`, expanded headless tests, and `.github/workflows/ci.yml`.
 
 ---
 
-## Phase 4 — Unified Windows Customizer Suite (`v0.4+`)
-- [ ] **`crates/lappy-borders`**: Custom DWM active/inactive window border colors, corner rounding overrides, and Mica/Acrylic titlebar injection across third-party Win32 apps.
-- [ ] **`crates/lappy-launcher`**: Command-palette style keyboard launcher (`Alt+Space`) built on Rune's `WindowOptions::launcher_panel()` and `rune::Latest<T>` off-thread search indexer.
-- [ ] **Profile Import/Export & Hot-Reload**: JSON/TOML theme bundles shareable across machines.
+## Phase 4 — Multi-Monitor & Expanded Customizer Suite (`v0.4+` · Planned)
+- [ ] **Multi-Monitor Secondary Taskbars**: Independent per-display replacement overlays mounted dynamically per `MONITORINFO`.
+- [ ] **Extensible Studio Modules (`crates/lappy-core::CustomizerModule`)**:
+  - **`lappy-borders`**: Per-window DWM active/inactive border accents and corner radius overrides.
+  - **`lappy-launcher`**: Keyboard command palette (`Alt+Space`) integrated into LappyTools Studio.
+- [ ] **Theme Profile Import / Export**: Portable JSON/TOML theme & layout presets plus tray Quick Settings / System Tray overflow flyout improvements.
