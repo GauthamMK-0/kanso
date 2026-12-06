@@ -1209,4 +1209,49 @@ mod tests {
         assert_eq!(pacer.next_sleep_ms(1520), BACKDROP_ACTIVE_SLEEP_MS);
         assert!(pacer.should_animate_compositor(1520));
     }
+
+    #[test]
+    fn glass_style_optical_invariants_hold_for_all_presets() {
+        for style in GlassStyle::ALL {
+            let def = style.defaults();
+            assert!(
+                def.rim <= 1.45 && def.rim > 0.0,
+                "{:?} rim out of luxury bounds: {}",
+                style,
+                def.rim
+            );
+            assert!(
+                def.tint_amount <= 0.45 && def.tint_amount >= 0.0,
+                "{:?} tint_amount out of bounds: {}",
+                style,
+                def.tint_amount
+            );
+            assert!(def.bevel_pt > 0.0 && def.depth_pt > 0.0);
+            assert!(def.frost >= 0.0 && def.frost <= 1.0);
+
+            for theme in BarTheme::ALL {
+                let mut cfg = ReplacementTaskbarConfig {
+                    theme,
+                    ..ReplacementTaskbarConfig::default()
+                };
+                cfg.select_glass_style(style);
+                let resolved = cfg.resolved_glass_params();
+                assert!(resolved.rim <= 1.45 && resolved.rim >= 0.25);
+                assert!(resolved.bevel_pt >= 4.0 && resolved.bevel_pt <= 18.0);
+                assert!(resolved.depth_pt >= 2.0 && resolved.depth_pt <= 18.0);
+            }
+        }
+    }
+
+    #[test]
+    fn default_config_preserves_safety_and_ergonomics() {
+        let cfg = ReplacementTaskbarConfig::default();
+        assert!(cfg.hide_native_taskbar);
+        assert!(cfg.reserve_work_area);
+        assert!(cfg.hide_in_screenshots);
+        assert!(cfg.enable_win_number_shortcuts);
+        assert!(!cfg.auto_hide);
+        assert!(cfg.reserved_height_pt() > 0.0);
+        assert!(cfg.canvas_height_pt() > cfg.reserved_height_pt());
+    }
 }
