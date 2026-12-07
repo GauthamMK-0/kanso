@@ -28,3 +28,12 @@ Kanso pairs **real-time D3D11 HLSL Liquid Glass** desktop overlays with crisp na
 - **Layout Modes (`BarLayout`) & Themes (`BarTheme`)**:
   - `SplitIslands` (3 floating glass islands with click-through gaps), `FloatingDock` (unified centered pill), `FullBar` (edge-to-edge bar with zero margin/radius).
   - Themes: `ObsidianGlass`, `MidnightFrost`, `EmeraldCarbon`, and `DaylightGlass` (light-mode glass parity).
+
+---
+
+## 3. Dedicated Two-Pane Kanso Studio (`apps/kanso-daemon/src/studio_view.rs`)
+
+- **Viewport & On-Demand Lifecycle**: `940 × 640 pt` resizable `AppWindow` with native Windows 11 dark/light DWM titlebar parity (`DWMWA_USE_IMMERSIVE_DARK_MODE`). Opened via the **`⚙`** taskbar button, system tray, or `--settings`, and dropped completely (`0 MB` idle RAM) when closed.
+- **Two-Pane Navigation**:
+  - Left navigation rail (`216 pt`) grouped into **`TASKBAR`** (`Appearance`, `Dimensions`, `Shell & Privacy`, `Shortcuts`) and **`WORKSPACE`** (`Modules`, `Diagnostics`) with a pinned `Zero Registry · In-Memory` status pill and **`Restore Taskbar & Quit`** escape hatch.
+  - Right detail pane with live Liquid Glass preview stage, segmented pills, draggable sliders (`Bar Height`, `Corner Radius`, `Floating Margin`, `Glass Frost`, `Glass Refraction`), toggle switches, shortcut keycap reference, and an extensible **Modules** page for upcoming Kanso customizers.

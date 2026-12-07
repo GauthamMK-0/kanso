@@ -9,8 +9,9 @@
 ```mermaid
 flowchart LR
     subgraph Daemon["apps/kanso-daemon (bin: kanso-daemon)"]
-        MAIN["main.rs (Event Loop, Spring Pop-Out, Tray, Poller, Auto-Hide, Backdrop & Hotkeys)"]
+        MAIN["main.rs (Blocking Event Loop, Spring Pop-Out, Tray, Poller, Auto-Hide, Backdrop & Hotkeys)"]
         VIEW["bar_view.rs (Declarative UiNode Taskbar Tree, Tooltips & GlassParams Mapping)"]
+        STUDIO["studio_view.rs (On-Demand Two-Pane Kanso Studio Settings & Modules Window)"]
     end
 
     subgraph UI["crates/kanso-ui"]
@@ -18,7 +19,7 @@ flowchart LR
         LAY["layout.rs (Taffy Flexbox, Hit-Testing, Flattened DrawCmd)"]
         LG["liquid_glass.rs (D3D11 HLSL Snell Refraction, RGB Dispersion & Fresnel Caustics)"]
         REN["renderer.rs (D3D11 + Direct2D + DirectWrite + DirectComposition Swapchain)"]
-        WIN["window.rs (WS_EX_NOREDIRECTIONBITMAP Click-Through HWND, Win32 Menus, Tray)"]
+        WIN["window.rs (OverlayWindow, AppWindow, SingleInstanceGuard, Win32 Menus, Tray)"]
     end
 
     subgraph Domain["crates/kanso-taskbar"]

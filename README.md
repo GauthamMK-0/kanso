@@ -6,13 +6,13 @@
 
 ## Quickstart
 
-### Launch the Lightweight Kanso Replacement Taskbar
+### Launch the Lightweight Kanso Replacement Taskbar & Studio
 ```powershell
 .\run-kanso.bat
 ```
-- Right-click any glass island (or the system tray icon) to switch **Layout** (`Split Islands`, `Floating Dock`, `Full Bar`), **Glass Material** (`Liquid Glass`, `Frozen Glass`, `Crystal Prism`, `Smoked Glass`), **Theme** (`Obsidian`, `Midnight Frost`, `Emerald Carbon`, `Daylight`), **Dimensions** (height & corner radius), **Position** (`Top` / `Bottom`), **Auto-Hide** (with spring pop-out transitions), **Screenshot Privacy**, **Pinned Apps**, **`Win + 1..0` Shortcuts**, or **Restore Windows Taskbar & Quit**.
-- Hover any dock icon for a Liquid Glass tooltip pill with its `Win + 1..0` shortcut badge; drag icons horizontally to reorder (persisted locally to `%LOCALAPPDATA%\Kanso\taskbar_order.txt`, with automatic migration from legacy `%LOCALAPPDATA%\LappyTools\taskbar_order.txt`).
-- Optional CLI flags: `--auto-hide`, `--show-in-screenshots`, `--top`, `--layout split|dock|full`, `--glass liquid|frozen|prism|smoked`, `--theme obsidian|midnight|emerald|daylight`.
+- Click **`⚙`** on the right island (or click the system tray icon, or launch with `.\run-kanso.bat --settings`) to open the dedicated two-pane **Kanso Studio** window (`Appearance`, `Dimensions`, `Shell & Privacy`, `Shortcuts`, `Modules`, `Diagnostics`). Closing Studio releases its window & GPU resources completely (`0 MB` idle overhead).
+- Hover any dock icon for a Liquid Glass tooltip pill with its `Win + 1..0` shortcut badge; drag icons horizontally to reorder (persisted locally to `%LOCALAPPDATA%\Kanso\taskbar_order.txt`, with automatic migration from legacy `%LOCALAPPDATA%\LappyTools\taskbar_order.txt`), or right-click a dock icon for per-app actions.
+- Optional CLI flags: `--settings`, `--auto-hide`, `--show-in-screenshots`, `--top`, `--layout split|dock|full`, `--glass liquid|frozen|prism|smoked`, `--theme obsidian|midnight|emerald|daylight`.
 
 ### Restore Native Windows Taskbar Anytime
 ```powershell
