@@ -18,9 +18,9 @@ use kanso_taskbar::{
     save_custom_order,
 };
 use kanso_ui::Spring;
-use kanso_ui::layout::compute_layout;
+use kanso_ui::layout::compute_layout_with_measure;
 use kanso_ui::renderer::D2dOverlayRenderer;
-use kanso_ui::window::{MenuItem, OverlayEvent, OverlayWindow};
+use kanso_ui::window::{MenuItem, OverlayEvent, OverlayWindow, SingleInstanceGuard};
 use kanso_win32::{
     DesktopStripCapturer, ICON_EXPORT_SIZE, MonitorGeometry, SystemMetricsSnapshot,
     SystemTelemetrySampler, actions, discover_pinned_shortcuts, enumerate_taskbar_windows,
@@ -84,22 +84,6 @@ struct DragState {
     original_idx: usize,
     current_idx: usize,
     moved: bool,
-}
-
-fn acquire_single_instance_mutex() -> bool {
-    #[cfg(target_os = "windows")]
-    {
-        use windows_sys::Win32::UI::WindowsAndMessaging::FindWindowW;
-
-        let class_name: Vec<u16> = "KansoOverlayWindowClass\0".encode_utf16().collect();
-        let title: Vec<u16> = "Kanso Taskbar\0".encode_utf16().collect();
-        // SAFETY: Querying whether another Kanso overlay window is already running.
-        unsafe { FindWindowW(class_name.as_ptr(), title.as_ptr()).is_null() }
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        true
-    }
 }
 
 fn execute_resolved_action(action: EntryAction) {
@@ -690,9 +674,9 @@ fn main() {
         return;
     }
 
-    if !acquire_single_instance_mutex() {
+    let Some(_single_instance) = SingleInstanceGuard::acquire("Local\\KansoDaemonSingleInstance") else {
         return;
-    }
+    };
 
     // Invariant #2: Initialize Per-Monitor V2 DPI before querying monitor geometry or cursor coords.
     shell::init_dpi_awareness();
@@ -716,7 +700,12 @@ fn main() {
         bgra: Vec::new(),
     }));
 
-    // Capture a clean initial desktop strip before displaying the overlay.
+    // Hide the native Windows taskbar BEFORE capturing the initial clean desktop strip so
+    // `--show-in-screenshots` never freezes an image of `Shell_TrayWnd` behind our glass.
+    sync_shell_visibility_and_work_area(&cfg);
+    if cfg.hide_native_taskbar {
+        std::thread::sleep(Duration::from_millis(40));
+    }
     {
         let mut init_cap = DesktopStripCapturer::new();
         let mut scratch = Vec::new();
@@ -733,7 +722,7 @@ fn main() {
     let (x_px, y_px, w_px, h_px, mut canvas_w_pt, mut canvas_h_pt) =
         compute_overlay_bounds_px(&cfg, monitor);
 
-    let window = match OverlayWindow::new(
+    let mut window = match OverlayWindow::new(
         "Kanso Taskbar",
         x_px,
         y_px,
@@ -761,8 +750,6 @@ fn main() {
             return;
         }
     };
-
-    sync_shell_visibility_and_work_area(&cfg);
 
     let entries_for_hook = shared_entries.clone();
     hotkeys::start_win_number_hook(hotkeys_enabled.clone(), move |hk| {
@@ -816,13 +803,23 @@ fn main() {
     let mut last_frame_time = Instant::now();
     let mut uploaded_backdrop_gen = 0u64;
     let mut dirty = true;
-    let mut last_layout = compute_layout(
+    let mut animating = reveal_spring.is_animating();
+    let mut last_layout = compute_layout_with_measure(
         &bar_view::build_taskbar_tree(&cfg, &entries, &telemetry, None, None, true, canvas_w_pt, canvas_h_pt),
         canvas_w_pt,
         canvas_h_pt,
+        |s, st| renderer.measure_text(s, st),
     );
 
     'main_loop: loop {
+        // Block in the OS kernel at 0% idle CPU when settled; wake immediately on any input,
+        // shell event, or worker `WM_KANSO_WAKE`. Use 6 ms pacing only while spring-animating.
+        let events = if dirty {
+            window.poll_events()
+        } else {
+            window.wait_for_events(if animating { Some(6) } else { None })
+        };
+
         let now = Instant::now();
         let dt_sec = now.duration_since(last_frame_time).as_secs_f32();
         last_frame_time = now;
@@ -858,7 +855,7 @@ fn main() {
             }
         }
 
-        // Upload new backdrop pixels into D2D1 if generation advanced.
+        // Upload new backdrop pixels into D3D11 if generation advanced.
         if let Ok(bd) = shared_backdrop.lock()
             && bd.generation != uploaded_backdrop_gen
             && bd.width > 0
@@ -869,14 +866,39 @@ fn main() {
             dirty = true;
         }
 
-        let events = window.poll_events();
         for ev in events {
             match ev {
                 OverlayEvent::Quit => break 'main_loop,
-                OverlayEvent::Wake
-                | OverlayEvent::CaptureLost
-                | OverlayEvent::DisplayChanged
-                | OverlayEvent::TaskbarCreated => {}
+                OverlayEvent::Wake => {}
+                OverlayEvent::CaptureLost => {
+                    if let Some(drag) = dragging.take() {
+                        hold_open_count.fetch_sub(1, Ordering::AcqRel);
+                        if drag.moved
+                            && let Ok(order) = shared_order.lock()
+                        {
+                            save_custom_order(&order);
+                        }
+                        dirty = true;
+                    }
+                }
+                OverlayEvent::DisplayChanged => {
+                    reposition_overlay_and_recapture(
+                        &cfg,
+                        &window,
+                        &mut renderer,
+                        &shared_backdrop,
+                        &backdrop_gen,
+                        &mut canvas_w_pt,
+                        &mut canvas_h_pt,
+                    );
+                    sync_shell_visibility_and_work_area(&cfg);
+                    dirty = true;
+                }
+                OverlayEvent::TaskbarCreated => {
+                    window.reinstall_tray_icon();
+                    sync_shell_visibility_and_work_area(&cfg);
+                    dirty = true;
+                }
                 OverlayEvent::MouseLeave => {
                     if hovered_id.is_some() {
                         hovered_id = None;
@@ -1032,6 +1054,8 @@ fn main() {
                             &mut renderer,
                             &shared_config,
                             &shared_order,
+                            &shared_backdrop,
+                            &backdrop_gen,
                             &hotkeys_enabled,
                             &auto_hide_revealed,
                             &mut bar_visible,
@@ -1053,6 +1077,8 @@ fn main() {
                         &mut renderer,
                         &shared_config,
                         &shared_order,
+                        &shared_backdrop,
+                        &backdrop_gen,
                         &hotkeys_enabled,
                         &auto_hide_revealed,
                         &mut bar_visible,
@@ -1074,7 +1100,7 @@ fn main() {
         }
 
         reveal_spring.set_target(if bar_visible { 1.0 } else { 0.0 });
-        let animating = reveal_spring.step(dt_sec);
+        animating = reveal_spring.step(dt_sec);
         if animating {
             dirty = true;
         }
@@ -1093,7 +1119,12 @@ fn main() {
                 canvas_w_pt,
                 canvas_h_pt,
             );
-            last_layout = compute_layout(&tree, canvas_w_pt, canvas_h_pt);
+            last_layout = compute_layout_with_measure(
+                &tree,
+                canvas_w_pt,
+                canvas_h_pt,
+                |s, st| renderer.measure_text(s, st),
+            );
             if progress >= 0.15 {
                 window.set_interactive_rects(last_layout.interactive_rects.clone());
             } else {
@@ -1115,16 +1146,39 @@ fn main() {
             );
             dirty = false;
         }
-
-        // High-refresh 120 Hz pacing only while spring-animating; calm low-CPU sleep at rest.
-        let sleep_ms = if animating { 6 } else { 14 };
-        std::thread::sleep(Duration::from_millis(sleep_ms));
     }
 
     running.store(false, Ordering::Release);
     // Invariant #4: unhook keyboard hook strictly on process exit, then restore native taskbar.
     hotkeys::stop_win_number_hook();
     shell::restore_native_taskbar_now();
+}
+
+fn reposition_overlay_and_recapture(
+    cfg: &ReplacementTaskbarConfig,
+    window: &OverlayWindow,
+    renderer: &mut D2dOverlayRenderer,
+    shared_backdrop: &Arc<Mutex<BackdropFrame>>,
+    backdrop_gen: &AtomicU64,
+    canvas_w_pt: &mut f32,
+    canvas_h_pt: &mut f32,
+) {
+    let monitor = shell::primary_monitor_geometry();
+    let (x, y, w, h, cw, ch) = compute_overlay_bounds_px(cfg, monitor);
+    *canvas_w_pt = cw;
+    *canvas_h_pt = ch;
+
+    if !cfg.hide_in_screenshots {
+        // Hide overlay briefly before recapturing the new edge strip so it never captures itself.
+        window.set_visible(false);
+        std::thread::sleep(Duration::from_millis(25));
+        let mut cap = DesktopStripCapturer::new();
+        let mut scratch = Vec::new();
+        let _ = capture_strip_into(&mut cap, cfg, monitor, shared_backdrop, &mut scratch, backdrop_gen);
+    }
+
+    window.set_bounds(x, y, w, h, monitor.scale);
+    let _ = renderer.resize(w as u32, h as u32, monitor.scale);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1135,6 +1189,8 @@ fn handle_bar_menu_command(
     renderer: &mut D2dOverlayRenderer,
     shared_config: &Arc<Mutex<ReplacementTaskbarConfig>>,
     shared_order: &Arc<Mutex<Vec<String>>>,
+    shared_backdrop: &Arc<Mutex<BackdropFrame>>,
+    backdrop_gen: &AtomicU64,
     hotkeys_enabled: &Arc<AtomicBool>,
     auto_hide_revealed: &Arc<AtomicBool>,
     bar_visible: &mut bool,
@@ -1255,12 +1311,15 @@ fn handle_bar_menu_command(
         sync_shell_visibility_and_work_area(cfg);
     }
     if reposition {
-        let monitor = shell::primary_monitor_geometry();
-        let (x, y, w, h, cw, ch) = compute_overlay_bounds_px(cfg, monitor);
-        *canvas_w_pt = cw;
-        *canvas_h_pt = ch;
-        window.set_bounds(x, y, w, h, monitor.scale);
-        let _ = renderer.resize(w as u32, h as u32, monitor.scale);
+        reposition_overlay_and_recapture(
+            cfg,
+            window,
+            renderer,
+            shared_backdrop,
+            backdrop_gen,
+            canvas_w_pt,
+            canvas_h_pt,
+        );
     }
     false
 }

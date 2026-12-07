@@ -14,7 +14,6 @@ dependencies = [
  "kanso-taskbar",
  "kanso-ui",
  "kanso-win32",
- "windows-sys",
 ]
 
 [[package]]
