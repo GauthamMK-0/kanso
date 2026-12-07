@@ -9,7 +9,7 @@ mod studio_view;
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use kanso_taskbar::{
@@ -150,7 +150,68 @@ fn sync_shell_visibility_and_work_area(cfg: &ReplacementTaskbarConfig) {
             cfg.reserved_height_pt(),
         );
     } else if cfg.hide_native_taskbar {
-        shell::restore_work_area();
+        // Auto-hide or reserve_work_area=false while native taskbar is hidden:
+        // expand work area to the full monitor instead of restoring the native taskbar's slot.
+        let _ = shell::expand_work_area_to_full_monitor();
+    }
+}
+
+/// Coalescing background worker that executes `SPI_SETWORKAREA` + `SPIF_SENDCHANGE` off the UI
+/// thread so switching layouts, edges, or dragging sliders in Studio never stalls rendering.
+struct ShellSyncWorker {
+    pending: Arc<(Mutex<Option<(ReplacementTaskbarConfig, bool)>>, Condvar)>,
+}
+
+impl ShellSyncWorker {
+    fn spawn(running: Arc<AtomicBool>) -> Self {
+        let pending = Arc::new((Mutex::new(None::<(ReplacementTaskbarConfig, bool)>), Condvar::new()));
+        let shared = pending.clone();
+        let _ = std::thread::Builder::new()
+            .name("kanso-shell-sync".to_owned())
+            .spawn(move || {
+                let (lock, cvar) = &*shared;
+                loop {
+                    let job = {
+                        let Ok(mut guard) = lock.lock() else {
+                            break;
+                        };
+                        while guard.is_none() && running.load(Ordering::Acquire) {
+                            match cvar.wait(guard) {
+                                Ok(g) => guard = g,
+                                Err(_) => return,
+                            }
+                        }
+                        if !running.load(Ordering::Acquire) {
+                            break;
+                        }
+                        guard.take()
+                    };
+                    if let Some((cfg, invalidate_cache)) = job {
+                        if invalidate_cache {
+                            shell::invalidate_work_area_cache();
+                        }
+                        sync_shell_visibility_and_work_area(&cfg);
+                    }
+                }
+            });
+        Self { pending }
+    }
+
+    fn request(&self, cfg: &ReplacementTaskbarConfig, invalidate_cache: bool) {
+        let (lock, cvar) = &*self.pending;
+        if let Ok(mut guard) = lock.lock() {
+            let prev_invalidate = guard.as_ref().is_some_and(|(_, inv)| *inv);
+            *guard = Some((cfg.clone(), invalidate_cache || prev_invalidate));
+            cvar.notify_one();
+        }
+    }
+
+    fn wake_for_exit(&self) {
+        let (lock, cvar) = &*self.pending;
+        if let Ok(mut guard) = lock.lock() {
+            *guard = None;
+            cvar.notify_all();
+        }
     }
 }
 
@@ -607,6 +668,13 @@ fn main() {
 
     let (x_px, y_px, w_px, h_px, mut canvas_w_pt, mut canvas_h_pt) =
         compute_overlay_bounds_px(&cfg, monitor);
+    let mut last_overlay_bounds = (
+        x_px,
+        y_px,
+        w_px,
+        h_px,
+        (monitor.scale * 100.0).round() as i32,
+    );
 
     let mut window = match OverlayWindow::new(
         "Kanso Taskbar",
@@ -648,6 +716,7 @@ fn main() {
         }
     });
 
+    let shell_sync = ShellSyncWorker::spawn(running.clone());
     let (tx, rx) = mpsc::channel::<WorkerMsg>();
     let hwnd_raw = window.hwnd_raw();
 
@@ -788,18 +857,20 @@ fn main() {
                         &backdrop_gen,
                         &mut canvas_w_pt,
                         &mut canvas_h_pt,
+                        &mut last_overlay_bounds,
+                        bar_visible,
                     );
                     let m = shell::primary_monitor_geometry();
                     monitor_info = format!("{} × {} @ {:.0}%", m.width_px, m.height_px, m.scale * 100.0);
                     if let Some(ref mut st) = studio {
                         st.dirty = true;
                     }
-                    sync_shell_visibility_and_work_area(&cfg);
+                    shell_sync.request(&cfg, true);
                     dirty = true;
                 }
                 OverlayEvent::TaskbarCreated => {
                     window.reinstall_tray_icon();
-                    sync_shell_visibility_and_work_area(&cfg);
+                    shell_sync.request(&cfg, true);
                     dirty = true;
                 }
                 OverlayEvent::MouseLeave => {
@@ -1018,6 +1089,7 @@ fn main() {
                                 &cfg,
                                 &window,
                                 &mut renderer,
+                                &shell_sync,
                                 &shared_config,
                                 &shared_order,
                                 &shared_backdrop,
@@ -1027,6 +1099,7 @@ fn main() {
                                 &mut bar_visible,
                                 &mut canvas_w_pt,
                                 &mut canvas_h_pt,
+                                &mut last_overlay_bounds,
                                 st,
                                 &mut dirty,
                                 &mut close_studio_now,
@@ -1057,6 +1130,7 @@ fn main() {
                                 &cfg,
                                 &window,
                                 &mut renderer,
+                                &shell_sync,
                                 &shared_config,
                                 &shared_order,
                                 &shared_backdrop,
@@ -1066,6 +1140,7 @@ fn main() {
                                 &mut bar_visible,
                                 &mut canvas_w_pt,
                                 &mut canvas_h_pt,
+                                &mut last_overlay_bounds,
                                 st,
                                 &mut dirty,
                                 &mut close_studio_now,
@@ -1088,6 +1163,7 @@ fn main() {
                                 &cfg,
                                 &window,
                                 &mut renderer,
+                                &shell_sync,
                                 &shared_config,
                                 &shared_order,
                                 &shared_backdrop,
@@ -1097,6 +1173,7 @@ fn main() {
                                 &mut bar_visible,
                                 &mut canvas_w_pt,
                                 &mut canvas_h_pt,
+                                &mut last_overlay_bounds,
                                 st,
                                 &mut dirty,
                                 &mut close_studio_now,
@@ -1126,6 +1203,14 @@ fn main() {
         if dirty {
             let progress = reveal_spring.value;
             let visible_for_draw = progress > 0.005 || bar_visible;
+            if !visible_for_draw {
+                window.set_interactive_regions(Vec::new(), &[], false);
+                window.set_visible(false);
+                dirty = false;
+                continue;
+            }
+            window.set_visible(true);
+
             let drag_id = dragging.as_ref().filter(|d| d.moved).map(|d| d.entry_id.as_str());
             let tree = bar_view::build_taskbar_tree(
                 &cfg,
@@ -1143,17 +1228,38 @@ fn main() {
                 canvas_h_pt,
                 |s, st| renderer.measure_text(s, st),
             );
-            if progress >= 0.15 {
-                window.set_interactive_rects(last_layout.interactive_rects.clone());
-            } else {
-                window.set_interactive_rects(Vec::new());
-            }
 
             let slide_dist = canvas_h_pt + 14.0;
             let y_offset_pt = match cfg.position {
                 BarPosition::Bottom => (1.0 - progress) * slide_dist,
                 BarPosition::Top => -(1.0 - progress) * slide_dist,
             };
+
+            if progress >= 0.85 {
+                // Pad glass island rects for drop shadows so SetWindowRgn never clips shadows
+                // while keeping transparent headroom and Split-Island gaps 100% click-through.
+                const SHADOW_PAD_PT: f32 = 10.0;
+                let region_rects: Vec<kanso_ui::Rect> = last_layout
+                    .interactive_rects
+                    .iter()
+                    .map(|r| {
+                        let x1 = (r.x - SHADOW_PAD_PT).max(0.0);
+                        let y1 = (r.y + y_offset_pt - SHADOW_PAD_PT).max(0.0);
+                        let x2 = (r.x + r.w + SHADOW_PAD_PT).min(canvas_w_pt);
+                        let y2 = (r.y + y_offset_pt + r.h + SHADOW_PAD_PT).min(canvas_h_pt);
+                        kanso_ui::Rect::new(x1, y1, (x2 - x1).max(0.0), (y2 - y1).max(0.0))
+                    })
+                    .collect();
+                window.set_interactive_regions(
+                    last_layout.interactive_rects.clone(),
+                    &region_rects,
+                    true,
+                );
+            } else {
+                // While sliding in/out, stay 100% click-through and unclipped so animation is smooth.
+                window.set_interactive_regions(Vec::new(), &[], false);
+            }
+
             let global_opacity = (progress * 1.15).clamp(0.0, 1.0);
             let _ = renderer.render_with_transform(
                 &last_layout.commands,
@@ -1167,11 +1273,13 @@ fn main() {
     }
 
     running.store(false, Ordering::Release);
+    shell_sync.wake_for_exit();
     // Invariant #4: unhook keyboard hook strictly on process exit, then restore native taskbar.
     hotkeys::stop_win_number_hook();
     shell::restore_native_taskbar_now();
 }
 
+#[allow(clippy::too_many_arguments)]
 fn reposition_overlay_and_recapture(
     cfg: &ReplacementTaskbarConfig,
     window: &OverlayWindow,
@@ -1180,9 +1288,19 @@ fn reposition_overlay_and_recapture(
     backdrop_gen: &AtomicU64,
     canvas_w_pt: &mut f32,
     canvas_h_pt: &mut f32,
+    last_overlay_bounds: &mut (i32, i32, i32, i32, i32),
+    bar_visible: bool,
 ) {
     let monitor = shell::primary_monitor_geometry();
     let (x, y, w, h, cw, ch) = compute_overlay_bounds_px(cfg, monitor);
+    let scale_i = (monitor.scale * 100.0).round() as i32;
+    let next_bounds = (x, y, w, h, scale_i);
+    if next_bounds == *last_overlay_bounds {
+        return;
+    }
+    let (_, _, prev_w, prev_h, prev_scale_i) = *last_overlay_bounds;
+    let size_or_scale_changed = (w, h, scale_i) != (prev_w, prev_h, prev_scale_i);
+    *last_overlay_bounds = next_bounds;
     *canvas_w_pt = cw;
     *canvas_h_pt = ch;
 
@@ -1193,10 +1311,13 @@ fn reposition_overlay_and_recapture(
         let mut cap = DesktopStripCapturer::new();
         let mut scratch = Vec::new();
         let _ = capture_strip_into(&mut cap, cfg, monitor, shared_backdrop, &mut scratch, backdrop_gen);
+        window.set_visible(bar_visible);
     }
 
     window.set_bounds(x, y, w, h, monitor.scale);
-    let _ = renderer.resize(w as u32, h as u32, monitor.scale);
+    if size_or_scale_changed {
+        let _ = renderer.resize(w as u32, h as u32, monitor.scale);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1205,6 +1326,7 @@ fn apply_studio_side_effects(
     cfg: &ReplacementTaskbarConfig,
     window: &OverlayWindow,
     renderer: &mut D2dOverlayRenderer,
+    shell_sync: &ShellSyncWorker,
     shared_config: &Arc<Mutex<ReplacementTaskbarConfig>>,
     shared_order: &Arc<Mutex<Vec<String>>>,
     shared_backdrop: &Arc<Mutex<BackdropFrame>>,
@@ -1214,6 +1336,7 @@ fn apply_studio_side_effects(
     bar_visible: &mut bool,
     canvas_w_pt: &mut f32,
     canvas_h_pt: &mut f32,
+    last_overlay_bounds: &mut (i32, i32, i32, i32, i32),
     studio: &mut StudioHost,
     bar_dirty: &mut bool,
     close_studio_now: &mut bool,
@@ -1262,7 +1385,7 @@ fn apply_studio_side_effects(
             .set_dark_titlebar(cfg.theme != BarTheme::DaylightGlass);
     }
     if act.sync_shell {
-        sync_shell_visibility_and_work_area(cfg);
+        shell_sync.request(cfg, false);
     }
     if act.reposition {
         reposition_overlay_and_recapture(
@@ -1273,6 +1396,8 @@ fn apply_studio_side_effects(
             backdrop_gen,
             canvas_w_pt,
             canvas_h_pt,
+            last_overlay_bounds,
+            *bar_visible,
         );
     }
     *bar_dirty = true;
