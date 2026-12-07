@@ -1,4 +1,4 @@
-//! Zero-registry Windows taskbar replacement backend for **LappyTools**.
+//! Zero-registry Windows desktop shell backend for **Kanso**.
 //!
 //! Provides pure in-memory Win32 APIs for:
 //! - [`shell`]: hiding/restoring the native Windows taskbar & reserving work area (`SPIF_SENDCHANGE` only)

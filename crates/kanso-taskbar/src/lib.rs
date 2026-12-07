@@ -1,12 +1,12 @@
-//! Seelen-UI-inspired Windows 11 Replacement Taskbar domain model for **LappyTools**.
+//! Windows 11 Replacement Taskbar domain model for **Kanso**.
 //!
 //! Defines layout modes ([`BarLayout`]: Split Islands, Floating Dock, Full Bar),
 //! themes ([`BarTheme`]), Liquid/Frozen Glass optical materials ([`GlassStyle`], [`GlassParams`]),
 //! positioning ([`BarPosition`]), configuration ([`ReplacementTaskbarConfig`]),
 //! and live pinned + running window merging ([`merge_taskbar_entries`]).
 
-use lappy_core::RgbaColor;
-use lappy_win32::{DesktopWindow, MonitorGeometry, PinnedShortcut};
+use kanso_core::RgbaColor;
+use kanso_win32::{DesktopWindow, MonitorGeometry, PinnedShortcut};
 
 /// Visual structure of the replacement taskbar.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -779,9 +779,24 @@ pub fn reorder_entry(
     true
 }
 
-/// Local user data path where LappyTools saves icon order (never touches the Windows Registry).
+/// Local user data path where Kanso saves icon order (never touches the Windows Registry).
 #[must_use]
 pub fn custom_order_file_path() -> std::path::PathBuf {
+    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+        if !local_app_data.trim().is_empty() {
+            return std::path::PathBuf::from(local_app_data)
+                .join("Kanso")
+                .join("taskbar_order.txt");
+        }
+    }
+    std::env::temp_dir()
+        .join("Kanso")
+        .join("taskbar_order.txt")
+}
+
+/// Legacy user data path (`%LOCALAPPDATA%\LappyTools\taskbar_order.txt`) checked for transparent migration.
+#[must_use]
+pub fn legacy_custom_order_file_path() -> std::path::PathBuf {
     if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
         if !local_app_data.trim().is_empty() {
             return std::path::PathBuf::from(local_app_data)
@@ -794,13 +809,7 @@ pub fn custom_order_file_path() -> std::path::PathBuf {
         .join("taskbar_order.txt")
 }
 
-/// Loads saved taskbar entry IDs from `%LOCALAPPDATA%\LappyTools\taskbar_order.txt`.
-#[must_use]
-pub fn load_custom_order() -> Vec<String> {
-    let path = custom_order_file_path();
-    let Ok(contents) = std::fs::read_to_string(path) else {
-        return Vec::new();
-    };
+fn parse_order_lines(contents: &str) -> Vec<String> {
     contents
         .lines()
         .map(str::trim)
@@ -809,9 +818,7 @@ pub fn load_custom_order() -> Vec<String> {
         .collect()
 }
 
-/// Persists taskbar entry IDs to `%LOCALAPPDATA%\LappyTools\taskbar_order.txt`.
-pub fn save_custom_order(order: &[String]) {
-    let path = custom_order_file_path();
+fn write_order_to_path(path: &std::path::Path, order: &[String]) {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -823,6 +830,38 @@ pub fn save_custom_order(order: &[String]) {
         s
     };
     let _ = std::fs::write(path, body);
+}
+
+/// Loads saved taskbar entry IDs from `primary`, transparently migrating from `legacy` if
+/// `primary` does not yet exist so existing `LappyTools` users never lose their saved icon order.
+#[must_use]
+pub fn load_custom_order_from_paths(
+    primary: &std::path::Path,
+    legacy: &std::path::Path,
+) -> Vec<String> {
+    if let Ok(contents) = std::fs::read_to_string(primary) {
+        return parse_order_lines(&contents);
+    }
+    if let Ok(contents) = std::fs::read_to_string(legacy) {
+        let migrated = parse_order_lines(&contents);
+        if !migrated.is_empty() {
+            write_order_to_path(primary, &migrated);
+        }
+        return migrated;
+    }
+    Vec::new()
+}
+
+/// Loads saved taskbar entry IDs from `%LOCALAPPDATA%\Kanso\taskbar_order.txt`,
+/// migrating automatically from `%LOCALAPPDATA%\LappyTools\taskbar_order.txt` if present.
+#[must_use]
+pub fn load_custom_order() -> Vec<String> {
+    load_custom_order_from_paths(&custom_order_file_path(), &legacy_custom_order_file_path())
+}
+
+/// Persists taskbar entry IDs to `%LOCALAPPDATA%\Kanso\taskbar_order.txt`.
+pub fn save_custom_order(order: &[String]) {
+    write_order_to_path(&custom_order_file_path(), order);
 }
 
 /// Action resolved when activating a taskbar entry via click or `Win + 1..0` shortcut.
@@ -906,7 +945,7 @@ pub fn sample_taskbar_entries() -> Vec<TaskbarEntry> {
         TaskbarEntry {
             id: "sample-explorer".into(),
             label: "Files".into(),
-            tooltip: "File Explorer · C:\\ML_Projects\\LappyTools".into(),
+            tooltip: "File Explorer · C:\\Projects\\kanso".into(),
             icon_key: "sample-explorer".into(),
             launch_path: None,
             windows: vec![mk_win(1, "File Explorer", "explorer", false, false)],
@@ -931,7 +970,7 @@ pub fn sample_taskbar_entries() -> Vec<TaskbarEntry> {
         TaskbarEntry {
             id: "sample-code".into(),
             label: "IDE".into(),
-            tooltip: "Antigravity IDE — LappyTools".into(),
+            tooltip: "Antigravity IDE — Kanso".into(),
             icon_key: "sample-code".into(),
             launch_path: None,
             windows: vec![mk_win(3, "Antigravity IDE", "antigravity", false, false)],
@@ -1253,5 +1292,31 @@ mod tests {
         assert!(!cfg.auto_hide);
         assert!(cfg.reserved_height_pt() > 0.0);
         assert!(cfg.canvas_height_pt() > cfg.reserved_height_pt());
+    }
+
+    #[test]
+    fn load_custom_order_migrates_legacy_lappytools_file() {
+        let base = std::env::temp_dir().join(format!(
+            "kanso-order-migration-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let primary = base.join("Kanso").join("taskbar_order.txt");
+        let legacy = base.join("LappyTools").join("taskbar_order.txt");
+
+        write_order_to_path(&legacy, &["pin:zen".to_owned(), "exe:code".to_owned()]);
+        assert!(!primary.exists());
+
+        // First load migrates legacy order into primary Kanso path.
+        let loaded = load_custom_order_from_paths(&primary, &legacy);
+        assert_eq!(loaded, vec!["pin:zen".to_owned(), "exe:code".to_owned()]);
+        assert!(primary.exists());
+
+        // Subsequent changes to primary take precedence over legacy.
+        write_order_to_path(&primary, &["exe:terminal".to_owned()]);
+        let reloaded = load_custom_order_from_paths(&primary, &legacy);
+        assert_eq!(reloaded, vec!["exe:terminal".to_owned()]);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

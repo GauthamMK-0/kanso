@@ -1,40 +1,39 @@
-# LappyTools Design System
+# Kanso Design System
 
-LappyTools pairs **optical Liquid / Frozen Glass** desktop overlays with a **two-pane Studio shell** drawn from modern desktop ergonomics (macOS System Settings, Raycast, Linear, and Fluent 2).
-
----
-
-## 1. Studio Window Shell (`apps/lappy-taskbar/src/settings_ui.rs`)
-
-- **Viewport Sizing**: `940 × 640 pt` default (`860 × 560 pt` minimum) so the entire shell fits comfortably on 13"–16" laptops scaled at `125%`–`150%` DPI without vertical clipping.
-- **Two-Pane Architecture**:
-  - **Left Navigation Rail (`216 pt`)**:
-    - Stepped subtle surface (`oklch(0.145, 0.006, 255)` dark / `oklch(0.955, 0.004, 240)` light) separated by a `1 px` physical hairline divider (`hair = 1.0 / scale`).
-    - Compact brand mark (`28 × 28 pt`, `8 pt` radius, 2×2 glass grid) + title (`LappyTools` / `Studio · v0.3`).
-    - Grouped uppercase labels (`TASKBAR`, `WORKSPACE`) above restrained monochrome geometric icons and active `3 × 14 pt` accent bar indicators (avoiding saturated icon tile clutter).
-    - Pinned footer displaying live **`Zero Registry / In-Memory`** status and destructive **`Restore Taskbar & Quit`** safety escape.
-  - **Right Detail Pane (`grow(1.0)`)**:
-    - Header bar with page title (`18 pt`, weight `680`), explanatory subtitle (`10.5 pt`), live optical chip (`{Layout} · {Glass}`), and **`Close Settings`** action.
-    - Scrollable single-column body with `24 pt` horizontal gutter, `14 pt` section spacing, `12 pt` rounded grouped inset cards, and inset horizontal hairline dividers (`px(14.0)`).
-    - Consistent bottom hairline status bar with `status-line` feedback.
-- **Theme & Dark/Light Parity**:
-  - Dark mode activates for `ObsidianGlass`, `MidnightFrost`, and `EmeraldCarbon`.
-  - Light mode (`DaylightGlass`) switches the Studio shell to `tok::theme(false)` and renders bright airy pastel wallpaper orbs behind `preview-stage` so translucent frosted cards evaluate over authentic light surfaces.
-- **Typography & Controls**:
-  - Row height: `44 pt` with subtitle, `38 pt` single-line; `'tnum' 1` tabular numerals on all slider readouts, keycaps, telemetry, and clocks.
-  - Interactive switches (`38 × 22 pt`), sliding-indicator segmented pills (`motion::LEAD`), sliders (`156 pt` track + `44 pt` aligned readout), and tactile keyboard keycaps (`6 pt` radius, crisp border).
+Kanso pairs **real-time D3D11 HLSL Liquid Glass** desktop overlays with crisp native **Direct2D + DirectWrite** typography and spring-driven motion.
 
 ---
 
-## 2. Taskbar Glass & Geometry (`bar_ui.rs`, `compositor.rs`, `lappy-taskbar`)
+## 1. HLSL Liquid Glass Optical Calibration (`crates/kanso-ui/src/liquid_glass.rs`, `apps/kanso-daemon/src/bar_view.rs`)
 
-- **Luxurious `Fx::lens` Calibration**:
-  - Every `GlassStyle` preset enforces controlled specular rim (`rim <= 1.45`), luminance-preserving architectural tint (`tint_amount <= 0.45`), smooth Kawase frost (`frost`), and Snell bevel refraction (`bevel_pt`, `depth_pt`, `dispersion`).
-  - Zero double shadows: `Fx::lens` internal shadow stays `0.0`; elevation relies on a single wide soft ambient shadow + `0.5 pt` hairline border on `island_shell`.
+- **Data-Driven Optics (`ReplacementTaskbarConfig::resolved_glass_params`)**:
+  - `bar_view::glass_for_config` derives every shader parameter directly from `GlassParams` (`frost`, `bevel_pt`, `depth_pt`, `dispersion`, `magnification`, `rim`, `tint_amount`), so both presets and custom frost/refraction tuning propagate directly to the GPU pass:
+    - **Blur radius**: tight optical clarity (`~1.1–4.5 pt`) for `CrystalPrism` / `LiquidGlass`, creamy diffusion (`~10–14 pt`) for `SmokedGlass` / `FrozenGlass`.
+    - **Snell bevel refraction & lens curve**: analytical `sdRoundedBox` gradient bends and subtly magnifies desktop pixels along each island's curved rim.
+    - **RGB chromatic dispersion**: subtle spectral edge separation scaled by `gp.dispersion` along the curved meniscus.
+    - **Backdrop vibrancy (`1.12×–1.65×`)**: saturation lift so live wallpaper and window color changes shine vividly through sheer tints.
+    - **360° Fresnel caustics**: directional top-left and bottom-right specular rim sheen plus subtle dome gloss and a `0.75 pt` outer hairline border.
+
+---
+
+## 2. Taskbar Geometry, Tooltips & Motion (`apps/kanso-daemon/src/bar_view.rs`, `crates/kanso-ui/src/anim.rs`)
+
 - **Concentric Dock Geometry**:
   - Island radius clamps within `6.0 .. bar_height / 2.0` (`17 pt` default).
-  - Box-free dock icon tiles use concentric inner radius `(outer_radius - 6.0).clamp(9.0, 13.0)`, uncropped `64 × 64` native icons, subtle hover magnification (`scale 1.09`, `-1.5 pt` vertical lift), and quiet `0.75 pt` hairline dividers in the right telemetry cluster.
-- **Layout Modes (`BarLayout`)**:
-  - `SplitIslands`: Left Start/Search/Task View pill, centered App Dock pill, right Telemetry/Clock/Settings pill.
-  - `FloatingDock`: Single unified floating centered glass dock.
-  - `FullBar`: Edge-to-edge full-width taskbar (`margin = 0`, `radius = 0`).
+  - Box-free dock tiles use concentric inner radius `(outer_radius - 6.0).clamp(9.0, 13.0)`, uncropped `64 × 64` native icons, subtle focus/hover fills, and `1.0 pt` hairline dividers in the right telemetry cluster.
+- **Hover Tooltips & Shortcut Keycaps**:
+  - A `TOOLTIP_HEADROOM_PT` (`38 pt`) band above (or below for top-edge bars) hosts a click-through Liquid Glass tooltip pill showing the hovered window title and, when `enable_win_number_shortcuts` is active, its `Win+1..0` tabular keycap badge.
+- **Spring Pop-Out Transitions (`Spring::snappy`)**:
+  - Critically-tuned spring physics (`stiffness = 340`, `damping = 26`) drives smooth vertical slide and fade transitions on launch and auto-hide reveal/retract at `~120 Hz` while moving and `0%` idle animation overhead at rest.
+- **Layout Modes (`BarLayout`) & Themes (`BarTheme`)**:
+  - `SplitIslands` (3 floating glass islands with click-through gaps), `FloatingDock` (unified centered pill), `FullBar` (edge-to-edge bar with zero margin/radius).
+  - Themes: `ObsidianGlass`, `MidnightFrost`, `EmeraldCarbon`, and `DaylightGlass` (light-mode glass parity).
+
+---
+
+## 3. Dedicated Two-Pane Kanso Studio (`apps/kanso-daemon/src/studio_view.rs`)
+
+- **Viewport & On-Demand Lifecycle**: `940 × 640 pt` resizable `AppWindow` with native Windows 11 dark/light DWM titlebar parity (`DWMWA_USE_IMMERSIVE_DARK_MODE`). Opened via the **`⚙`** taskbar button, system tray, or `--settings`, and dropped completely (`0 MB` idle RAM) when closed.
+- **Two-Pane Navigation**:
+  - Left navigation rail (`216 pt`) grouped into **`TASKBAR`** (`Appearance`, `Dimensions`, `Shell & Privacy`, `Shortcuts`) and **`WORKSPACE`** (`Modules`, `Diagnostics`) with a pinned `Zero Registry · In-Memory` status pill and **`Restore Taskbar & Quit`** escape hatch.
+  - Right detail pane with live Liquid Glass preview stage, segmented pills, draggable sliders (`Bar Height`, `Corner Radius`, `Floating Margin`, `Glass Frost`, `Glass Refraction`), toggle switches, shortcut keycap reference, and an extensible **Modules** page for upcoming Kanso customizers.

@@ -1,14 +1,14 @@
-# LappyTools Agent Guide (`AGENTS.md`)
+# Kanso Agent Guide (`AGENTS.md`)
 
-This document is the authoritative operating manual and guardrail specification for AI coding agents working in `LappyTools`. Follow these rules strictly to prevent hallucinations, silent OS mutations, or GPU/Win32 regressions as the codebase grows.
+This document is the authoritative operating manual and guardrail specification for AI coding agents working in `Kanso`. Follow these rules strictly to prevent hallucinations, silent OS mutations, or Win32/GPU regressions as the codebase grows.
 
 ---
 
 ## 1. Project Identity & Scope
 
-- **Name**: LappyTools (`v0.3.0`, Rust Edition `2024`, Cargo resolver `3`)
-- **UI & Shader Stack**: [`anomalyco/rune`](https://github.com/anomalyco/rune) + `rune-fx` over `wgpu` (`dx12` backend), built on `windows-sys = 0.59`.
-- **Current Product**: Seelen-UI-inspired **Windows 11 Replacement Taskbar** with a two-pane **LappyTools Studio** configuration shell designed to scale cleanly as new desktop modules are added.
+- **Name**: Kanso (`v0.3.0`, Rust Edition `2024`, Cargo resolver `3`)
+- **Platform**: Windows 10/11 native customization framework built on `windows-sys = 0.59`.
+- **Legacy Archive**: The previous Rune + `wgpu` DX12 replacement taskbar prototype is archived in `legacy/` (excluded from the active Cargo workspace).
 
 ---
 
@@ -17,69 +17,62 @@ This document is the authoritative operating manual and guardrail specification 
 Dependency flow is strictly acyclic (`top -> bottom`):
 
 ```text
-apps/lappy-taskbar (crate `lappy-taskbar-app`, bin `lappy-taskbar`)
-  └── crates/lappy-taskbar (domain model, layout/glass config, order & auto-hide state)
-        ├── crates/lappy-win32 (pure in-memory Win32 shell, icons, GDI capture, hotkeys)
-        └── crates/lappy-core  (RgbaColor, ThemeAccent, CustomizerModule abstractions)
+apps/kanso-daemon (lightweight resident overlay daemon, ~23 MB RAM)
+  ├── crates/kanso-ui      (D3D11 + Direct2D + DirectWrite + DirectComposition + Taffy)
+  ├── crates/kanso-taskbar (domain model, layout/glass config, order & auto-hide state)
+  ├── crates/kanso-win32   (pure in-memory Win32 shell, icons, GDI capture, hotkeys)
+  └── crates/kanso-core    (RgbaColor, ThemeAccent, CustomizerModule abstractions)
 ```
 
 | Path | Role |
 | :--- | :--- |
-| `crates/lappy-core/` | Framework primitives (`RgbaColor`, `ThemeAccent`, `ApplyReport`, `CustomizerModule`) |
-| `crates/lappy-win32/` | Win32 APIs: `shell.rs`, `windows.rs`, `backdrop.rs`, `actions.rs`, `telemetry.rs`, `hotkeys.rs` |
-| `crates/lappy-taskbar/` | Pure domain logic (`BarLayout`, `BarTheme`, `GlassStyle`, `AutoHideController`, `BackdropPacer`, order persistence) |
-| `apps/lappy-taskbar/` | Rune overlay & Studio UI: `main.rs`, `bar_ui.rs`, `settings_ui.rs`, `compositor.rs`, `state.rs` |
+| `apps/kanso-daemon/` | Lightweight native Windows customization daemon (`bin: kanso-daemon`) |
+| `crates/kanso-ui/` | Native D3D11 + Direct2D + DirectWrite + DirectComposition + `taffy` overlay UI engine |
+| `crates/kanso-core/` | Framework primitives (`RgbaColor`, `ThemeAccent`, `ApplyReport`, `CustomizerModule`) |
+| `crates/kanso-win32/` | Win32 APIs: `shell.rs`, `windows.rs`, `backdrop.rs`, `actions.rs`, `telemetry.rs`, `hotkeys.rs` |
+| `crates/kanso-taskbar/` | Pure domain logic (`BarLayout`, `BarTheme`, `GlassStyle`, `AutoHideController`, `BackdropPacer`, order persistence) |
+| `legacy/` | Archived Rune + `wgpu` DX12 prototype (`legacy/lappy-taskbar/`, `legacy/run-studio.bat`, `legacy/restore-taskbar.bat`) |
 | `docs/` | `ARCHITECTURE.md`, `DESIGN_SYSTEM.md`, `TASKBAR_SPEC.md`, `ROADMAP.md` |
 | `scripts/` | Automated guardrail & verification scripts (`check-registry-guard.ps1`) |
 | `.github/workflows/` | GitHub Actions CI (`ci.yml`) |
-| `run-studio.bat` / `restore-taskbar.bat` | One-click Windows launcher and emergency native taskbar restore script |
 
-Never add circular dependencies or leak Win32 FFI directly into `crates/lappy-core` or `crates/lappy-taskbar`.
+Never add circular dependencies or leak Win32 FFI directly into `crates/kanso-core`, `crates/kanso-taskbar`, or `crates/kanso-ui/src/layout.rs`.
 
 ---
 
 ## 3. Hard Non-Negotiable Invariants
 
-Violating any of these will break system safety, DX12 rendering, or user trust:
+Violating any of these will break system safety or user trust:
 
 1. **ZERO Windows Registry Writes**:
    - **NEVER** call `RegSetValue*`, `RegSetKeyValue*`, `RegCreateKey*`, `RegOpenKeyExW` (for writes), modify `StuckRects3`, add startup keys, or pass `SPIF_UPDATEINIFILE` to `SystemParametersInfoW`.
    - All taskbar visibility (`ShowWindow(SW_HIDE/SW_SHOW)`) and work-area reservation (`SPI_SETWORKAREA` with `SPIF_SENDCHANGE`) must remain strictly in-memory.
-   - Only non-OS user preference storage is `%LOCALAPPDATA%\LappyTools\taskbar_order.txt`.
+   - Non-OS user preference storage stays in user-space directories (e.g., `%LOCALAPPDATA%\Kanso\taskbar_order.txt`).
    - Enforced locally & in CI by `scripts/check-registry-guard.ps1`.
 
-2. **Never Animate `opacity < 1.0` Over `MARK_GLASS_ISLAND`**:
-   - Never call `.opacity(x)` (`x < 1.0`) on a parent container holding `El::effect(MARK_GLASS_ISLAND)` (such as `bar_row`).
-   - Doing so forces Rune `slots.rs` to allocate an offscreen `LayerSpec` target whose scissor rect produces a negative DX12 viewport when slid partially off-screen.
-   - Always slide off-screen using `.offset(0.0, slide_y)` plus `.inert()` when hidden.
+2. **Initialize DPI Awareness Before Querying Monitors**:
+   - Call `kanso_win32::shell::init_dpi_awareness()` before `primary_monitor_geometry()` or cursor checks in live mode so `GetCursorPos` and monitor work rects operate in matching physical pixels.
 
-3. **Initialize DPI Awareness Before Querying Monitors**:
-   - Call `lappy_win32::shell::init_dpi_awareness()` before `primary_monitor_geometry()` or cursor checks in live mode so `GetCursorPos` and monitor work rects operate in matching physical pixels.
-
-4. **Prevent Screen-Capture Feedback Loops**:
-   - Continuous `GetDC` backdrop capture MUST pause whenever `config.hide_in_screenshots == false` (`WDA_NONE`) or when `auto_hide` is collapsed.
+3. **Prevent Screen-Capture Feedback Loops**:
+   - Continuous `GetDC` backdrop capture MUST pause whenever screenshot exclusion (`WDA_EXCLUDEFROMCAPTURE`) is disabled or when `auto_hide` is collapsed.
    - Pre-capture a clean desktop strip before revealing an auto-hidden bar (`AutoHideTransition::Reveal`).
 
-5. **Keep Keyboard Hook Unhook Separate from Toggle Restore**:
-   - Call `hotkeys::stop_win_number_hook()` only on process exit paths (`on_quit`, tray `restore-quit`, Settings `btn-restore-quit`, overlay `restore-quit`).
+4. **Keep Keyboard Hook Unhook Separate from Toggle Restore**:
+   - Call `hotkeys::stop_win_number_hook()` only on process exit paths.
    - **Never** stop the hook inside `shell::restore_native_taskbar_now()`, which is also triggered when toggling `hide_native_taskbar = false` at runtime.
 
-6. **Workspace Compiler Lints**:
+5. **Workspace Compiler Lints**:
    - Both `unsafe_op_in_unsafe_fn = "deny"` and `unused_must_use = "deny"` are enforced workspace-wide in `Cargo.toml`.
 
 ---
 
 ## 4. Anti-Hallucination & Verification Rules
 
-Before referencing or calling an unfamiliar symbol from `rune`, `rune-fx`, `wgpu`, or `windows-sys`:
+Before referencing or calling an unfamiliar symbol from `windows-sys` or any new dependency:
 1. **Verify exact signatures in the workspace or cargo cache** rather than guessing API names from memory.
 2. **Known verified gotchas in this repo**:
    - `windows_sys::Win32::UI::WindowsAndMessaging::MSG` does not implement `Default`; initialize via `unsafe { std::mem::zeroed() }`.
    - `AtomicUsize::fetch_update` triggers deprecation warnings in newer Rust toolchains; use `try_update`.
-   - `rune::Runtime::find` skips `.inert()` elements — inspect hidden off-screen elements via `rt.presented(key)` and test pointer pass-through with `rt.pointer_move(...)`.
-   - Mutating `rt.state` directly in headless tests does not automatically mark the view dirty; use `rt.update(|st, tx| ...)` before stepping frames.
-   - `BarGlassCompositor` uploads backdrops with `wgpu::TextureFormat::Bgra8Unorm` directly from `DesktopStripCapturer` `BGRA8` buffers (zero clone, zero CPU swizzle).
-
 3. **Shell Environment (Windows PowerShell 5.1)**:
    - Always prepend Cargo + MSYS2 UCRT64 GNU toolchain to `PATH`:
      ```powershell
@@ -103,10 +96,7 @@ cargo build --workspace
 
 (On CI and machines with Clippy installed, also run `cargo clippy --workspace --all-targets`.)
 
-For any UI, shader, or layout change:
-1. Render 2x headless PNG snapshots (`--snap <path> --scene <scene> --scale 2`) for scenes `liquid`, `frozen`, `prism`, `light`, `shell`, `shortcuts` (use `--target-dir` if a live `lappy-taskbar.exe` instance locks `target\debug`).
-2. Visually inspect the rendered PNGs before reporting completion.
-3. Update `docs/` whenever architecture, design tokens, or specs change, and verify `git status` is clean when asked to commit.
+Update `docs/` whenever architecture, design tokens, or specs change, and verify `git status` is clean when asked to commit.
 
 ---
 

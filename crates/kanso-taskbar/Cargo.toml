@@ -1,0 +1,13 @@
+[package]
+name = "kanso-taskbar"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Windows taskbar customization domain model (layout, themes, auto-hide, backdrop pacing, and icon ordering) for Kanso"
+
+[dependencies]
+kanso-core.workspace = true
+kanso-win32.workspace = true
+
+[lints]
+workspace = true

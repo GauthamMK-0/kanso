@@ -1,9 +1,9 @@
 [package]
-name = "lappy-win32"
+name = "kanso-win32"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Zero-registry Win32 taskbar replacement, window enumeration, icon extraction, and desktop shell actions"
+description = "Zero-registry Win32 shell, window enumeration, icon extraction, backdrop capture, and desktop actions for Kanso"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-sys.workspace = true

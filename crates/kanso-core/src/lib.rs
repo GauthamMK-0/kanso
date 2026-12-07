@@ -1,4 +1,4 @@
-//! Core abstractions for the **LappyTools** Windows UI customizer framework.
+//! Core abstractions for the **Kanso** Windows UI customization framework.
 //!
 //! Provides shared color primitives ([`RgbaColor`], [`ThemeAccent`]), module reporting
 //! ([`ApplyReport`]), and the [`CustomizerModule`] lifecycle trait.
@@ -72,7 +72,7 @@ impl RgbaColor {
     }
 }
 
-/// Curated semantic accent definition used across LappyTools modules.
+/// Curated semantic accent definition used across Kanso modules.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ThemeAccent {
     pub index: usize,
@@ -86,7 +86,7 @@ pub struct ThemeAccent {
     pub oklch_hue: f32,
 }
 
-/// The 6 built-in LappyTools semantic accents.
+/// The 6 built-in Kanso semantic accents.
 pub const ACCENT_PALETTE: [ThemeAccent; 6] = [
     ThemeAccent {
         index: 0,
@@ -158,7 +158,7 @@ pub struct ApplyReport {
     pub summary: String,
 }
 
-/// Unified contract implemented by every LappyTools desktop customizer module.
+/// Unified contract implemented by every Kanso desktop customizer module.
 pub trait CustomizerModule {
     /// Stable machine identifier (e.g. `"taskbar"`).
     fn id(&self) -> &'static str;

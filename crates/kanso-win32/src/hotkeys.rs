@@ -1,7 +1,7 @@
 //! Zero-registry global `Win + 1`..`Win + 0` (and `Win + Shift + 1..0`) keyboard hook.
 //!
 //! Uses a purely in-memory `WH_KEYBOARD_LL` hook that only intercepts `Win + <digit>`
-//! when LappyTools' shortcut toggle is active, never touches the Windows Registry,
+//! when Kanso's shortcut toggle is active, never touches the Windows Registry,
 //! and cleanly unhooks on quit, crash, or `restore_native_taskbar_now()`.
 
 use std::sync::Arc;
@@ -174,7 +174,7 @@ mod win_imp {
         }
 
         let _ = std::thread::Builder::new()
-            .name("lappy-win-hotkey-dispatch".to_owned())
+            .name("kanso-win-hotkey-dispatch".to_owned())
             .spawn(move || {
                 while let Ok(hotkey) = rx.recv() {
                     on_trigger(hotkey);
@@ -182,7 +182,7 @@ mod win_imp {
             });
 
         let _ = std::thread::Builder::new()
-            .name("lappy-win-hotkey-hook".to_owned())
+            .name("kanso-win-hotkey-hook".to_owned())
             .spawn(|| {
                 // SAFETY: `GetCurrentThreadId` returns this thread's OS ID.
                 let tid = unsafe { GetCurrentThreadId() };

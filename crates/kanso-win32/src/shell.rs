@@ -101,6 +101,32 @@ pub fn reserve_work_area(bottom_edge: bool, reserve_pt: f32) -> bool {
     }
 }
 
+/// Expands the desktop work area to the full primary monitor bounds (`rcMonitor`) while
+/// preserving the original work area for clean restoration on exit.
+///
+/// Used when the native Windows taskbar is hidden and Kanso is in auto-hide (or non-reserving)
+/// mode so maximized windows reach the screen edge instead of stopping above the invisible
+/// native taskbar's old slot.
+pub fn expand_work_area_to_full_monitor() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        win_imp::expand_work_area_to_full_monitor()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
+/// Clears the cached last-applied work-area rect so the next work-area call always re-applies
+/// (used after `WM_DISPLAYCHANGE`, `WM_DPICHANGED`, or `TaskbarCreated`).
+pub fn invalidate_work_area_cache() {
+    #[cfg(target_os = "windows")]
+    {
+        win_imp::invalidate_work_area_cache();
+    }
+}
+
 /// Restores the original screen work area captured before [`reserve_work_area`].
 pub fn restore_work_area() {
     #[cfg(target_os = "windows")]
@@ -228,12 +254,14 @@ mod win_imp {
     #[derive(Default)]
     struct SavedShellState {
         original_work_area: Option<[i32; 4]>,
+        last_applied_work_area: Option<[i32; 4]>,
         native_hidden: bool,
         work_area_modified: bool,
     }
 
     static SAVED: Mutex<SavedShellState> = Mutex::new(SavedShellState {
         original_work_area: None,
+        last_applied_work_area: None,
         native_hidden: false,
         work_area_modified: false,
     });
@@ -421,7 +449,19 @@ mod win_imp {
         }
     }
 
-    fn set_work_area(bounds: [i32; 4]) -> bool {
+    pub fn invalidate_work_area_cache() {
+        if let Ok(mut guard) = SAVED.lock() {
+            guard.last_applied_work_area = None;
+        }
+    }
+
+    fn set_work_area(bounds: [i32; 4], force: bool) -> bool {
+        if !force
+            && let Ok(guard) = SAVED.lock()
+            && !should_apply_work_area(guard.last_applied_work_area, bounds)
+        {
+            return true;
+        }
         let mut rect = RECT {
             left: bounds[0],
             top: bounds[1],
@@ -430,20 +470,21 @@ mod win_imp {
         };
         // CRITICAL: Only `SPIF_SENDCHANGE`, never `SPIF_UPDATEINIFILE` (never writes to registry).
         // SAFETY: `rect` points to a valid `RECT` for `SPI_SETWORKAREA`.
-        unsafe {
+        let ok = unsafe {
             SystemParametersInfoW(
                 SPI_SETWORKAREA,
                 0,
                 (&raw mut rect).cast::<c_void>(),
                 SPIF_SENDCHANGE,
             ) != 0
+        };
+        if ok && let Ok(mut guard) = SAVED.lock() {
+            guard.last_applied_work_area = Some(bounds);
         }
+        ok
     }
 
-    pub fn reserve_work_area(bottom_edge: bool, reserve_pt: f32) -> bool {
-        let Some((info, scale)) = query_primary_monitor_info() else {
-            return false;
-        };
+    fn capture_original_work_area_if_needed(info: &MONITORINFO) {
         if let Ok(mut guard) = SAVED.lock()
             && guard.original_work_area.is_none()
         {
@@ -454,6 +495,13 @@ mod win_imp {
                 info.rcWork.bottom,
             ]);
         }
+    }
+
+    pub fn reserve_work_area(bottom_edge: bool, reserve_pt: f32) -> bool {
+        let Some((info, scale)) = query_primary_monitor_info() else {
+            return false;
+        };
+        capture_original_work_area_if_needed(&info);
 
         let monitor_bounds = [
             info.rcMonitor.left,
@@ -463,7 +511,26 @@ mod win_imp {
         ];
         let reserve_px = (reserve_pt * scale).round() as i32;
         let target = compute_reserved_work_area(monitor_bounds, bottom_edge, reserve_px);
-        let ok = set_work_area(target);
+        let ok = set_work_area(target, false);
+        if ok && let Ok(mut guard) = SAVED.lock() {
+            guard.work_area_modified = true;
+        }
+        ok
+    }
+
+    pub fn expand_work_area_to_full_monitor() -> bool {
+        let Some((info, _)) = query_primary_monitor_info() else {
+            return false;
+        };
+        capture_original_work_area_if_needed(&info);
+
+        let full_bounds = [
+            info.rcMonitor.left,
+            info.rcMonitor.top,
+            info.rcMonitor.right,
+            info.rcMonitor.bottom,
+        ];
+        let ok = set_work_area(full_bounds, false);
         if ok && let Ok(mut guard) = SAVED.lock() {
             guard.work_area_modified = true;
         }
@@ -480,7 +547,7 @@ mod win_imp {
         };
 
         if let Some(orig) = saved {
-            let _ = set_work_area(orig);
+            let _ = set_work_area(orig, false);
         } else if let Some((info, _)) = query_primary_monitor_info() {
             // Standalone recovery (`--restore`): compute monitor minus native Shell_TrayWnd rect.
             let tray = unsafe { FindWindowW(SHELL_TRAY_WND.as_ptr(), null_mut()) };
@@ -499,7 +566,7 @@ mod win_imp {
                         info.rcMonitor.right,
                         info.rcMonitor.bottom - tray_h,
                     ];
-                    let _ = set_work_area(recovered);
+                    let _ = set_work_area(recovered, true);
                 }
             }
         }
@@ -515,6 +582,7 @@ mod win_imp {
         }
         if let Ok(mut guard) = SAVED.lock() {
             guard.native_hidden = false;
+            guard.last_applied_work_area = None;
         }
         restore_work_area();
     }
@@ -540,6 +608,13 @@ mod win_imp {
     }
 }
 
+/// Pure helper: returns `true` only when `target` differs from `last_applied`, avoiding
+/// redundant `SPI_SETWORKAREA` + `SPIF_SENDCHANGE` broadcasts.
+#[must_use]
+pub fn should_apply_work_area(last_applied: Option<[i32; 4]>, target: [i32; 4]) -> bool {
+    last_applied != Some(target)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -551,6 +626,14 @@ mod tests {
         assert_eq!(compute_reserved_work_area(mon, false, 56), [0, 56, 1920, 1080]);
         // Clamps absurd values to 1/3 of screen height
         assert_eq!(compute_reserved_work_area(mon, true, 900), [0, 0, 1920, 720]);
+    }
+
+    #[test]
+    fn deduplicates_identical_work_area_targets() {
+        let target = [0, 0, 1920, 1024];
+        assert!(should_apply_work_area(None, target));
+        assert!(!should_apply_work_area(Some(target), target));
+        assert!(should_apply_work_area(Some(target), [0, 0, 1920, 1080]));
     }
 
     #[test]
