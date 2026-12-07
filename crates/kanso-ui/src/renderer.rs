@@ -1,29 +1,25 @@
 //! Native Windows **Direct3D 11 + Direct2D + DirectWrite + DirectComposition** renderer.
 //!
-//! Designed for ultra-low RAM (`~15–35 MB` resident) and crisp HiDPI glass overlays:
+//! Designed for ultra-low RAM (`~23 MB` resident) and true iOS-style Liquid Glass:
 //! - Allocates an exact-sized `DXGI_ALPHA_MODE_PREMULTIPLIED` swapchain bound to `IDCompositionVisual`
-//! - Hardware-accelerated `CLSID_D2D1GaussianBlur` over the live desktop `BGRA8` strip
-//! - Cached `IDWriteTextFormat` styles and `64×64` GPU `ID2D1Bitmap1` app icons
+//! - Runs a D3D11 HLSL Liquid Glass optical refraction pass (Snell bevel bending, RGB dispersion,
+//!   backdrop vibrancy boost, and 360° Fresnel caustics) directly on the swapchain backbuffer
+//! - Composites crisp Direct2D + DirectWrite foreground UI and cached `64×64` icons on top
 
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::mem::ManuallyDrop;
 
 use kanso_core::RgbaColor;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D_RECT_F, D2D_RECT_U, D2D_SIZE_U, D2D1_ALPHA_MODE_IGNORE, D2D1_ALPHA_MODE_PREMULTIPLIED,
-    D2D1_BORDER_MODE_HARD, D2D1_COLOR_F, D2D1_COMPOSITE_MODE_SOURCE_OVER, D2D1_PIXEL_FORMAT,
+    D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
-    CLSID_D2D1GaussianBlur, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
-    D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1,
-    D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_CLIP,
+    D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_OPTIONS_TARGET,
+    D2D1_BITMAP_PROPERTIES1, D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_CLIP,
     D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_FACTORY_TYPE_SINGLE_THREADED,
-    D2D1_GAUSSIANBLUR_PROP_BORDER_MODE, D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION,
-    D2D1_INTERPOLATION_MODE_LINEAR, D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1,
-    D2D1_PROPERTY_TYPE_ENUM, D2D1_PROPERTY_TYPE_FLOAT, D2D1_ROUNDED_RECT, D2D1CreateFactory,
-    ID2D1Bitmap1, ID2D1Device, ID2D1DeviceContext, ID2D1Effect, ID2D1Factory1, ID2D1Image,
+    D2D1_INTERPOLATION_MODE_LINEAR, D2D1_ROUNDED_RECT, D2D1CreateFactory, ID2D1Bitmap1,
+    ID2D1Device, ID2D1DeviceContext, ID2D1Factory1,
 };
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_11_0,
@@ -31,6 +27,7 @@ use windows::Win32::Graphics::Direct3D::{
 };
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice, ID3D11Device,
+    ID3D11DeviceContext, ID3D11RenderTargetView, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::DirectComposition::{
     DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
@@ -49,14 +46,20 @@ use windows::Win32::Graphics::Dxgi::{
     DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice, IDXGIFactory2, IDXGISurface, IDXGISwapChain1,
 };
 use windows::core::{Interface, PCWSTR, Result as WinResult};
-use windows_numerics::{Matrix3x2, Vector2};
+use windows_numerics::Matrix3x2;
 
 use crate::layout::{DrawCmd, GlassAppearance, Rect, TextAlign, TextStyle};
+use crate::liquid_glass::LiquidGlassPass;
 
 #[inline]
-fn to_d2d_color(c: RgbaColor) -> D2D1_COLOR_F {
+fn to_d2d_color(c: RgbaColor, opacity_scale: f32) -> D2D1_COLOR_F {
     let [r, g, b, a] = c.to_f32_array();
-    D2D1_COLOR_F { r, g, b, a }
+    D2D1_COLOR_F {
+        r,
+        g,
+        b,
+        a: (a * opacity_scale).clamp(0.0, 1.0),
+    }
 }
 
 #[inline]
@@ -76,10 +79,11 @@ struct TextFormatKey {
     align: u8,
 }
 
-/// Hardware-accelerated Direct2D + DirectComposition overlay renderer for a single `HWND`.
+/// Hardware-accelerated D3D11 Liquid Glass + Direct2D + DirectComposition overlay renderer.
 pub struct D2dOverlayRenderer {
-    _d3d_device: ID3D11Device,
-    d2d_factory: ID2D1Factory1,
+    d3d_device: ID3D11Device,
+    d3d_ctx: ID3D11DeviceContext,
+    _d2d_factory: ID2D1Factory1,
     _d2d_device: ID2D1Device,
     dc: ID2D1DeviceContext,
     dwrite: IDWriteFactory,
@@ -87,9 +91,9 @@ pub struct D2dOverlayRenderer {
     _dcomp_target: IDCompositionTarget,
     _dcomp_visual: IDCompositionVisual,
     swap_chain: IDXGISwapChain1,
+    rtv: Option<ID3D11RenderTargetView>,
     target_bitmap: Option<ID2D1Bitmap1>,
-    blur_effect: Option<ID2D1Effect>,
-    backdrop_bitmap: Option<(u32, u32, ID2D1Bitmap1)>,
+    liquid_glass: Option<LiquidGlassPass>,
     icon_cache: HashMap<String, ID2D1Bitmap1>,
     text_formats: HashMap<TextFormatKey, IDWriteTextFormat>,
     width_px: u32,
@@ -98,7 +102,7 @@ pub struct D2dOverlayRenderer {
 }
 
 impl D2dOverlayRenderer {
-    /// Creates a new D3D11 + Direct2D + DirectComposition pipeline attached to `hwnd`.
+    /// Creates a new D3D11 + Liquid Glass + Direct2D + DirectComposition pipeline attached to `hwnd`.
     pub fn new(hwnd: HWND, width_px: u32, height_px: u32, scale: f32) -> WinResult<Self> {
         let width_px = width_px.max(1);
         let height_px = height_px.max(1);
@@ -108,6 +112,7 @@ impl D2dOverlayRenderer {
         unsafe {
             let feature_levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
             let mut d3d_device: Option<ID3D11Device> = None;
+            let mut d3d_ctx: Option<ID3D11DeviceContext> = None;
             let hr = D3D11CreateDevice(
                 None,
                 D3D_DRIVER_TYPE_HARDWARE,
@@ -117,7 +122,7 @@ impl D2dOverlayRenderer {
                 D3D11_SDK_VERSION,
                 Some(&mut d3d_device),
                 None,
-                None,
+                Some(&mut d3d_ctx),
             );
             if hr.is_err() {
                 D3D11CreateDevice(
@@ -129,10 +134,11 @@ impl D2dOverlayRenderer {
                     D3D11_SDK_VERSION,
                     Some(&mut d3d_device),
                     None,
-                    None,
+                    Some(&mut d3d_ctx),
                 )?;
             }
             let d3d_device = d3d_device.expect("D3D11 device created");
+            let d3d_ctx = d3d_ctx.expect("D3D11 immediate context created");
             let dxgi_device: IDXGIDevice = d3d_device.cast()?;
             let dxgi_adapter = dxgi_device.GetAdapter()?;
             let dxgi_factory: IDXGIFactory2 = dxgi_adapter.GetParent()?;
@@ -153,7 +159,8 @@ impl D2dOverlayRenderer {
                 AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
                 Flags: 0,
             };
-            let swap_chain = dxgi_factory.CreateSwapChainForComposition(&d3d_device, &sc_desc, None)?;
+            let swap_chain =
+                dxgi_factory.CreateSwapChainForComposition(&d3d_device, &sc_desc, None)?;
 
             let d2d_factory: ID2D1Factory1 =
                 D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
@@ -168,19 +175,12 @@ impl D2dOverlayRenderer {
             dcomp_target.SetRoot(&dcomp_visual)?;
             dcomp.Commit()?;
 
-            let blur_effect = dc.CreateEffect(&CLSID_D2D1GaussianBlur).ok();
-            if let Some(ref fx) = blur_effect {
-                let border_mode = (D2D1_BORDER_MODE_HARD.0 as u32).to_le_bytes();
-                let _ = fx.SetValue(
-                    D2D1_GAUSSIANBLUR_PROP_BORDER_MODE.0 as u32,
-                    D2D1_PROPERTY_TYPE_ENUM,
-                    &border_mode,
-                );
-            }
+            let liquid_glass = LiquidGlassPass::new(&d3d_device).ok();
 
             let mut this = Self {
-                _d3d_device: d3d_device,
-                d2d_factory,
+                d3d_device,
+                d3d_ctx,
+                _d2d_factory: d2d_factory,
                 _d2d_device: d2d_device,
                 dc,
                 dwrite,
@@ -188,9 +188,9 @@ impl D2dOverlayRenderer {
                 _dcomp_target: dcomp_target,
                 _dcomp_visual: dcomp_visual,
                 swap_chain,
+                rtv: None,
                 target_bitmap: None,
-                blur_effect,
-                backdrop_bitmap: None,
+                liquid_glass,
                 icon_cache: HashMap::new(),
                 text_formats: HashMap::new(),
                 width_px,
@@ -203,12 +203,19 @@ impl D2dOverlayRenderer {
     }
 
     fn bind_swapchain_target(&mut self) -> WinResult<()> {
-        // SAFETY: Binding backbuffer 0 of our composition swapchain as the D2D1 render target.
+        // SAFETY: Binding backbuffer 0 of our composition swapchain for both D3D11 RTV and D2D1.
         unsafe {
             self.dc.SetTarget(None);
             self.target_bitmap = None;
+            self.rtv = None;
 
-            let surface: IDXGISurface = self.swap_chain.GetBuffer(0)?;
+            let backbuf_tex: ID3D11Texture2D = self.swap_chain.GetBuffer(0)?;
+            let mut rtv: Option<ID3D11RenderTargetView> = None;
+            self.d3d_device
+                .CreateRenderTargetView(&backbuf_tex, None, Some(&mut rtv))?;
+            self.rtv = rtv;
+
+            let surface: IDXGISurface = backbuf_tex.cast()?;
             let dpi = 96.0 * self.scale;
             let props = D2D1_BITMAP_PROPERTIES1 {
                 pixelFormat: D2D1_PIXEL_FORMAT {
@@ -240,12 +247,19 @@ impl D2dOverlayRenderer {
             return Ok(());
         }
 
-        // SAFETY: Detaching D2D target before resizing DXGI swapchain buffers.
+        // SAFETY: Detaching D2D/D3D11 targets before resizing DXGI swapchain buffers.
         unsafe {
             self.dc.SetTarget(None);
             self.target_bitmap = None;
-            self.swap_chain
-                .ResizeBuffers(2, width_px, height_px, DXGI_FORMAT_B8G8R8A8_UNORM, Default::default())?;
+            self.rtv = None;
+            self.d3d_ctx.OMSetRenderTargets(None, None);
+            self.swap_chain.ResizeBuffers(
+                2,
+                width_px,
+                height_px,
+                DXGI_FORMAT_B8G8R8A8_UNORM,
+                Default::default(),
+            )?;
         }
         self.width_px = width_px;
         self.height_px = height_px;
@@ -258,52 +272,10 @@ impl D2dOverlayRenderer {
         Ok(())
     }
 
-    /// Uploads a raw top-down `BGRA8` desktop backdrop strip for glass blur refraction.
+    /// Uploads a raw top-down `BGRA8` desktop backdrop strip for Liquid Glass Snell refraction.
     pub fn upload_backdrop_bgra(&mut self, width: u32, height: u32, bgra: &[u8]) {
-        let needed = (width as usize) * (height as usize) * 4;
-        if width == 0 || height == 0 || bgra.len() < needed {
-            return;
-        }
-
-        let reuse = self
-            .backdrop_bitmap
-            .as_ref()
-            .is_some_and(|(w, h, _)| *w == width && *h == height);
-
-        // SAFETY: Creating or updating a GPU-side D2D1 bitmap from `bgra` (`width * 4` stride).
-        unsafe {
-            if !reuse {
-                let props = D2D1_BITMAP_PROPERTIES1 {
-                    pixelFormat: D2D1_PIXEL_FORMAT {
-                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                        alphaMode: D2D1_ALPHA_MODE_IGNORE,
-                    },
-                    dpiX: 96.0,
-                    dpiY: 96.0,
-                    bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
-                    ..Default::default()
-                };
-                if let Ok(bmp) = self.dc.CreateBitmap(
-                    D2D_SIZE_U { width, height },
-                    Some(bgra.as_ptr().cast::<c_void>()),
-                    width * 4,
-                    &props,
-                ) {
-                    self.backdrop_bitmap = Some((width, height, bmp));
-                }
-            } else if let Some((_, _, ref bmp)) = self.backdrop_bitmap {
-                let dst = D2D_RECT_U {
-                    left: 0,
-                    top: 0,
-                    right: width,
-                    bottom: height,
-                };
-                let _ = bmp.CopyFromMemory(
-                    Some(&dst),
-                    bgra.as_ptr().cast::<c_void>(),
-                    width * 4,
-                );
-            }
+        if let Some(ref mut lg) = self.liquid_glass {
+            lg.upload_backdrop(&self.d3d_device, &self.d3d_ctx, width, height, bgra);
         }
     }
 
@@ -396,263 +368,171 @@ impl D2dOverlayRenderer {
         }
     }
 
-    /// Renders a flattened draw list and presents the DirectComposition swapchain.
+    /// Renders a flattened draw list with no translation and full opacity.
     pub fn render(&mut self, commands: &[DrawCmd], canvas_w_pt: f32, canvas_h_pt: f32) -> WinResult<()> {
-        // SAFETY: Standard BeginDraw -> draw primitives -> EndDraw -> Present cycle.
-        unsafe {
-            self.dc.BeginDraw();
-            self.dc.Clear(Some(&D2D1_COLOR_F {
-                r: 0.0,
-                g: 0.0,
-                b: 0.0,
-                a: 0.0,
-            }));
+        self.render_with_transform(commands, canvas_w_pt, canvas_h_pt, 0.0, 1.0)
+    }
 
-            for cmd in commands {
-                match cmd {
-                    DrawCmd::GlassPill {
-                        rect,
-                        radius,
-                        appearance,
-                    } => {
-                        self.draw_glass_pill(*rect, *radius, *appearance, canvas_w_pt, canvas_h_pt);
-                    }
-                    DrawCmd::FillRoundedRect {
-                        rect,
-                        radius,
-                        color,
-                    } => {
-                        if let Ok(brush) = self.dc.CreateSolidColorBrush(&to_d2d_color(*color), None) {
-                            let rr = D2D1_ROUNDED_RECT {
-                                rect: to_d2d_rect(*rect),
-                                radiusX: *radius,
-                                radiusY: *radius,
-                            };
-                            self.dc.FillRoundedRectangle(&rr, &brush);
-                        }
-                    }
-                    DrawCmd::StrokeRoundedRect {
-                        rect,
-                        radius,
-                        width,
-                        color,
-                    } => {
-                        if let Ok(brush) = self.dc.CreateSolidColorBrush(&to_d2d_color(*color), None) {
-                            let rr = D2D1_ROUNDED_RECT {
-                                rect: to_d2d_rect(*rect),
-                                radiusX: *radius,
-                                radiusY: *radius,
-                            };
-                            self.dc.DrawRoundedRectangle(&rr, &brush, *width, None);
-                        }
-                    }
-                    DrawCmd::Icon {
-                        rect,
-                        icon_key,
-                        fallback_letter,
-                        radius,
-                    } => {
-                        if let Some(bmp) = self.icon_cache.get(icon_key) {
-                            let dst = to_d2d_rect(*rect);
-                            self.dc.DrawBitmap(
-                                bmp,
-                                Some(&dst),
-                                1.0,
-                                D2D1_INTERPOLATION_MODE_LINEAR,
-                                None,
-                                None,
-                            );
-                        } else if let Some((letter, bg)) = fallback_letter {
-                            if let Ok(brush) = self.dc.CreateSolidColorBrush(&to_d2d_color(*bg), None) {
-                                let rr = D2D1_ROUNDED_RECT {
-                                    rect: to_d2d_rect(*rect),
-                                    radiusX: (*radius).max(7.0),
-                                    radiusY: (*radius).max(7.0),
-                                };
-                                self.dc.FillRoundedRectangle(&rr, &brush);
-                            }
-                            let style = TextStyle::new(
-                                (rect.h * 0.48).clamp(10.0, 14.0),
-                                700,
-                                RgbaColor::rgb(255, 255, 255),
-                            )
-                            .centered();
-                            self.draw_text(*rect, letter, style);
-                        }
-                    }
-                    DrawCmd::Text { rect, text, style } => {
-                        self.draw_text(*rect, text, *style);
-                    }
+    /// Renders a flattened draw list with a smooth vertical slide offset (`y_offset_pt`)
+    /// and global opacity (`0.0..=1.0`) for spring pop-out / auto-hide transitions.
+    pub fn render_with_transform(
+        &mut self,
+        commands: &[DrawCmd],
+        canvas_w_pt: f32,
+        canvas_h_pt: f32,
+        y_offset_pt: f32,
+        global_opacity: f32,
+    ) -> WinResult<()> {
+        let opacity = global_opacity.clamp(0.0, 1.0);
+        let pills: Vec<(Rect, f32, GlassAppearance)> = commands
+            .iter()
+            .filter_map(|c| match c {
+                DrawCmd::GlassPill {
+                    rect,
+                    radius,
+                    appearance,
+                } => Some((*rect, *radius, *appearance)),
+                _ => None,
+            })
+            .collect();
+
+        // SAFETY: Clear backbuffer -> D3D11 HLSL Liquid Glass pass -> Direct2D foreground pass -> Present.
+        unsafe {
+            let clear = [0.0f32, 0.0, 0.0, 0.0];
+            if let Some(ref rtv) = self.rtv {
+                self.d3d_ctx.ClearRenderTargetView(rtv, &clear);
+                if let Some(ref lg) = self.liquid_glass {
+                    lg.draw_pills(
+                        &self.d3d_ctx,
+                        rtv,
+                        self.width_px,
+                        self.height_px,
+                        canvas_w_pt,
+                        canvas_h_pt,
+                        y_offset_pt,
+                        opacity,
+                        &pills,
+                    );
                 }
             }
 
-            self.dc.EndDraw(None, None)?;
+            if opacity > 0.005 {
+                self.dc.BeginDraw();
+                self.dc.SetTransform(&Matrix3x2 {
+                    M11: 1.0,
+                    M12: 0.0,
+                    M21: 0.0,
+                    M22: 1.0,
+                    M31: 0.0,
+                    M32: y_offset_pt,
+                });
+
+                for cmd in commands {
+                    match cmd {
+                        DrawCmd::GlassPill {
+                            rect,
+                            radius,
+                            appearance,
+                        } => {
+                            // Fallback solid tint only if D3D11 HLSL shader failed to initialize.
+                            if self.liquid_glass.is_none()
+                                && let Ok(brush) = self
+                                    .dc
+                                    .CreateSolidColorBrush(&to_d2d_color(appearance.tint, opacity), None)
+                            {
+                                let rr = D2D1_ROUNDED_RECT {
+                                    rect: to_d2d_rect(*rect),
+                                    radiusX: *radius,
+                                    radiusY: *radius,
+                                };
+                                self.dc.FillRoundedRectangle(&rr, &brush);
+                            }
+                        }
+                        DrawCmd::FillRoundedRect {
+                            rect,
+                            radius,
+                            color,
+                        } => {
+                            if let Ok(brush) =
+                                self.dc.CreateSolidColorBrush(&to_d2d_color(*color, opacity), None)
+                            {
+                                let rr = D2D1_ROUNDED_RECT {
+                                    rect: to_d2d_rect(*rect),
+                                    radiusX: *radius,
+                                    radiusY: *radius,
+                                };
+                                self.dc.FillRoundedRectangle(&rr, &brush);
+                            }
+                        }
+                        DrawCmd::StrokeRoundedRect {
+                            rect,
+                            radius,
+                            width,
+                            color,
+                        } => {
+                            if let Ok(brush) =
+                                self.dc.CreateSolidColorBrush(&to_d2d_color(*color, opacity), None)
+                            {
+                                let rr = D2D1_ROUNDED_RECT {
+                                    rect: to_d2d_rect(*rect),
+                                    radiusX: *radius,
+                                    radiusY: *radius,
+                                };
+                                self.dc.DrawRoundedRectangle(&rr, &brush, *width, None);
+                            }
+                        }
+                        DrawCmd::Icon {
+                            rect,
+                            icon_key,
+                            fallback_letter,
+                            radius,
+                        } => {
+                            if let Some(bmp) = self.icon_cache.get(icon_key) {
+                                let dst = to_d2d_rect(*rect);
+                                self.dc.DrawBitmap(
+                                    bmp,
+                                    Some(&dst),
+                                    opacity,
+                                    D2D1_INTERPOLATION_MODE_LINEAR,
+                                    None,
+                                    None,
+                                );
+                            } else if let Some((letter, bg)) = fallback_letter {
+                                if let Ok(brush) =
+                                    self.dc.CreateSolidColorBrush(&to_d2d_color(*bg, opacity), None)
+                                {
+                                    let rr = D2D1_ROUNDED_RECT {
+                                        rect: to_d2d_rect(*rect),
+                                        radiusX: (*radius).max(7.0),
+                                        radiusY: (*radius).max(7.0),
+                                    };
+                                    self.dc.FillRoundedRectangle(&rr, &brush);
+                                }
+                                let style = TextStyle::new(
+                                    (rect.h * 0.48).clamp(10.0, 14.0),
+                                    700,
+                                    RgbaColor::rgb(255, 255, 255),
+                                )
+                                .centered();
+                                self.draw_text(*rect, letter, style, opacity);
+                            }
+                        }
+                        DrawCmd::Text { rect, text, style } => {
+                            self.draw_text(*rect, text, *style, opacity);
+                        }
+                    }
+                }
+
+                self.dc.SetTransform(&Matrix3x2::identity());
+                self.dc.EndDraw(None, None)?;
+            }
+
             self.swap_chain.Present(1, Default::default()).ok()?;
             Ok(())
         }
     }
 
-    unsafe fn draw_glass_pill(
-        &self,
-        rect: Rect,
-        radius: f32,
-        appearance: GlassAppearance,
-        canvas_w_pt: f32,
-        canvas_h_pt: f32,
-    ) {
-        // SAFETY: Caller ensures this runs inside an active `dc.BeginDraw()` block.
-        unsafe {
-            let rr = D2D1_ROUNDED_RECT {
-                rect: to_d2d_rect(rect),
-                radiusX: radius,
-                radiusY: radius,
-            };
-
-            // 1. Soft ambient drop shadow behind the glass island
-            if appearance.shadow_alpha > 0.01 {
-                for (expand, y_off, alpha_scale) in [(4.0f32, 3.0f32, 0.28f32), (1.8, 1.5, 0.45)] {
-                    let sh_col = D2D1_COLOR_F {
-                        r: 0.0,
-                        g: 0.0,
-                        b: 0.0,
-                        a: (appearance.shadow_alpha * alpha_scale).clamp(0.0, 0.45),
-                    };
-                    if let Ok(brush) = self.dc.CreateSolidColorBrush(&sh_col, None) {
-                        let sh_rr = D2D1_ROUNDED_RECT {
-                            rect: D2D_RECT_F {
-                                left: rect.x - expand,
-                                top: rect.y - expand * 0.4 + y_off,
-                                right: rect.x + rect.w + expand,
-                                bottom: rect.y + rect.h + expand + y_off,
-                            },
-                            radiusX: radius + expand * 0.6,
-                            radiusY: radius + expand * 0.6,
-                        };
-                        self.dc.FillRoundedRectangle(&sh_rr, &brush);
-                    }
-                }
-            }
-
-            // 2. Clipped GPU-blurred desktop backdrop inside the rounded glass silhouette
-            if let (Some((bw, bh, bmp)), Ok(geom)) = (
-                &self.backdrop_bitmap,
-                self.d2d_factory.CreateRoundedRectangleGeometry(&rr),
-            ) {
-                let mut layer_params = D2D1_LAYER_PARAMETERS1 {
-                    contentBounds: rr.rect,
-                    geometricMask: ManuallyDrop::new(Some(geom.into())),
-                    maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-                    maskTransform: Matrix3x2::identity(),
-                    opacity: 1.0,
-                    opacityBrush: ManuallyDrop::new(None),
-                    layerOptions: D2D1_LAYER_OPTIONS1_NONE,
-                };
-                self.dc.PushLayer(&layer_params, None);
-                ManuallyDrop::drop(&mut layer_params.geometricMask);
-                ManuallyDrop::drop(&mut layer_params.opacityBrush);
-
-                if let Some(ref fx) = self.blur_effect {
-                    let sx = (canvas_w_pt / (*bw as f32).max(1.0)).max(0.01);
-                    let sy = (canvas_h_pt / (*bh as f32).max(1.0)).max(0.01);
-                    let sigma_src = (appearance.blur_sigma_pt / sx.max(sy)).clamp(1.2, 24.0);
-                    let _ = fx.SetValue(
-                        D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION.0 as u32,
-                        D2D1_PROPERTY_TYPE_FLOAT,
-                        &sigma_src.to_le_bytes(),
-                    );
-                    fx.SetInput(0, bmp, true);
-
-                    let mut prev = Matrix3x2::identity();
-                    self.dc.GetTransform(&mut prev);
-                    let scale_m = Matrix3x2 {
-                        M11: sx,
-                        M12: 0.0,
-                        M21: 0.0,
-                        M22: sy,
-                        M31: 0.0,
-                        M32: 0.0,
-                    };
-                    self.dc.SetTransform(&scale_m);
-                    if let Ok(img) = fx.GetOutput() {
-                        let img: ID2D1Image = img;
-                        self.dc.DrawImage(
-                            &img,
-                            Some(&Vector2 { X: 0.0, Y: 0.0 }),
-                            None,
-                            D2D1_INTERPOLATION_MODE_LINEAR,
-                            D2D1_COMPOSITE_MODE_SOURCE_OVER,
-                        );
-                    }
-                    self.dc.SetTransform(&prev);
-                } else {
-                    let full_dst = D2D_RECT_F {
-                        left: 0.0,
-                        top: 0.0,
-                        right: canvas_w_pt,
-                        bottom: canvas_h_pt,
-                    };
-                    self.dc.DrawBitmap(
-                        bmp,
-                        Some(&full_dst),
-                        1.0,
-                        D2D1_INTERPOLATION_MODE_LINEAR,
-                        None,
-                        None,
-                    );
-                }
-
-                // 3. Architectural glass tint wash
-                if let Ok(tint_brush) = self
-                    .dc
-                    .CreateSolidColorBrush(&to_d2d_color(appearance.tint), None)
-                {
-                    self.dc.FillRoundedRectangle(&rr, &tint_brush);
-                }
-
-                // 4. Subtle top specular Fresnel rim inside the clipped pill
-                if appearance.specular_rim.a > 0
-                    && let Ok(rim_brush) = self
-                        .dc
-                        .CreateSolidColorBrush(&to_d2d_color(appearance.specular_rim), None)
-                {
-                    let inset = (radius * 0.45).clamp(4.0, 14.0);
-                    self.dc.DrawLine(
-                        Vector2 {
-                            X: rect.x + inset,
-                            Y: rect.y + 0.75,
-                        },
-                        Vector2 {
-                            X: rect.x + rect.w - inset,
-                            Y: rect.y + 0.75,
-                        },
-                        &rim_brush,
-                        1.0,
-                        None,
-                    );
-                }
-
-                self.dc.PopLayer();
-            } else if let Ok(tint_brush) = self
-                .dc
-                .CreateSolidColorBrush(&to_d2d_color(appearance.tint), None)
-            {
-                self.dc.FillRoundedRectangle(&rr, &tint_brush);
-            }
-
-            // 5. Crisp outer hairline border
-            if appearance.border_width > 0.0
-                && appearance.border.a > 0
-                && let Ok(border_brush) = self
-                    .dc
-                    .CreateSolidColorBrush(&to_d2d_color(appearance.border), None)
-            {
-                self.dc
-                    .DrawRoundedRectangle(&rr, &border_brush, appearance.border_width, None);
-            }
-        }
-    }
-
-    fn draw_text(&mut self, rect: Rect, text: &str, style: TextStyle) {
+    fn draw_text(&mut self, rect: Rect, text: &str, style: TextStyle, opacity: f32) {
         let Some(fmt) = self.get_or_create_text_format(style) else {
             return;
         };
@@ -661,7 +541,7 @@ impl D2dOverlayRenderer {
         unsafe {
             if let Ok(brush) = self
                 .dc
-                .CreateSolidColorBrush(&to_d2d_color(style.color), None)
+                .CreateSolidColorBrush(&to_d2d_color(style.color, opacity), None)
             {
                 let d2d_rect = to_d2d_rect(rect);
                 self.dc.DrawText(

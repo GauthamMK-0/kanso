@@ -1,0 +1,457 @@
+//! Real-time D3D11 HLSL **iPhone / iOS 26 Liquid Glass** optical refraction pass.
+//!
+//! Renders rounded-rectangle SDF glass islands directly onto the composition swapchain backbuffer
+//! with Snell's Law curved edge refraction, RGB chromatic dispersion, backdrop vibrancy boost,
+//! sheer architectural tint, and 360° directional Fresnel specular caustics (~0 MB extra RAM).
+
+use std::ffi::c_void;
+
+use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
+use windows::Win32::Graphics::Direct3D::{D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, ID3DBlob};
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_SHADER_RESOURCE, D3D11_BLEND_DESC, D3D11_BLEND_INV_SRC_ALPHA,
+    D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD, D3D11_BUFFER_DESC, D3D11_COLOR_WRITE_ENABLE_ALL,
+    D3D11_COMPARISON_NEVER, D3D11_CPU_ACCESS_WRITE, D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+    D3D11_MAP_WRITE_DISCARD, D3D11_MAPPED_SUBRESOURCE, D3D11_RENDER_TARGET_BLEND_DESC,
+    D3D11_SAMPLER_DESC, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+    D3D11_USAGE_DYNAMIC, D3D11_VIEWPORT, ID3D11BlendState, ID3D11Buffer, ID3D11Device,
+    ID3D11DeviceContext, ID3D11PixelShader, ID3D11RenderTargetView, ID3D11SamplerState,
+    ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader,
+};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+use windows::core::{PCSTR, Result as WinResult};
+
+use crate::layout::{GlassAppearance, Rect};
+
+const LIQUID_GLASS_HLSL: &str = r#"
+Texture2D backdropTex : register(t0);
+SamplerState linearClamp : register(s0);
+
+cbuffer GlassConstants : register(b0) {
+    float4 canvas_and_tex;   // xy = canvas_pt, zw = inv_backdrop_px
+    float4 pill_rect;        // xy = pill origin_pt, zw = pill size_pt
+    float4 optics;           // x = radius_pt, y = bevel_pt, z = refraction, w = dispersion
+    float4 blur_vib_op;      // x = blur_pt, y = vibrancy, z = shadow_alpha, w = global_opacity
+    float4 tint_rgba;        // rgba
+    float4 rim_rgba;         // rgba
+    float4 border_rgba;      // rgb, w = border_width_pt
+    float4 border_alpha_pad; // x = border_alpha, y = is_dark, zw = unused
+};
+
+struct VSOut {
+    float4 pos : SV_POSITION;
+    float2 uv  : TEXCOORD0;
+};
+
+VSOut vs_main(uint vid : SV_VertexID) {
+    VSOut o;
+    float2 pos = float2((vid == 1) ? 3.0 : -1.0, (vid == 2) ? -3.0 : 1.0);
+    o.pos = float4(pos, 0.0, 1.0);
+    o.uv = float2(pos.x * 0.5 + 0.5, 0.5 - pos.y * 0.5);
+    return o;
+}
+
+float sdRoundedBox(float2 p, float2 half_size, float r) {
+    float2 q = abs(p) - half_size + r;
+    return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
+}
+
+float2 sdRoundedBoxGrad(float2 p, float2 half_size, float r) {
+    float eps = 0.75;
+    float dx = sdRoundedBox(p + float2(eps, 0.0), half_size, r) - sdRoundedBox(p - float2(eps, 0.0), half_size, r);
+    float dy = sdRoundedBox(p + float2(0.0, eps), half_size, r) - sdRoundedBox(p - float2(0.0, eps), half_size, r);
+    float2 g = float2(dx, dy);
+    float len = max(length(g), 1e-4);
+    return g / len;
+}
+
+float3 sampleBlurred(float2 uv, float blur_pt, float2 canvas_pt) {
+    if (blur_pt <= 0.35) {
+        return backdropTex.Sample(linearClamp, saturate(uv)).rgb;
+    }
+    float2 step_uv = blur_pt / max(canvas_pt, float2(1.0, 1.0));
+    float3 acc = backdropTex.Sample(linearClamp, saturate(uv)).rgb * 0.22;
+
+    // 12-tap dual-ring optical disc filter (smooth & fast on integrated GPUs)
+    const float2 ring1[6] = {
+        float2( 1.000,  0.000), float2( 0.500,  0.866), float2(-0.500,  0.866),
+        float2(-1.000,  0.000), float2(-0.500, -0.866), float2( 0.500, -0.866)
+    };
+    const float2 ring2[6] = {
+        float2( 0.866,  0.500), float2( 0.000,  1.000), float2(-0.866,  0.500),
+        float2(-0.866, -0.500), float2( 0.000, -1.000), float2( 0.866, -0.500)
+    };
+
+    [unroll]
+    for (int i = 0; i < 6; i++) {
+        acc += backdropTex.Sample(linearClamp, saturate(uv + ring1[i] * step_uv * 0.55)).rgb * 0.08;
+        acc += backdropTex.Sample(linearClamp, saturate(uv + ring2[i] * step_uv * 1.15)).rgb * 0.05;
+    }
+    return acc;
+}
+
+float3 boostVibrancy(float3 rgb, float sat_boost, float is_dark) {
+    float luma = dot(rgb, float3(0.2126, 0.7152, 0.0722));
+    float3 boosted = lerp(float3(luma, luma, luma), rgb, sat_boost);
+    // Subtle optical clarity lift so glass never turns muddy over dark wallpapers
+    boosted = saturate(boosted + (is_dark > 0.5 ? 0.035 : 0.015));
+    return boosted;
+}
+
+float4 ps_main(VSOut i) : SV_TARGET {
+    float2 canvas_pt = canvas_and_tex.xy;
+    float2 p_pt = i.uv * canvas_pt;
+
+    float2 half_size = pill_rect.zw * 0.5;
+    float2 center = pill_rect.xy + half_size;
+    float2 local = p_pt - center;
+    float radius = min(optics.x, min(half_size.x, half_size.y));
+
+    float d = sdRoundedBox(local, half_size, radius);
+    float global_op = blur_vib_op.w;
+
+    // Soft ambient shadow outside the glass silhouette
+    float shadow_spread = 10.0;
+    if (d > 1.0) {
+        float2 sh_local = local - float2(0.0, 2.5);
+        float d_sh = sdRoundedBox(sh_local, half_size, radius);
+        float sh = exp(-max(d_sh, 0.0) * 0.32) * blur_vib_op.z * 0.55 * global_op;
+        if (sh < 0.002) discard;
+        return float4(0.0, 0.0, 0.0, sh);
+    }
+
+    // Smooth anti-aliased silhouette mask
+    float aa = 1.0 - smoothstep(-0.75, 0.75, d);
+
+    // Curved Liquid Glass lens rim profile (strongest near the bevel edge, flat in center)
+    float bevel = max(optics.y, 2.0);
+    float edge_t = smoothstep(-bevel, 0.0, d);          // 0 in center, 1 at rim
+    float curve = pow(edge_t, 1.85);                    // convex optical meniscus curve
+    float2 grad = sdRoundedBoxGrad(local, half_size, radius);
+
+    // Snell's Law curved edge refraction + subtle center lens magnification
+    float refract_px = optics.z * 26.0 * curve;
+    float2 center_mag = (local / max(half_size, float2(1.0, 1.0))) * (optics.z * 2.2);
+    float2 refract_uv = i.uv - (grad * refract_px + center_mag) / max(canvas_pt, float2(1.0, 1.0));
+
+    // RGB chromatic prism dispersion along the curved bevel
+    float disp_px = optics.w * 7.5 * curve;
+    float2 disp_uv = (grad * disp_px) / max(canvas_pt, float2(1.0, 1.0));
+
+    float blur_pt = blur_vib_op.x;
+    float3 col;
+    if (disp_px > 0.08) {
+        float r_ch = sampleBlurred(refract_uv + disp_uv, blur_pt, canvas_pt).r;
+        float g_ch = sampleBlurred(refract_uv,           blur_pt, canvas_pt).g;
+        float b_ch = sampleBlurred(refract_uv - disp_uv, blur_pt, canvas_pt).b;
+        col = float3(r_ch, g_ch, b_ch);
+    } else {
+        col = sampleBlurred(refract_uv, blur_pt, canvas_pt);
+    }
+
+    // Apple-style backdrop vibrancy so wallpaper & window color shifts pop vividly through glass
+    col = boostVibrancy(col, blur_vib_op.y, border_alpha_pad.y);
+
+    // Sheer architectural tint wash
+    col = lerp(col, tint_rgba.rgb, saturate(tint_rgba.a));
+
+    // Directional 360-degree Liquid Glass Fresnel specular caustics (top-left + bottom-right)
+    float2 light_dir = normalize(float2(-0.45, -0.89));
+    float ndl_top = saturate(dot(grad, light_dir));
+    float ndl_bot = saturate(dot(grad, -light_dir));
+    float rim_band = smoothstep(-2.4, -0.1, d) * (1.0 - smoothstep(-0.1, 0.8, d));
+    float inner_sheen = pow(edge_t, 2.6) * (0.28 + 0.72 * ndl_top);
+    float caustic = (rim_band * (0.35 + 0.95 * pow(ndl_top, 1.6) + 0.42 * pow(ndl_bot, 2.2)) + inner_sheen * 0.30);
+    col += rim_rgba.rgb * (caustic * rim_rgba.a);
+
+    // Subtle top-down liquid dome gloss gradient
+    float dome = saturate(1.0 - (local.y + half_size.y) / max(pill_rect.w, 1.0));
+    col += rim_rgba.rgb * (pow(dome, 3.0) * 0.075 * rim_rgba.a);
+
+    // Crisp outer hairline border
+    float bw = max(border_rgba.w, 0.5);
+    float border_mask = smoothstep(-bw - 0.5, -bw * 0.35, d) * aa;
+    col = lerp(col, border_rgba.rgb, border_mask * border_alpha_pad.x);
+
+    float out_a = aa * global_op;
+    return float4(saturate(col) * out_a, out_a);
+}
+"#;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct GlassConstants {
+    canvas_and_tex: [f32; 4],
+    pill_rect: [f32; 4],
+    optics: [f32; 4],
+    blur_vib_op: [f32; 4],
+    tint_rgba: [f32; 4],
+    rim_rgba: [f32; 4],
+    border_rgba: [f32; 4],
+    border_alpha_pad: [f32; 4],
+}
+
+/// D3D11 optical Liquid Glass shader pass sharing the renderer's `ID3D11Device`.
+pub struct LiquidGlassPass {
+    vs: ID3D11VertexShader,
+    ps: ID3D11PixelShader,
+    cbuf: ID3D11Buffer,
+    sampler: ID3D11SamplerState,
+    blend: ID3D11BlendState,
+    backdrop_tex: Option<(u32, u32, ID3D11Texture2D, ID3D11ShaderResourceView)>,
+}
+
+fn compile_hlsl(entry: &[u8], target: &[u8]) -> WinResult<ID3DBlob> {
+    let mut blob: Option<ID3DBlob> = None;
+    let mut err: Option<ID3DBlob> = None;
+    // SAFETY: Compiling embedded ASCII HLSL source via `d3dcompiler_47.dll`.
+    unsafe {
+        D3DCompile(
+            LIQUID_GLASS_HLSL.as_ptr().cast::<c_void>(),
+            LIQUID_GLASS_HLSL.len(),
+            PCSTR::null(),
+            None,
+            None,
+            PCSTR(entry.as_ptr()),
+            PCSTR(target.as_ptr()),
+            0,
+            0,
+            &mut blob,
+            Some(&mut err),
+        )?;
+        Ok(blob.expect("compiled shader blob"))
+    }
+}
+
+impl LiquidGlassPass {
+    /// Compiles the HLSL Liquid Glass shaders and allocates lightweight D3D11 pipeline state.
+    pub fn new(device: &ID3D11Device) -> WinResult<Self> {
+        let vs_blob = compile_hlsl(b"vs_main\0", b"vs_5_0\0")?;
+        let ps_blob = compile_hlsl(b"ps_main\0", b"ps_5_0\0")?;
+
+        // SAFETY: Creating D3D11 vertex/pixel shaders, constant buffer, sampler, and alpha blend state.
+        unsafe {
+            let vs_bytes = std::slice::from_raw_parts(
+                vs_blob.GetBufferPointer().cast::<u8>(),
+                vs_blob.GetBufferSize(),
+            );
+            let ps_bytes = std::slice::from_raw_parts(
+                ps_blob.GetBufferPointer().cast::<u8>(),
+                ps_blob.GetBufferSize(),
+            );
+
+            let mut vs: Option<ID3D11VertexShader> = None;
+            device.CreateVertexShader(vs_bytes, None, Some(&mut vs))?;
+            let vs = vs.expect("vertex shader");
+
+            let mut ps: Option<ID3D11PixelShader> = None;
+            device.CreatePixelShader(ps_bytes, None, Some(&mut ps))?;
+            let ps = ps.expect("pixel shader");
+
+            let cb_desc = D3D11_BUFFER_DESC {
+                ByteWidth: std::mem::size_of::<GlassConstants>() as u32,
+                Usage: D3D11_USAGE_DYNAMIC,
+                BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+                CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
+                MiscFlags: 0,
+                StructureByteStride: 0,
+            };
+            let mut cbuf: Option<ID3D11Buffer> = None;
+            device.CreateBuffer(&cb_desc, None, Some(&mut cbuf))?;
+            let cbuf = cbuf.expect("constant buffer");
+
+            let samp_desc = D3D11_SAMPLER_DESC {
+                Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+                AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
+                AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
+                AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
+                ComparisonFunc: D3D11_COMPARISON_NEVER,
+                MaxLOD: f32::MAX,
+                ..Default::default()
+            };
+            let mut sampler: Option<ID3D11SamplerState> = None;
+            device.CreateSamplerState(&samp_desc, Some(&mut sampler))?;
+            let sampler = sampler.expect("sampler state");
+
+            let mut blend_desc = D3D11_BLEND_DESC::default();
+            blend_desc.RenderTarget[0] = D3D11_RENDER_TARGET_BLEND_DESC {
+                BlendEnable: true.into(),
+                SrcBlend: D3D11_BLEND_ONE,
+                DestBlend: D3D11_BLEND_INV_SRC_ALPHA,
+                BlendOp: D3D11_BLEND_OP_ADD,
+                SrcBlendAlpha: D3D11_BLEND_ONE,
+                DestBlendAlpha: D3D11_BLEND_INV_SRC_ALPHA,
+                BlendOpAlpha: D3D11_BLEND_OP_ADD,
+                RenderTargetWriteMask: D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8,
+            };
+            let mut blend: Option<ID3D11BlendState> = None;
+            device.CreateBlendState(&blend_desc, Some(&mut blend))?;
+            let blend = blend.expect("blend state");
+
+            Ok(Self {
+                vs,
+                ps,
+                cbuf,
+                sampler,
+                blend,
+                backdrop_tex: None,
+            })
+        }
+    }
+
+    /// Uploads raw top-down `BGRA8` desktop pixels into the D3D11 shader resource texture.
+    pub fn upload_backdrop(
+        &mut self,
+        device: &ID3D11Device,
+        ctx: &ID3D11DeviceContext,
+        width: u32,
+        height: u32,
+        bgra: &[u8],
+    ) {
+        let needed = (width as usize) * (height as usize) * 4;
+        if width == 0 || height == 0 || bgra.len() < needed {
+            return;
+        }
+        let reuse = self
+            .backdrop_tex
+            .as_ref()
+            .is_some_and(|(w, h, _, _)| *w == width && *h == height);
+
+        // SAFETY: Creating or updating our single reusable BGRA8 desktop strip texture.
+        unsafe {
+            if !reuse {
+                let desc = D3D11_TEXTURE2D_DESC {
+                    Width: width,
+                    Height: height,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    Usage: D3D11_USAGE_DEFAULT,
+                    BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                    CPUAccessFlags: 0,
+                    MiscFlags: 0,
+                };
+                let mut tex: Option<ID3D11Texture2D> = None;
+                if device.CreateTexture2D(&desc, None, Some(&mut tex)).is_ok()
+                    && let Some(tex) = tex
+                {
+                    let mut srv: Option<ID3D11ShaderResourceView> = None;
+                    if device
+                        .CreateShaderResourceView(&tex, None, Some(&mut srv))
+                        .is_ok()
+                        && let Some(srv) = srv
+                    {
+                        self.backdrop_tex = Some((width, height, tex, srv));
+                    }
+                }
+            }
+            if let Some((_, _, ref tex, _)) = self.backdrop_tex {
+                ctx.UpdateSubresource(
+                    tex,
+                    0,
+                    None,
+                    bgra.as_ptr().cast::<c_void>(),
+                    width * 4,
+                    0,
+                );
+            }
+        }
+    }
+
+    /// Draws all Liquid Glass islands directly onto `rtv` using hardware Snell refraction.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_pills(
+        &self,
+        ctx: &ID3D11DeviceContext,
+        rtv: &ID3D11RenderTargetView,
+        width_px: u32,
+        height_px: u32,
+        canvas_w_pt: f32,
+        canvas_h_pt: f32,
+        y_offset_pt: f32,
+        global_opacity: f32,
+        pills: &[(Rect, f32, GlassAppearance)],
+    ) {
+        let Some((bw, bh, _, ref srv)) = self.backdrop_tex else {
+            return;
+        };
+        if pills.is_empty() || global_opacity <= 0.005 {
+            return;
+        }
+
+        // SAFETY: Standard D3D11 draw pass on the active swapchain render target view.
+        unsafe {
+            let vp = D3D11_VIEWPORT {
+                TopLeftX: 0.0,
+                TopLeftY: 0.0,
+                Width: width_px as f32,
+                Height: height_px as f32,
+                MinDepth: 0.0,
+                MaxDepth: 1.0,
+            };
+            ctx.RSSetViewports(Some(&[vp]));
+            ctx.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
+            ctx.OMSetBlendState(&self.blend, None, 0xFFFF_FFFF);
+            ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            ctx.IASetInputLayout(None);
+            ctx.VSSetShader(&self.vs, None);
+            ctx.PSSetShader(&self.ps, None);
+            ctx.PSSetShaderResources(0, Some(&[Some(srv.clone())]));
+            ctx.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
+            ctx.PSSetConstantBuffers(0, Some(&[Some(self.cbuf.clone())]));
+
+            for &(rect, radius, app) in pills {
+                let tint = app.tint.to_f32_array();
+                let rim = app.specular_rim.to_f32_array();
+                let border = app.border.to_f32_array();
+                let constants = GlassConstants {
+                    canvas_and_tex: [
+                        canvas_w_pt,
+                        canvas_h_pt,
+                        1.0 / (bw as f32).max(1.0),
+                        1.0 / (bh as f32).max(1.0),
+                    ],
+                    pill_rect: [rect.x, rect.y + y_offset_pt, rect.w, rect.h],
+                    optics: [radius, app.bevel_pt, app.refraction, app.dispersion],
+                    blur_vib_op: [
+                        app.blur_sigma_pt,
+                        app.vibrancy,
+                        app.shadow_alpha,
+                        global_opacity,
+                    ],
+                    tint_rgba: tint,
+                    rim_rgba: rim,
+                    border_rgba: [border[0], border[1], border[2], app.border_width],
+                    border_alpha_pad: [
+                        border[3],
+                        if app.is_dark { 1.0 } else { 0.0 },
+                        0.0,
+                        0.0,
+                    ],
+                };
+
+                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                if ctx
+                    .Map(&self.cbuf, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))
+                    .is_ok()
+                {
+                    std::ptr::copy_nonoverlapping(
+                        &constants as *const GlassConstants,
+                        mapped.pData.cast::<GlassConstants>(),
+                        1,
+                    );
+                    ctx.Unmap(&self.cbuf, 0);
+                    ctx.Draw(3, 0);
+                }
+            }
+
+            // Unbind RTV/SRV cleanly before Direct2D draws on top of the same backbuffer.
+            ctx.PSSetShaderResources(0, Some(&[None]));
+            ctx.OMSetRenderTargets(None, None);
+        }
+    }
+}

@@ -120,20 +120,30 @@ impl TextStyle {
     }
 }
 
-/// Optical parameters for a GPU-blurred glass island surface.
+/// Optical parameters for a hardware-refracted Liquid / Frozen Glass island surface.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GlassAppearance {
-    /// Gaussian blur radius in logical points (`2.0..=28.0`).
+    /// Optical blur radius in logical points (`1.0..=20.0`).
     pub blur_sigma_pt: f32,
-    /// Translucent tint wash composited over the blurred desktop backdrop.
+    /// Width of the curved glass edge bevel in logical points (`4.0..=18.0`).
+    pub bevel_pt: f32,
+    /// Snell edge refraction & lens bend strength (`0.0..=1.0`).
+    pub refraction: f32,
+    /// Chromatic RGB prism dispersion at curved edges (`0.0..=1.0`).
+    pub dispersion: f32,
+    /// Backdrop color saturation / vibrancy boost (`1.0..=1.8`).
+    pub vibrancy: f32,
+    /// Whether the active palette is a dark surface (guides optical clarity lift).
+    pub is_dark: bool,
+    /// Translucent tint wash composited over the refracted desktop backdrop.
     pub tint: RgbaColor,
-    /// Top-edge specular highlight line color (Fresnel glass rim).
+    /// Directional Fresnel specular highlight & caustic color.
     pub specular_rim: RgbaColor,
     /// Crisp hairline border color.
     pub border: RgbaColor,
     /// Hairline border width in logical points.
     pub border_width: f32,
-    /// Whether to draw a soft ambient drop shadow behind the glass pill.
+    /// Soft ambient drop shadow strength behind the glass pill (`0.0..=1.0`).
     pub shadow_alpha: f32,
 }
 
@@ -596,10 +606,15 @@ mod tests {
     #[test]
     fn split_islands_layout_leaves_gaps_click_through_and_hits_buttons() {
         let glass = GlassAppearance {
-            blur_sigma_pt: 12.0,
-            tint: RgbaColor::new(16, 18, 26, 160),
-            specular_rim: RgbaColor::new(255, 255, 255, 70),
-            border: RgbaColor::new(255, 255, 255, 45),
+            blur_sigma_pt: 3.5,
+            bevel_pt: 12.0,
+            refraction: 0.45,
+            dispersion: 0.22,
+            vibrancy: 1.48,
+            is_dark: true,
+            tint: RgbaColor::new(16, 18, 26, 36),
+            specular_rim: RgbaColor::new(255, 255, 255, 110),
+            border: RgbaColor::new(255, 255, 255, 55),
             border_width: 0.75,
             shadow_alpha: 0.35,
         };

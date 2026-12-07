@@ -6,7 +6,11 @@
 //! - [`window`]: Click-through DirectComposition overlay window (`WS_EX_NOREDIRECTIONBITMAP`),
 //!   native Win32 popup menus, and system tray controller.
 
+pub mod anim;
 pub mod layout;
+
+#[cfg(target_os = "windows")]
+pub mod liquid_glass;
 
 #[cfg(target_os = "windows")]
 pub mod renderer;
@@ -14,6 +18,7 @@ pub mod renderer;
 #[cfg(target_os = "windows")]
 pub mod window;
 
+pub use anim::Spring;
 pub use layout::{
     Align, Axis, DrawCmd, GlassAppearance, HitRegion, Insets, LayoutResult, Rect, TextAlign,
     TextStyle, UiNode,

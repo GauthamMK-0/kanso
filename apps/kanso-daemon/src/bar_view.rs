@@ -9,24 +9,58 @@ use kanso_win32::SystemMetricsSnapshot;
 
 fn glass_for_config(cfg: &ReplacementTaskbarConfig, pal: BarThemePalette) -> GlassAppearance {
     let gp = cfg.resolved_glass_params();
-    let blur_sigma_pt = (4.0 + gp.frost * 18.0).clamp(3.0, 22.0);
-    let tint_alpha = if pal.dark {
-        (0.32 + gp.tint_amount * 0.65).clamp(0.28, 0.78)
-    } else {
-        (0.45 + gp.tint_amount * 0.55).clamp(0.42, 0.84)
-    };
-    let rim_alpha = if pal.dark {
-        (0.18 + gp.rim * 0.16).clamp(0.14, 0.42)
-    } else {
-        (0.48 + gp.rim * 0.22).clamp(0.40, 0.85)
-    };
+    use kanso_taskbar::GlassStyle;
+
+    // Calibrate true iOS 26 Liquid Glass: crystal-clear optical center, vivid backdrop color bleed,
+    // sheer tint, curved Snell edge refraction, and subtle RGB prism dispersion.
+    let (blur_sigma_pt, refraction, dispersion, vibrancy, tint_alpha, rim_alpha) =
+        match cfg.glass_style {
+            GlassStyle::LiquidGlass => (
+                2.6,
+                0.52,
+                0.26,
+                1.52,
+                if pal.dark { 0.11 } else { 0.16 },
+                if pal.dark { 0.72 } else { 0.92 },
+            ),
+            GlassStyle::CrystalPrism => (
+                1.1,
+                0.68,
+                0.42,
+                1.62,
+                if pal.dark { 0.06 } else { 0.10 },
+                if pal.dark { 0.88 } else { 1.0 },
+            ),
+            GlassStyle::FrozenGlass => (
+                12.5,
+                0.20,
+                0.06,
+                1.28,
+                if pal.dark { 0.28 } else { 0.42 },
+                if pal.dark { 0.52 } else { 0.78 },
+            ),
+            GlassStyle::SmokedGlass => (
+                9.5,
+                0.14,
+                0.04,
+                1.15,
+                if pal.dark { 0.48 } else { 0.55 },
+                if pal.dark { 0.36 } else { 0.62 },
+            ),
+        };
+
     GlassAppearance {
         blur_sigma_pt,
+        bevel_pt: gp.bevel_pt.clamp(6.0, 16.0),
+        refraction,
+        dispersion,
+        vibrancy,
+        is_dark: pal.dark,
         tint: pal.glass_tint.with_alpha(tint_alpha),
         specular_rim: RgbaColor::rgb(255, 255, 255).with_alpha(rim_alpha),
         border: pal.border,
         border_width: 0.75,
-        shadow_alpha: if pal.dark { 0.36 } else { 0.18 },
+        shadow_alpha: if pal.dark { 0.38 } else { 0.20 },
     }
 }
 
