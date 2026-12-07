@@ -1,0 +1,1221 @@
+//! Dedicated two-pane **Kanso Studio** settings & module workspace UI (pure Rust, unit-testable).
+//!
+//! Designed to host both current Taskbar controls (Appearance, Dimensions, Shell & Privacy,
+//! Shortcuts) and upcoming Kanso customization modules (Dynamic Notch, Global DWM Borders/Tiling,
+//! App Theme Sync) in one extensible native window that drops to 0 MB RAM when closed.
+
+use kanso_core::RgbaColor;
+use kanso_taskbar::{BarLayout, BarPosition, BarTheme, GlassStyle, ReplacementTaskbarConfig};
+use kanso_ui::{Align, Insets, TextStyle, UiNode};
+
+use crate::bar_view::glass_for_config;
+
+/// Active navigation tab in Kanso Studio.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StudioTab {
+    #[default]
+    Appearance,
+    Dimensions,
+    ShellPrivacy,
+    Shortcuts,
+    Modules,
+    Diagnostics,
+}
+
+impl StudioTab {
+    #[must_use]
+    pub const fn hit_id(self) -> &'static str {
+        match self {
+            Self::Appearance => "nav-appearance",
+            Self::Dimensions => "nav-dimensions",
+            Self::ShellPrivacy => "nav-shell",
+            Self::Shortcuts => "nav-shortcuts",
+            Self::Modules => "nav-modules",
+            Self::Diagnostics => "nav-diagnostics",
+        }
+    }
+
+    #[must_use]
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::Appearance => "Appearance",
+            Self::Dimensions => "Dimensions & Optics",
+            Self::ShellPrivacy => "Shell & Privacy",
+            Self::Shortcuts => "Keyboard Shortcuts",
+            Self::Modules => "Kanso Modules",
+            Self::Diagnostics => "Diagnostics & Recovery",
+        }
+    }
+
+    #[must_use]
+    pub const fn subtitle(self) -> &'static str {
+        match self {
+            Self::Appearance => "Taskbar layout, Liquid Glass material, color theme, and screen edge",
+            Self::Dimensions => "Fine-tune height, corner radius, floating margin, frost, and refraction",
+            Self::ShellPrivacy => "Native Windows taskbar replacement, work area, auto-hide, and capture privacy",
+            Self::Shortcuts => "Global Win + 1..0 slot switching and quick ergonomics reference",
+            Self::Modules => "Pluggable Kanso desktop customizer modules (Taskbar, Notch, DWM, Theme Sync)",
+            Self::Diagnostics => "Zero-registry safety audit, display geometry, and instant taskbar recovery",
+        }
+    }
+}
+
+/// Action emitted when a user clicks or drags a control in Kanso Studio.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StudioAction {
+    pub tab_changed: bool,
+    pub config_changed: bool,
+    pub reposition: bool,
+    pub sync_shell: bool,
+    pub screenshots_changed: bool,
+    pub hotkeys_changed: bool,
+    pub theme_changed: bool,
+    pub reset_order: bool,
+    pub close_studio: bool,
+    pub restore_and_quit: bool,
+    pub status_message: Option<String>,
+}
+
+/// Applies a Studio button click or slider drag (`slider_t` in `0.0..=1.0`) to `cfg` and `tab`.
+#[must_use]
+pub fn apply_studio_interaction(
+    hit_id: &str,
+    slider_t: Option<f32>,
+    cfg: &mut ReplacementTaskbarConfig,
+    tab: &mut StudioTab,
+) -> StudioAction {
+    let mut act = StudioAction::default();
+    let t = slider_t.unwrap_or(0.5).clamp(0.0, 1.0);
+
+    match hit_id {
+        "nav-appearance" => {
+            *tab = StudioTab::Appearance;
+            act.tab_changed = true;
+        }
+        "nav-dimensions" => {
+            *tab = StudioTab::Dimensions;
+            act.tab_changed = true;
+        }
+        "nav-shell" => {
+            *tab = StudioTab::ShellPrivacy;
+            act.tab_changed = true;
+        }
+        "nav-shortcuts" => {
+            *tab = StudioTab::Shortcuts;
+            act.tab_changed = true;
+        }
+        "nav-modules" => {
+            *tab = StudioTab::Modules;
+            act.tab_changed = true;
+        }
+        "nav-diagnostics" => {
+            *tab = StudioTab::Diagnostics;
+            act.tab_changed = true;
+        }
+        "layout-split" => {
+            cfg.layout = BarLayout::SplitIslands;
+            act.config_changed = true;
+            act.reposition = true;
+            act.sync_shell = true;
+            act.status_message = Some("Switched layout to Split Islands".to_owned());
+        }
+        "layout-dock" => {
+            cfg.layout = BarLayout::FloatingDock;
+            act.config_changed = true;
+            act.reposition = true;
+            act.sync_shell = true;
+            act.status_message = Some("Switched layout to Floating Dock".to_owned());
+        }
+        "layout-full" => {
+            cfg.layout = BarLayout::FullBar;
+            act.config_changed = true;
+            act.reposition = true;
+            act.sync_shell = true;
+            act.status_message = Some("Switched layout to Full Bar".to_owned());
+        }
+        "glass-liquid" => {
+            cfg.select_glass_style(GlassStyle::LiquidGlass);
+            act.config_changed = true;
+            act.status_message = Some("Applied Liquid Glass optical preset".to_owned());
+        }
+        "glass-frozen" => {
+            cfg.select_glass_style(GlassStyle::FrozenGlass);
+            act.config_changed = true;
+            act.status_message = Some("Applied Frozen Glass optical preset".to_owned());
+        }
+        "glass-prism" => {
+            cfg.select_glass_style(GlassStyle::CrystalPrism);
+            act.config_changed = true;
+            act.status_message = Some("Applied Crystal Prism optical preset".to_owned());
+        }
+        "glass-smoked" => {
+            cfg.select_glass_style(GlassStyle::SmokedGlass);
+            act.config_changed = true;
+            act.status_message = Some("Applied Smoked Glass optical preset".to_owned());
+        }
+        "theme-obsidian" => {
+            cfg.theme = BarTheme::ObsidianGlass;
+            act.config_changed = true;
+            act.theme_changed = true;
+            act.status_message = Some("Theme set to Obsidian Glass".to_owned());
+        }
+        "theme-midnight" => {
+            cfg.theme = BarTheme::MidnightFrost;
+            act.config_changed = true;
+            act.theme_changed = true;
+            act.status_message = Some("Theme set to Midnight Frost".to_owned());
+        }
+        "theme-emerald" => {
+            cfg.theme = BarTheme::EmeraldCarbon;
+            act.config_changed = true;
+            act.theme_changed = true;
+            act.status_message = Some("Theme set to Emerald Carbon".to_owned());
+        }
+        "theme-daylight" => {
+            cfg.theme = BarTheme::DaylightGlass;
+            act.config_changed = true;
+            act.theme_changed = true;
+            act.status_message = Some("Theme set to Daylight Glass".to_owned());
+        }
+        "edge-bottom" => {
+            cfg.position = BarPosition::Bottom;
+            act.config_changed = true;
+            act.reposition = true;
+            act.sync_shell = true;
+            act.status_message = Some("Anchored taskbar to Bottom edge".to_owned());
+        }
+        "edge-top" => {
+            cfg.position = BarPosition::Top;
+            act.config_changed = true;
+            act.reposition = true;
+            act.sync_shell = true;
+            act.status_message = Some("Anchored taskbar to Top edge".to_owned());
+        }
+        "slider-height" => {
+            cfg.bar_height = (42.0 + t * 22.0).round();
+            act.config_changed = true;
+            act.reposition = true;
+            act.sync_shell = true;
+        }
+        "slider-radius" => {
+            cfg.corner_radius = (6.0 + t * 20.0).round();
+            act.config_changed = true;
+        }
+        "slider-margin" => {
+            cfg.margin = (t * 20.0).round();
+            act.config_changed = true;
+            act.reposition = true;
+            act.sync_shell = true;
+        }
+        "slider-frost" => {
+            cfg.glass_frost = (t * 100.0).round() / 100.0;
+            act.config_changed = true;
+        }
+        "slider-refraction" => {
+            cfg.glass_refraction = (t * 100.0).round() / 100.0;
+            act.config_changed = true;
+        }
+        "toggle-hide-native" => {
+            cfg.hide_native_taskbar = !cfg.hide_native_taskbar;
+            act.config_changed = true;
+            act.sync_shell = true;
+            act.status_message = Some(if cfg.hide_native_taskbar {
+                "Native Windows taskbar hidden (in-memory)".to_owned()
+            } else {
+                "Native Windows taskbar restored".to_owned()
+            });
+        }
+        "toggle-work-area" => {
+            cfg.reserve_work_area = !cfg.reserve_work_area;
+            act.config_changed = true;
+            act.sync_shell = true;
+        }
+        "toggle-pinned" => {
+            cfg.show_pinned_apps = !cfg.show_pinned_apps;
+            act.config_changed = true;
+        }
+        "toggle-metrics" => {
+            cfg.show_system_metrics = !cfg.show_system_metrics;
+            act.config_changed = true;
+        }
+        "toggle-auto-hide" => {
+            cfg.auto_hide = !cfg.auto_hide;
+            act.config_changed = true;
+            act.sync_shell = true;
+            act.status_message = Some(if cfg.auto_hide {
+                "Auto-hide enabled — move pointer to edge to pop out".to_owned()
+            } else {
+                "Auto-hide disabled".to_owned()
+            });
+        }
+        "toggle-screenshots" => {
+            cfg.hide_in_screenshots = !cfg.hide_in_screenshots;
+            act.config_changed = true;
+            act.screenshots_changed = true;
+        }
+        "toggle-shortcuts" => {
+            cfg.enable_win_number_shortcuts = !cfg.enable_win_number_shortcuts;
+            act.config_changed = true;
+            act.hotkeys_changed = true;
+        }
+        "btn-reset-order" => {
+            act.reset_order = true;
+            act.status_message = Some("Reset custom taskbar icon order".to_owned());
+        }
+        "btn-reset-defaults" => {
+            *cfg = ReplacementTaskbarConfig::default();
+            act.config_changed = true;
+            act.reposition = true;
+            act.sync_shell = true;
+            act.screenshots_changed = true;
+            act.hotkeys_changed = true;
+            act.theme_changed = true;
+            act.status_message = Some("Restored all settings to defaults".to_owned());
+        }
+        "btn-close-studio" => {
+            act.close_studio = true;
+        }
+        "btn-restore-quit" => {
+            act.restore_and_quit = true;
+        }
+        _ => {}
+    }
+
+    act
+}
+
+#[derive(Clone, Copy)]
+struct StudioPalette {
+    bg: RgbaColor,
+    sidebar_bg: RgbaColor,
+    card_bg: RgbaColor,
+    chip_bg: RgbaColor,
+    chip_hover: RgbaColor,
+    border: RgbaColor,
+    text: RgbaColor,
+    text_muted: RgbaColor,
+    accent: RgbaColor,
+    accent_soft: RgbaColor,
+    danger_bg: RgbaColor,
+    danger_text: RgbaColor,
+    ok_bg: RgbaColor,
+    ok_text: RgbaColor,
+}
+
+fn studio_palette(theme: BarTheme) -> StudioPalette {
+    if theme == BarTheme::DaylightGlass {
+        StudioPalette {
+            bg: RgbaColor::rgb(245, 247, 251),
+            sidebar_bg: RgbaColor::rgb(236, 240, 247),
+            card_bg: RgbaColor::rgb(255, 255, 255),
+            chip_bg: RgbaColor::rgb(233, 238, 246),
+            chip_hover: RgbaColor::rgb(222, 229, 241),
+            border: RgbaColor::new(15, 23, 42, 32),
+            text: RgbaColor::rgb(15, 23, 42),
+            text_muted: RgbaColor::rgb(82, 96, 118),
+            accent: RgbaColor::rgb(2, 132, 199),
+            accent_soft: RgbaColor::new(2, 132, 199, 32),
+            danger_bg: RgbaColor::new(220, 38, 38, 26),
+            danger_text: RgbaColor::rgb(185, 28, 28),
+            ok_bg: RgbaColor::new(16, 185, 129, 28),
+            ok_text: RgbaColor::rgb(4, 120, 87),
+        }
+    } else {
+        StudioPalette {
+            bg: RgbaColor::rgb(16, 19, 27),
+            sidebar_bg: RgbaColor::rgb(12, 15, 22),
+            card_bg: RgbaColor::rgb(23, 27, 38),
+            chip_bg: RgbaColor::rgb(33, 39, 54),
+            chip_hover: RgbaColor::rgb(44, 52, 72),
+            border: RgbaColor::new(255, 255, 255, 28),
+            text: RgbaColor::rgb(241, 245, 249),
+            text_muted: RgbaColor::rgb(148, 163, 184),
+            accent: RgbaColor::rgb(56, 189, 248),
+            accent_soft: RgbaColor::new(56, 189, 248, 36),
+            danger_bg: RgbaColor::new(239, 68, 68, 34),
+            danger_text: RgbaColor::rgb(252, 165, 165),
+            ok_bg: RgbaColor::new(16, 185, 129, 30),
+            ok_text: RgbaColor::rgb(110, 231, 183),
+        }
+    }
+}
+
+fn section_card(p: StudioPalette, title: &str, rows: Vec<UiNode>) -> UiNode {
+    let mut card = UiNode::col()
+        .pad(Insets::xy(14.0, 10.0))
+        .gap(8.0)
+        .radius(12.0)
+        .fill(p.card_bg)
+        .border(0.75, p.border)
+        .align_items(Align::Stretch)
+        .child(UiNode::label(
+            title,
+            TextStyle::new(10.0, 700, p.text_muted),
+        ));
+    for (idx, row) in rows.into_iter().enumerate() {
+        if idx > 0 {
+            card = card.child(UiNode::row().h(1.0).fill(p.border.with_alpha(0.55)));
+        }
+        card = card.child(row);
+    }
+    card
+}
+
+fn setting_row(p: StudioPalette, title: &str, subtitle: &str, control: UiNode) -> UiNode {
+    UiNode::row()
+        .h(40.0)
+        .justify(Align::SpaceBetween)
+        .align_items(Align::Center)
+        .child(
+            UiNode::col()
+                .gap(2.0)
+                .align_items(Align::Start)
+                .child(UiNode::label(title, TextStyle::new(12.0, 600, p.text)))
+                .child(UiNode::label(
+                    subtitle,
+                    TextStyle::new(10.0, 400, p.text_muted),
+                )),
+        )
+        .child(control)
+}
+
+fn segmented_control(
+    p: StudioPalette,
+    hovered_id: Option<&str>,
+    options: &[(&str, &str, bool)],
+) -> UiNode {
+    let mut group = UiNode::row()
+        .gap(4.0)
+        .pad(Insets::all(3.0))
+        .radius(9.0)
+        .fill(p.chip_bg)
+        .border(0.6, p.border)
+        .align_items(Align::Center);
+
+    for &(id, label, selected) in options {
+        let bg = if selected {
+            p.accent_soft
+        } else if hovered_id == Some(id) {
+            p.chip_hover
+        } else {
+            RgbaColor::new(0, 0, 0, 0)
+        };
+        let fg = if selected { p.text } else { p.text_muted };
+        let mut pill = UiNode::row()
+            .hit_id(id)
+            .h(24.0)
+            .pad(Insets::xy(10.0, 0.0))
+            .radius(6.5)
+            .align_items(Align::Center)
+            .fill(bg)
+            .child(UiNode::label(label, TextStyle::new(10.5, 600, fg)));
+        if selected {
+            pill = pill.border(0.75, p.accent.with_alpha(0.75));
+        }
+        group = group.child(pill);
+    }
+    group
+}
+
+fn toggle_switch(p: StudioPalette, id: &str, on: bool) -> UiNode {
+    let track_bg = if on { p.accent } else { p.chip_bg };
+    let knob = UiNode::row()
+        .size(16.0, 16.0)
+        .radius(8.0)
+        .fill(RgbaColor::rgb(255, 255, 255));
+    UiNode::row()
+        .hit_id(id)
+        .size(38.0, 22.0)
+        .pad(Insets::all(3.0))
+        .radius(11.0)
+        .fill(track_bg)
+        .border(0.6, p.border)
+        .justify(if on { Align::End } else { Align::Start })
+        .align_items(Align::Center)
+        .child(knob)
+}
+
+fn slider_control(p: StudioPalette, id: &str, fraction: f32, readout: String) -> UiNode {
+    let track_w = 160.0_f32;
+    let filled_w = (fraction.clamp(0.0, 1.0) * track_w).clamp(12.0, track_w);
+    let track = UiNode::row()
+        .hit_id(id)
+        .size(track_w, 22.0)
+        .align_items(Align::Center)
+        .child(
+            UiNode::row()
+                .size(track_w, 6.0)
+                .radius(3.0)
+                .fill(p.chip_bg)
+                .align_items(Align::Center)
+                .child(
+                    UiNode::row()
+                        .size(filled_w, 6.0)
+                        .radius(3.0)
+                        .fill(p.accent)
+                        .justify(Align::End)
+                        .align_items(Align::Center)
+                        .child(
+                            UiNode::row()
+                                .size(12.0, 12.0)
+                                .radius(6.0)
+                                .fill(RgbaColor::rgb(255, 255, 255))
+                                .border(0.75, p.accent),
+                        ),
+                ),
+        );
+
+    UiNode::row()
+        .gap(10.0)
+        .align_items(Align::Center)
+        .child(track)
+        .child(
+            UiNode::row()
+                .w(48.0)
+                .justify(Align::End)
+                .child(UiNode::label(
+                    readout,
+                    TextStyle::new(11.0, 600, p.text).tabular(),
+                )),
+        )
+}
+
+fn action_button(
+    p: StudioPalette,
+    id: &str,
+    label: &str,
+    hovered_id: Option<&str>,
+    danger: bool,
+) -> UiNode {
+    let bg = if danger {
+        if hovered_id == Some(id) {
+            p.danger_bg.with_alpha(0.32)
+        } else {
+            p.danger_bg
+        }
+    } else if hovered_id == Some(id) {
+        p.chip_hover
+    } else {
+        p.chip_bg
+    };
+    let fg = if danger { p.danger_text } else { p.text };
+    UiNode::row()
+        .hit_id(id)
+        .h(30.0)
+        .pad(Insets::xy(12.0, 0.0))
+        .radius(8.0)
+        .justify(Align::Center)
+        .align_items(Align::Center)
+        .fill(bg)
+        .border(0.7, if danger { p.danger_text.with_alpha(0.4) } else { p.border })
+        .child(UiNode::label(label, TextStyle::new(11.0, 600, fg)))
+}
+
+fn nav_item(
+    p: StudioPalette,
+    tab: StudioTab,
+    label: &str,
+    active: StudioTab,
+    hovered_id: Option<&str>,
+) -> UiNode {
+    let id = tab.hit_id();
+    let selected = tab == active;
+    let bg = if selected {
+        p.accent_soft
+    } else if hovered_id == Some(id) {
+        p.chip_bg
+    } else {
+        RgbaColor::new(0, 0, 0, 0)
+    };
+    let indicator = UiNode::row()
+        .size(3.0, 14.0)
+        .radius(1.5)
+        .fill(if selected {
+            p.accent
+        } else {
+            RgbaColor::new(0, 0, 0, 0)
+        });
+
+    UiNode::row()
+        .hit_id(id)
+        .h(32.0)
+        .pad(Insets::xy(8.0, 0.0))
+        .gap(8.0)
+        .radius(8.0)
+        .align_items(Align::Center)
+        .fill(bg)
+        .child(indicator)
+        .child(UiNode::label(
+            label,
+            TextStyle::new(11.5, if selected { 650 } else { 500 }, if selected { p.text } else { p.text_muted }),
+        ))
+}
+
+fn build_live_preview_stage(cfg: &ReplacementTaskbarConfig, p: StudioPalette) -> UiNode {
+    let pal = cfg.theme.palette();
+    let glass = glass_for_config(cfg, pal);
+    let stage_bg = if pal.dark {
+        RgbaColor::rgb(26, 40, 68)
+    } else {
+        RgbaColor::rgb(196, 224, 249)
+    };
+    let bar_h = cfg.bar_height.clamp(42.0, 56.0);
+    let r = cfg.effective_radius().min(20.0);
+
+    let sample_icons = UiNode::row()
+        .gap(8.0)
+        .align_items(Align::Center)
+        .child(UiNode::row().size(22.0, 22.0).radius(6.0).fill(RgbaColor::rgb(59, 130, 246)))
+        .child(UiNode::row().size(22.0, 22.0).radius(6.0).fill(RgbaColor::rgb(16, 185, 129)))
+        .child(UiNode::row().size(22.0, 22.0).radius(6.0).fill(RgbaColor::rgb(139, 92, 246)))
+        .child(UiNode::row().size(22.0, 22.0).radius(6.0).fill(RgbaColor::rgb(245, 158, 11)));
+
+    let preview_pill = UiNode::row()
+        .h(bar_h)
+        .pad(Insets::xy(14.0, 0.0))
+        .gap(12.0)
+        .radius(r)
+        .glass(glass)
+        .align_items(Align::Center)
+        .child(UiNode::label("Kanso", TextStyle::new(11.0, 650, pal.text)))
+        .child(sample_icons)
+        .child(UiNode::label(
+            "12:00",
+            TextStyle::new(11.0, 650, pal.text).tabular(),
+        ));
+
+    UiNode::col()
+        .h(96.0)
+        .pad(Insets::xy(16.0, 12.0))
+        .radius(12.0)
+        .fill(stage_bg)
+        .border(0.75, p.border)
+        .justify(Align::Center)
+        .align_items(Align::Center)
+        .child(preview_pill)
+}
+
+fn build_tab_body(
+    tab: StudioTab,
+    cfg: &ReplacementTaskbarConfig,
+    p: StudioPalette,
+    hovered_id: Option<&str>,
+    monitor_info: &str,
+) -> Vec<UiNode> {
+    match tab {
+        StudioTab::Appearance => vec![
+            build_live_preview_stage(cfg, p),
+            section_card(
+                p,
+                "LAYOUT & OPTICAL MATERIAL",
+                vec![
+                    setting_row(
+                        p,
+                        "Taskbar Layout",
+                        "Floating split islands, unified dock, or edge-to-edge bar",
+                        segmented_control(
+                            p,
+                            hovered_id,
+                            &[
+                                ("layout-split", "Split Islands", cfg.layout == BarLayout::SplitIslands),
+                                ("layout-dock", "Floating Dock", cfg.layout == BarLayout::FloatingDock),
+                                ("layout-full", "Full Bar", cfg.layout == BarLayout::FullBar),
+                            ],
+                        ),
+                    ),
+                    setting_row(
+                        p,
+                        "Glass Material",
+                        "Real-time D3D11 HLSL refraction, frost, and prism presets",
+                        segmented_control(
+                            p,
+                            hovered_id,
+                            &[
+                                ("glass-liquid", "Liquid", cfg.glass_style == GlassStyle::LiquidGlass),
+                                ("glass-frozen", "Frozen", cfg.glass_style == GlassStyle::FrozenGlass),
+                                ("glass-prism", "Prism", cfg.glass_style == GlassStyle::CrystalPrism),
+                                ("glass-smoked", "Smoked", cfg.glass_style == GlassStyle::SmokedGlass),
+                            ],
+                        ),
+                    ),
+                    setting_row(
+                        p,
+                        "Color Theme",
+                        "Dark and Daylight palettes synced across taskbar and Studio",
+                        segmented_control(
+                            p,
+                            hovered_id,
+                            &[
+                                ("theme-obsidian", "Obsidian", cfg.theme == BarTheme::ObsidianGlass),
+                                ("theme-midnight", "Midnight", cfg.theme == BarTheme::MidnightFrost),
+                                ("theme-emerald", "Emerald", cfg.theme == BarTheme::EmeraldCarbon),
+                                ("theme-daylight", "Daylight", cfg.theme == BarTheme::DaylightGlass),
+                            ],
+                        ),
+                    ),
+                    setting_row(
+                        p,
+                        "Screen Edge",
+                        "Anchor replacement taskbar to Bottom or Top edge",
+                        segmented_control(
+                            p,
+                            hovered_id,
+                            &[
+                                ("edge-bottom", "Bottom", cfg.position == BarPosition::Bottom),
+                                ("edge-top", "Top", cfg.position == BarPosition::Top),
+                            ],
+                        ),
+                    ),
+                ],
+            ),
+        ],
+        StudioTab::Dimensions => vec![
+            section_card(
+                p,
+                "GEOMETRY & LIQUID GLASS CALIBRATION",
+                vec![
+                    setting_row(
+                        p,
+                        "Bar Height",
+                        "Logical height of glass islands (42–64 pt)",
+                        slider_control(
+                            p,
+                            "slider-height",
+                            (cfg.bar_height - 42.0) / 22.0,
+                            format!("{:.0} pt", cfg.bar_height),
+                        ),
+                    ),
+                    setting_row(
+                        p,
+                        "Corner Radius",
+                        "Outer rounded-rect curvature (6–26 pt)",
+                        slider_control(
+                            p,
+                            "slider-radius",
+                            (cfg.corner_radius - 6.0) / 20.0,
+                            format!("{:.0} pt", cfg.corner_radius),
+                        ),
+                    ),
+                    setting_row(
+                        p,
+                        "Floating Margin",
+                        "Screen-edge inset for Split Islands & Floating Dock (0–20 pt)",
+                        slider_control(
+                            p,
+                            "slider-margin",
+                            cfg.margin / 20.0,
+                            format!("{:.0} pt", cfg.margin),
+                        ),
+                    ),
+                    setting_row(
+                        p,
+                        "Glass Frost",
+                        "Optical blur diffusion strength behind islands (0–100%)",
+                        slider_control(
+                            p,
+                            "slider-frost",
+                            cfg.glass_frost,
+                            format!("{:.0}%", cfg.glass_frost * 100.0),
+                        ),
+                    ),
+                    setting_row(
+                        p,
+                        "Glass Refraction",
+                        "Snell curved bevel bending & prism dispersion (0–100%)",
+                        slider_control(
+                            p,
+                            "slider-refraction",
+                            cfg.glass_refraction,
+                            format!("{:.0}%", cfg.glass_refraction * 100.0),
+                        ),
+                    ),
+                ],
+            ),
+            section_card(
+                p,
+                "DOCK ARRANGEMENT",
+                vec![setting_row(
+                    p,
+                    "Custom Icon Order",
+                    "Stored locally in %LOCALAPPDATA%\\Kanso\\taskbar_order.txt",
+                    action_button(p, "btn-reset-order", "Reset Icon Order", hovered_id, false),
+                )],
+            ),
+        ],
+        StudioTab::ShellPrivacy => vec![section_card(
+            p,
+            "WINDOWS SHELL INTEGRATION (ZERO REGISTRY)",
+            vec![
+                setting_row(
+                    p,
+                    "Hide Native Windows Taskbar",
+                    "In-memory ShowWindow(SW_HIDE) — restores automatically on exit",
+                    toggle_switch(p, "toggle-hide-native", cfg.hide_native_taskbar),
+                ),
+                setting_row(
+                    p,
+                    "Reserve Screen Work Area",
+                    "Prevents maximized windows from sliding beneath the taskbar",
+                    toggle_switch(p, "toggle-work-area", cfg.reserve_work_area),
+                ),
+                setting_row(
+                    p,
+                    "Auto-Hide Floating Taskbar",
+                    "Springs smoothly off-screen and pops out on edge approach",
+                    toggle_switch(p, "toggle-auto-hide", cfg.auto_hide),
+                ),
+                setting_row(
+                    p,
+                    "Hide Taskbar in Screenshots",
+                    "Sets WDA_EXCLUDEFROMCAPTURE so live glass never loops",
+                    toggle_switch(p, "toggle-screenshots", cfg.hide_in_screenshots),
+                ),
+                setting_row(
+                    p,
+                    "Show Pinned Apps",
+                    "Display Windows pinned shortcuts alongside running windows",
+                    toggle_switch(p, "toggle-pinned", cfg.show_pinned_apps),
+                ),
+                setting_row(
+                    p,
+                    "Show CPU / RAM Telemetry",
+                    "Live hardware usage readout in the right island",
+                    toggle_switch(p, "toggle-metrics", cfg.show_system_metrics),
+                ),
+            ],
+        )],
+        StudioTab::Shortcuts => vec![
+            section_card(
+                p,
+                "GLOBAL KEYBOARD HOOK",
+                vec![setting_row(
+                    p,
+                    "Enable Win + 1..0 Slot Shortcuts",
+                    "In-memory WH_KEYBOARD_LL hook — unhooks cleanly on quit",
+                    toggle_switch(p, "toggle-shortcuts", cfg.enable_win_number_shortcuts),
+                )],
+            ),
+            section_card(
+                p,
+                "SHORTCUT REFERENCE",
+                vec![
+                    setting_row(
+                        p,
+                        "Win + 1 .. Win + 9 / Win + 0",
+                        "Focus, minimize toggle, cycle grouped windows, or launch pinned slot 1–10",
+                        UiNode::row()
+                            .h(22.0)
+                            .pad(Insets::xy(8.0, 0.0))
+                            .radius(6.0)
+                            .fill(p.chip_bg)
+                            .border(0.6, p.border)
+                            .align_items(Align::Center)
+                            .child(UiNode::label(
+                                "Win + 1..0",
+                                TextStyle::new(10.0, 650, p.text).tabular(),
+                            )),
+                    ),
+                    setting_row(
+                        p,
+                        "Win + Shift + 1..0",
+                        "Launch a new window instance for the app in that dock slot",
+                        UiNode::row()
+                            .h(22.0)
+                            .pad(Insets::xy(8.0, 0.0))
+                            .radius(6.0)
+                            .fill(p.chip_bg)
+                            .border(0.6, p.border)
+                            .align_items(Align::Center)
+                            .child(UiNode::label(
+                                "Win + Shift + 1..0",
+                                TextStyle::new(10.0, 650, p.text).tabular(),
+                            )),
+                    ),
+                    setting_row(
+                        p,
+                        "Drag Dock Icons Horizontally",
+                        "Reorder slots smoothly; right-click any icon for Move Left / Move Right / Close",
+                        UiNode::row()
+                            .h(22.0)
+                            .pad(Insets::xy(8.0, 0.0))
+                            .radius(6.0)
+                            .fill(p.chip_bg)
+                            .border(0.6, p.border)
+                            .align_items(Align::Center)
+                            .child(UiNode::label(
+                                "Drag >= 6 pt",
+                                TextStyle::new(10.0, 650, p.text).tabular(),
+                            )),
+                    ),
+                ],
+            ),
+        ],
+        StudioTab::Modules => vec![section_card(
+            p,
+            "KANSO CUSTOMIZATION FRAMEWORK MODULES",
+            vec![
+                setting_row(
+                    p,
+                    "Replacement Taskbar & Dock (kanso-taskbar)",
+                    "Liquid Glass islands, drag-reorder, hover tooltips, auto-hide, Win+1..0",
+                    UiNode::row()
+                        .h(22.0)
+                        .pad(Insets::xy(8.0, 0.0))
+                        .radius(6.0)
+                        .fill(p.ok_bg)
+                        .align_items(Align::Center)
+                        .child(UiNode::label("Active", TextStyle::new(10.0, 650, p.ok_text))),
+                ),
+                setting_row(
+                    p,
+                    "Dynamic Notch / Island (kanso-notch)",
+                    "Top-center morphing island: GSMTC media, local File Shelf, clipboard, gaming HUD",
+                    UiNode::row()
+                        .h(22.0)
+                        .pad(Insets::xy(8.0, 0.0))
+                        .radius(6.0)
+                        .fill(p.chip_bg)
+                        .align_items(Align::Center)
+                        .child(UiNode::label("Planned", TextStyle::new(10.0, 600, p.text_muted))),
+                ),
+                setting_row(
+                    p,
+                    "Global DWM Borders & Tiling (kanso-wm)",
+                    "Zero-injection borders, titlebars, corners, Mica/Acrylic & workspaces across Windows",
+                    UiNode::row()
+                        .h(22.0)
+                        .pad(Insets::xy(8.0, 0.0))
+                        .radius(6.0)
+                        .fill(p.chip_bg)
+                        .align_items(Align::Center)
+                        .child(UiNode::label("Planned", TextStyle::new(10.0, 600, p.text_muted))),
+                ),
+                setting_row(
+                    p,
+                    "Global App Theme Sync (kanso-sync)",
+                    "OKLCH wallpaper palette syncing Terminal, VS Code, Zen/Firefox, and Files App",
+                    UiNode::row()
+                        .h(22.0)
+                        .pad(Insets::xy(8.0, 0.0))
+                        .radius(6.0)
+                        .fill(p.chip_bg)
+                        .align_items(Align::Center)
+                        .child(UiNode::label("Planned", TextStyle::new(10.0, 600, p.text_muted))),
+                ),
+            ],
+        )],
+        StudioTab::Diagnostics => vec![
+            section_card(
+                p,
+                "RUNTIME & SAFETY AUDIT",
+                vec![
+                    setting_row(
+                        p,
+                        "Windows Registry Guard",
+                        "Zero registry writes — all shell mutations are strictly in-memory",
+                        UiNode::row()
+                            .h(22.0)
+                            .pad(Insets::xy(8.0, 0.0))
+                            .radius(6.0)
+                            .fill(p.ok_bg)
+                            .align_items(Align::Center)
+                            .child(UiNode::label(
+                                "Zero Registry",
+                                TextStyle::new(10.0, 650, p.ok_text),
+                            )),
+                    ),
+                    setting_row(
+                        p,
+                        "Primary Display & DPI",
+                        monitor_info,
+                        UiNode::row()
+                            .h(22.0)
+                            .pad(Insets::xy(8.0, 0.0))
+                            .radius(6.0)
+                            .fill(p.chip_bg)
+                            .align_items(Align::Center)
+                            .child(UiNode::label(
+                                "Per-Monitor V2",
+                                TextStyle::new(10.0, 600, p.text_muted),
+                            )),
+                    ),
+                ],
+            ),
+            section_card(
+                p,
+                "RECOVERY & RESET",
+                vec![
+                    setting_row(
+                        p,
+                        "Reset Configuration",
+                        "Restore default layout, glass, theme, dimensions, and privacy toggles",
+                        action_button(p, "btn-reset-defaults", "Reset to Defaults", hovered_id, false),
+                    ),
+                    setting_row(
+                        p,
+                        "Emergency Taskbar Restore",
+                        "Unhook shortcuts, restore Shell_TrayWnd & screen work area, and exit Kanso",
+                        action_button(
+                            p,
+                            "btn-restore-quit",
+                            "Restore Taskbar & Quit",
+                            hovered_id,
+                            true,
+                        ),
+                    ),
+                ],
+            ),
+        ],
+    }
+}
+
+/// Builds the complete declarative `UiNode` tree for the dedicated two-pane **Kanso Studio** window.
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub fn build_studio_tree(
+    tab: StudioTab,
+    cfg: &ReplacementTaskbarConfig,
+    hovered_id: Option<&str>,
+    status_line: &str,
+    monitor_info: &str,
+    width_pt: f32,
+    height_pt: f32,
+) -> UiNode {
+    let p = studio_palette(cfg.theme);
+
+    // 2×2 Kanso brand mark
+    let sq = |a: f32| {
+        UiNode::row()
+            .size(6.0, 6.0)
+            .radius(1.5)
+            .fill(p.accent.with_alpha(a))
+    };
+    let brand_mark = UiNode::col()
+        .size(28.0, 28.0)
+        .radius(8.0)
+        .fill(p.accent_soft)
+        .border(0.75, p.accent.with_alpha(0.5))
+        .justify(Align::Center)
+        .align_items(Align::Center)
+        .gap(2.0)
+        .child(UiNode::row().gap(2.0).child(sq(0.95)).child(sq(0.65)))
+        .child(UiNode::row().gap(2.0).child(sq(0.65)).child(sq(0.95)));
+
+    let sidebar = UiNode::col()
+        .w(216.0)
+        .h(height_pt)
+        .pad(Insets::xy(12.0, 14.0))
+        .gap(12.0)
+        .fill(p.sidebar_bg)
+        .align_items(Align::Stretch)
+        .child(
+            UiNode::row()
+                .gap(10.0)
+                .align_items(Align::Center)
+                .child(brand_mark)
+                .child(
+                    UiNode::col()
+                        .gap(1.0)
+                        .align_items(Align::Start)
+                        .child(UiNode::label("Kanso", TextStyle::new(14.0, 700, p.text)))
+                        .child(UiNode::label(
+                            "Studio · v0.3",
+                            TextStyle::new(10.0, 500, p.text_muted),
+                        )),
+                ),
+        )
+        .child(
+            UiNode::col()
+                .gap(3.0)
+                .align_items(Align::Stretch)
+                .child(
+                    UiNode::row()
+                        .pad(Insets::xy(8.0, 2.0))
+                        .child(UiNode::label("TASKBAR", TextStyle::new(9.5, 700, p.text_muted))),
+                )
+                .child(nav_item(p, StudioTab::Appearance, "Appearance", tab, hovered_id))
+                .child(nav_item(p, StudioTab::Dimensions, "Dimensions", tab, hovered_id))
+                .child(nav_item(p, StudioTab::ShellPrivacy, "Shell & Privacy", tab, hovered_id))
+                .child(nav_item(p, StudioTab::Shortcuts, "Shortcuts", tab, hovered_id)),
+        )
+        .child(
+            UiNode::col()
+                .gap(3.0)
+                .align_items(Align::Stretch)
+                .child(
+                    UiNode::row()
+                        .pad(Insets::xy(8.0, 2.0))
+                        .child(UiNode::label("WORKSPACE", TextStyle::new(9.5, 700, p.text_muted))),
+                )
+                .child(nav_item(p, StudioTab::Modules, "Modules", tab, hovered_id))
+                .child(nav_item(p, StudioTab::Diagnostics, "Diagnostics", tab, hovered_id)),
+        )
+        .child(UiNode::spacer())
+        .child(
+            UiNode::col()
+                .gap(8.0)
+                .align_items(Align::Stretch)
+                .child(
+                    UiNode::row()
+                        .h(24.0)
+                        .pad(Insets::xy(10.0, 0.0))
+                        .radius(7.0)
+                        .fill(p.ok_bg)
+                        .align_items(Align::Center)
+                        .child(UiNode::label(
+                            "Zero Registry · In-Memory",
+                            TextStyle::new(9.5, 650, p.ok_text),
+                        )),
+                )
+                .child(action_button(
+                    p,
+                    "btn-restore-quit",
+                    "Restore Taskbar & Quit",
+                    hovered_id,
+                    true,
+                )),
+        );
+
+    let detail_w = (width_pt - 217.0).max(400.0);
+    let optical_chip = format!("{} · {}", cfg.layout.label(), cfg.glass_style.label());
+
+    let header = UiNode::row()
+        .h(62.0)
+        .pad(Insets::xy(22.0, 0.0))
+        .justify(Align::SpaceBetween)
+        .align_items(Align::Center)
+        .child(
+            UiNode::col()
+                .gap(2.0)
+                .align_items(Align::Start)
+                .child(UiNode::label(tab.title(), TextStyle::new(17.0, 700, p.text)))
+                .child(UiNode::label(
+                    tab.subtitle(),
+                    TextStyle::new(10.5, 400, p.text_muted),
+                )),
+        )
+        .child(
+            UiNode::row()
+                .gap(8.0)
+                .align_items(Align::Center)
+                .child(
+                    UiNode::row()
+                        .h(26.0)
+                        .pad(Insets::xy(10.0, 0.0))
+                        .radius(7.0)
+                        .fill(p.chip_bg)
+                        .border(0.6, p.border)
+                        .align_items(Align::Center)
+                        .child(UiNode::label(
+                            optical_chip,
+                            TextStyle::new(10.0, 600, p.text_muted),
+                        )),
+                )
+                .child(action_button(
+                    p,
+                    "btn-close-studio",
+                    "Close Studio",
+                    hovered_id,
+                    false,
+                )),
+        );
+
+    let body_cards = build_tab_body(tab, cfg, p, hovered_id, monitor_info);
+    let body = UiNode::col()
+        .grow(1.0)
+        .pad(Insets::xy(22.0, 14.0))
+        .gap(12.0)
+        .align_items(Align::Stretch)
+        .children(body_cards);
+
+    let footer = UiNode::row()
+        .h(30.0)
+        .pad(Insets::xy(22.0, 0.0))
+        .align_items(Align::Center)
+        .child(UiNode::label(
+            status_line,
+            TextStyle::new(10.0, 500, p.text_muted),
+        ));
+
+    let detail = UiNode::col()
+        .w(detail_w)
+        .h(height_pt)
+        .fill(p.bg)
+        .align_items(Align::Stretch)
+        .child(header)
+        .child(UiNode::row().h(1.0).fill(p.border))
+        .child(body)
+        .child(UiNode::row().h(1.0).fill(p.border))
+        .child(footer);
+
+    UiNode::row()
+        .size(width_pt, height_pt)
+        .fill(p.bg)
+        .align_items(Align::Stretch)
+        .child(sidebar)
+        .child(UiNode::row().w(1.0).h(height_pt).fill(p.border))
+        .child(detail)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kanso_ui::layout::compute_layout;
+
+    #[test]
+    fn studio_renders_all_tabs_in_dark_and_daylight_themes() {
+        let mut cfg = ReplacementTaskbarConfig::default();
+        for theme in [BarTheme::ObsidianGlass, BarTheme::DaylightGlass] {
+            cfg.theme = theme;
+            for tab in [
+                StudioTab::Appearance,
+                StudioTab::Dimensions,
+                StudioTab::ShellPrivacy,
+                StudioTab::Shortcuts,
+                StudioTab::Modules,
+                StudioTab::Diagnostics,
+            ] {
+                let tree = build_studio_tree(
+                    tab,
+                    &cfg,
+                    None,
+                    "Ready · Zero Registry",
+                    "2560 × 1440 @ 150%",
+                    940.0,
+                    640.0,
+                );
+                let res = compute_layout(&tree, 940.0, 640.0);
+                assert!(res.hit_regions.iter().any(|h| h.id == "btn-close-studio"));
+                assert!(res.hit_regions.iter().any(|h| h.id == "btn-restore-quit"));
+                assert!(res.hit_regions.iter().any(|h| h.id == tab.hit_id()));
+            }
+        }
+    }
+
+    #[test]
+    fn studio_interactions_update_layout_glass_sliders_toggles_and_defaults() {
+        let mut cfg = ReplacementTaskbarConfig::default();
+        let mut tab = StudioTab::Appearance;
+
+        let act = apply_studio_interaction("layout-dock", None, &mut cfg, &mut tab);
+        assert_eq!(cfg.layout, BarLayout::FloatingDock);
+        assert!(act.reposition && act.sync_shell);
+
+        let act = apply_studio_interaction("glass-prism", None, &mut cfg, &mut tab);
+        assert_eq!(cfg.glass_style, GlassStyle::CrystalPrism);
+        assert!(act.config_changed);
+
+        let _ = apply_studio_interaction("slider-height", Some(1.0), &mut cfg, &mut tab);
+        assert!((cfg.bar_height - 64.0).abs() < 0.01);
+
+        let _ = apply_studio_interaction("slider-frost", Some(0.25), &mut cfg, &mut tab);
+        assert!((cfg.glass_frost - 0.25).abs() < 0.01);
+
+        let act = apply_studio_interaction("toggle-auto-hide", None, &mut cfg, &mut tab);
+        assert!(cfg.auto_hide && act.sync_shell);
+
+        let act = apply_studio_interaction("btn-reset-defaults", None, &mut cfg, &mut tab);
+        assert_eq!(cfg, ReplacementTaskbarConfig::default());
+        assert!(act.reposition && act.sync_shell && act.theme_changed);
+    }
+}

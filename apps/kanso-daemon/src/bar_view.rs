@@ -320,6 +320,18 @@ fn build_right_cluster(
             TextStyle::new(9.0, 500, pal.text_muted).centered(),
         ));
 
+    let settings_btn = UiNode::row()
+        .hit_id("btn-open-settings")
+        .size(30.0, 30.0)
+        .radius(8.0)
+        .justify(Align::Center)
+        .align_items(Align::Center)
+        .fill(btn_fill("btn-open-settings"))
+        .child(UiNode::label(
+            "⚙",
+            TextStyle::new(13.0, 600, pal.text.with_alpha(0.85)).centered(),
+        ));
+
     let show_desktop = UiNode::row()
         .hit_id("btn-show-desktop")
         .size(5.0, 22.0)
@@ -335,6 +347,7 @@ fn build_right_cluster(
         .child(divider(pal, 16.0))
         .child(clock_btn)
         .child(divider(pal, 16.0))
+        .child(settings_btn)
         .child(show_desktop)
 }
 
@@ -593,6 +606,7 @@ mod tests {
                 let res = compute_layout(&tree, 1707.0, h);
                 assert!(res.hit_regions.iter().any(|r| r.id == "btn-win-start"));
                 assert!(res.hit_regions.iter().any(|r| r.id == "btn-clock-notify"));
+                assert!(res.hit_regions.iter().any(|r| r.id == "btn-open-settings"));
                 assert!(res.hit_regions.iter().any(|r| r.id == "entry:sample-zen"));
             }
         }

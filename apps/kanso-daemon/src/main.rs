@@ -5,6 +5,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod bar_view;
+mod studio_view;
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -18,51 +19,92 @@ use kanso_taskbar::{
     save_custom_order,
 };
 use kanso_ui::Spring;
-use kanso_ui::layout::compute_layout_with_measure;
+use kanso_ui::layout::{LayoutResult, compute_layout_with_measure};
 use kanso_ui::renderer::D2dOverlayRenderer;
-use kanso_ui::window::{MenuItem, OverlayEvent, OverlayWindow, SingleInstanceGuard};
+use kanso_ui::window::{
+    AppWindow, AppWindowEvent, MenuItem, OverlayEvent, OverlayWindow, SingleInstanceGuard,
+};
 use kanso_win32::{
     DesktopStripCapturer, ICON_EXPORT_SIZE, MonitorGeometry, SystemMetricsSnapshot,
     SystemTelemetrySampler, actions, discover_pinned_shortcuts, enumerate_taskbar_windows,
     extract_file_icon_rgba, extract_window_icon_rgba, hotkeys, init_com_apartment, shell,
 };
+use studio_view::{StudioTab, apply_studio_interaction, build_studio_tree};
 
-// Context menu command IDs
-const CMD_LAYOUT_SPLIT: u32 = 1001;
-const CMD_LAYOUT_DOCK: u32 = 1002;
-const CMD_LAYOUT_FULL: u32 = 1003;
-const CMD_GLASS_LIQUID: u32 = 1011;
-const CMD_GLASS_FROZEN: u32 = 1012;
-const CMD_GLASS_PRISM: u32 = 1013;
-const CMD_GLASS_SMOKED: u32 = 1014;
-const CMD_THEME_OBSIDIAN: u32 = 1021;
-const CMD_THEME_MIDNIGHT: u32 = 1022;
-const CMD_THEME_EMERALD: u32 = 1023;
-const CMD_THEME_DAYLIGHT: u32 = 1024;
-const CMD_POS_TOGGLE: u32 = 1030;
-const CMD_TOGGLE_AUTO_HIDE: u32 = 1031;
-const CMD_TOGGLE_SCREENSHOTS: u32 = 1032;
-const CMD_TOGGLE_NATIVE: u32 = 1033;
-const CMD_TOGGLE_METRICS: u32 = 1034;
-const CMD_RESET_ORDER: u32 = 1035;
-const CMD_TOGGLE_PINNED: u32 = 1036;
-const CMD_TOGGLE_WORK_AREA: u32 = 1037;
-const CMD_TOGGLE_SHORTCUTS: u32 = 1038;
-const CMD_HEIGHT_COMPACT: u32 = 1041;
-const CMD_HEIGHT_STANDARD: u32 = 1042;
-const CMD_HEIGHT_TALL: u32 = 1043;
-const CMD_RADIUS_SHARP: u32 = 1051;
-const CMD_RADIUS_SMOOTH: u32 = 1052;
-const CMD_RADIUS_PILL: u32 = 1053;
-const CMD_RESET_DEFAULTS: u32 = 1090;
-const CMD_RESTORE_QUIT: u32 = 1099;
+// Minimal tray escape menu command IDs (full settings live in Kanso Studio)
+const CMD_TRAY_OPEN_STUDIO: u32 = 1001;
+const CMD_TRAY_RESTORE_QUIT: u32 = 1099;
 
+// Per-icon dock context menu command IDs
 const CMD_ENTRY_FOCUS: u32 = 2001;
 const CMD_ENTRY_MINIMIZE: u32 = 2002;
 const CMD_ENTRY_LAUNCH: u32 = 2003;
 const CMD_ENTRY_CLOSE: u32 = 2004;
 const CMD_ENTRY_MOVE_LEFT: u32 = 2005;
 const CMD_ENTRY_MOVE_RIGHT: u32 = 2006;
+
+/// On-demand **Kanso Studio** window state; dropped completely (`0 MB` idle RAM) when closed.
+struct StudioHost {
+    window: AppWindow,
+    renderer: D2dOverlayRenderer,
+    active_tab: StudioTab,
+    hovered_id: Option<String>,
+    dragging_slider: Option<(String, kanso_ui::Rect)>,
+    status_line: String,
+    width_pt: f32,
+    height_pt: f32,
+    scale: f32,
+    last_layout: LayoutResult,
+    dirty: bool,
+}
+
+impl StudioHost {
+    fn open(cfg: &ReplacementTaskbarConfig, monitor: MonitorGeometry) -> Option<Self> {
+        let scale = monitor.scale.max(1.0);
+        let dark = cfg.theme != BarTheme::DaylightGlass;
+        let window = AppWindow::new("Kanso Studio", 940.0, 640.0, scale, dark).ok()?;
+        let (w_px, h_px) = window.client_size_px();
+        let renderer = D2dOverlayRenderer::new(window.hwnd(), w_px, h_px, scale).ok()?;
+        Some(Self {
+            window,
+            renderer,
+            active_tab: StudioTab::Appearance,
+            hovered_id: None,
+            dragging_slider: None,
+            status_line: "Ready · Zero Registry / In-Memory".to_owned(),
+            width_pt: (w_px as f32 / scale).max(640.0),
+            height_pt: (h_px as f32 / scale).max(480.0),
+            scale,
+            last_layout: LayoutResult::default(),
+            dirty: true,
+        })
+    }
+
+    fn render_if_dirty(&mut self, cfg: &ReplacementTaskbarConfig, monitor_info: &str) {
+        if !self.dirty {
+            return;
+        }
+        let tree = build_studio_tree(
+            self.active_tab,
+            cfg,
+            self.hovered_id.as_deref(),
+            &self.status_line,
+            monitor_info,
+            self.width_pt,
+            self.height_pt,
+        );
+        self.last_layout = compute_layout_with_measure(
+            &tree,
+            self.width_pt,
+            self.height_pt,
+            |s, st| self.renderer.measure_text(s, st),
+        );
+        let _ = self
+            .renderer
+            .render(&self.last_layout.commands, self.width_pt, self.height_pt);
+        self.dirty = false;
+    }
+}
 
 struct BackdropFrame {
     generation: u64,
@@ -397,173 +439,16 @@ fn spawn_auto_hide_monitor(
         });
 }
 
-fn build_bar_context_menu(cfg: &ReplacementTaskbarConfig) -> Vec<MenuItem> {
+fn build_tray_context_menu() -> Vec<MenuItem> {
     vec![
-        MenuItem::Submenu {
-            label: "Taskbar Layout".to_owned(),
-            items: vec![
-                MenuItem::Action {
-                    id: CMD_LAYOUT_SPLIT,
-                    label: "Split Islands".to_owned(),
-                    checked: cfg.layout == BarLayout::SplitIslands,
-                },
-                MenuItem::Action {
-                    id: CMD_LAYOUT_DOCK,
-                    label: "Floating Dock".to_owned(),
-                    checked: cfg.layout == BarLayout::FloatingDock,
-                },
-                MenuItem::Action {
-                    id: CMD_LAYOUT_FULL,
-                    label: "Full Bar".to_owned(),
-                    checked: cfg.layout == BarLayout::FullBar,
-                },
-            ],
-        },
-        MenuItem::Submenu {
-            label: "Glass Material".to_owned(),
-            items: vec![
-                MenuItem::Action {
-                    id: CMD_GLASS_LIQUID,
-                    label: "Liquid Glass".to_owned(),
-                    checked: cfg.glass_style == GlassStyle::LiquidGlass,
-                },
-                MenuItem::Action {
-                    id: CMD_GLASS_FROZEN,
-                    label: "Frozen Glass".to_owned(),
-                    checked: cfg.glass_style == GlassStyle::FrozenGlass,
-                },
-                MenuItem::Action {
-                    id: CMD_GLASS_PRISM,
-                    label: "Crystal Prism".to_owned(),
-                    checked: cfg.glass_style == GlassStyle::CrystalPrism,
-                },
-                MenuItem::Action {
-                    id: CMD_GLASS_SMOKED,
-                    label: "Smoked Glass".to_owned(),
-                    checked: cfg.glass_style == GlassStyle::SmokedGlass,
-                },
-            ],
-        },
-        MenuItem::Submenu {
-            label: "Theme".to_owned(),
-            items: vec![
-                MenuItem::Action {
-                    id: CMD_THEME_OBSIDIAN,
-                    label: "Obsidian Glass".to_owned(),
-                    checked: cfg.theme == BarTheme::ObsidianGlass,
-                },
-                MenuItem::Action {
-                    id: CMD_THEME_MIDNIGHT,
-                    label: "Midnight Frost".to_owned(),
-                    checked: cfg.theme == BarTheme::MidnightFrost,
-                },
-                MenuItem::Action {
-                    id: CMD_THEME_EMERALD,
-                    label: "Emerald Carbon".to_owned(),
-                    checked: cfg.theme == BarTheme::EmeraldCarbon,
-                },
-                MenuItem::Action {
-                    id: CMD_THEME_DAYLIGHT,
-                    label: "Daylight Glass".to_owned(),
-                    checked: cfg.theme == BarTheme::DaylightGlass,
-                },
-            ],
-        },
-        MenuItem::Submenu {
-            label: "Dimensions".to_owned(),
-            items: vec![
-                MenuItem::Action {
-                    id: CMD_HEIGHT_COMPACT,
-                    label: "Height: Compact (44 pt)".to_owned(),
-                    checked: (cfg.bar_height - 44.0).abs() < 2.0,
-                },
-                MenuItem::Action {
-                    id: CMD_HEIGHT_STANDARD,
-                    label: "Height: Standard (50 pt)".to_owned(),
-                    checked: (cfg.bar_height - 50.0).abs() < 2.0,
-                },
-                MenuItem::Action {
-                    id: CMD_HEIGHT_TALL,
-                    label: "Height: Tall (58 pt)".to_owned(),
-                    checked: (cfg.bar_height - 58.0).abs() < 2.0,
-                },
-                MenuItem::Separator,
-                MenuItem::Action {
-                    id: CMD_RADIUS_SHARP,
-                    label: "Corners: Sharp (8 pt)".to_owned(),
-                    checked: (cfg.corner_radius - 8.0).abs() < 2.0,
-                },
-                MenuItem::Action {
-                    id: CMD_RADIUS_SMOOTH,
-                    label: "Corners: Smooth (17 pt)".to_owned(),
-                    checked: (cfg.corner_radius - 17.0).abs() < 2.0,
-                },
-                MenuItem::Action {
-                    id: CMD_RADIUS_PILL,
-                    label: "Corners: Pill (24 pt)".to_owned(),
-                    checked: (cfg.corner_radius - 24.0).abs() < 2.0,
-                },
-            ],
-        },
-        MenuItem::Separator,
         MenuItem::Action {
-            id: CMD_POS_TOGGLE,
-            label: if cfg.position == BarPosition::Bottom {
-                "Move Bar to Top".to_owned()
-            } else {
-                "Move Bar to Bottom".to_owned()
-            },
-            checked: false,
-        },
-        MenuItem::Action {
-            id: CMD_TOGGLE_AUTO_HIDE,
-            label: "Auto-Hide Taskbar".to_owned(),
-            checked: cfg.auto_hide,
-        },
-        MenuItem::Action {
-            id: CMD_TOGGLE_SCREENSHOTS,
-            label: "Hide in Screenshots".to_owned(),
-            checked: cfg.hide_in_screenshots,
-        },
-        MenuItem::Action {
-            id: CMD_TOGGLE_PINNED,
-            label: "Show Pinned Apps".to_owned(),
-            checked: cfg.show_pinned_apps,
-        },
-        MenuItem::Action {
-            id: CMD_TOGGLE_METRICS,
-            label: "Show CPU / RAM Telemetry".to_owned(),
-            checked: cfg.show_system_metrics,
-        },
-        MenuItem::Action {
-            id: CMD_TOGGLE_SHORTCUTS,
-            label: "Enable Win + 1..0 Shortcuts".to_owned(),
-            checked: cfg.enable_win_number_shortcuts,
-        },
-        MenuItem::Action {
-            id: CMD_TOGGLE_WORK_AREA,
-            label: "Reserve Screen Work Area".to_owned(),
-            checked: cfg.reserve_work_area,
-        },
-        MenuItem::Action {
-            id: CMD_TOGGLE_NATIVE,
-            label: "Hide Native Windows Taskbar".to_owned(),
-            checked: cfg.hide_native_taskbar,
-        },
-        MenuItem::Separator,
-        MenuItem::Action {
-            id: CMD_RESET_ORDER,
-            label: "Reset Icon Order".to_owned(),
-            checked: false,
-        },
-        MenuItem::Action {
-            id: CMD_RESET_DEFAULTS,
-            label: "Reset Settings to Defaults".to_owned(),
+            id: CMD_TRAY_OPEN_STUDIO,
+            label: "Open Kanso Studio...".to_owned(),
             checked: false,
         },
         MenuItem::Separator,
         MenuItem::Action {
-            id: CMD_RESTORE_QUIT,
+            id: CMD_TRAY_RESTORE_QUIT,
             label: "Restore Windows Taskbar & Quit".to_owned(),
             checked: false,
         },
@@ -683,6 +568,7 @@ fn main() {
     shell::install_emergency_restore_hooks();
 
     let mut cfg = parse_initial_config();
+    let open_studio_now = std::env::args().any(|a| a == "--settings");
     let monitor = shell::primary_monitor_geometry();
 
     let shared_config = Arc::new(Mutex::new(cfg.clone()));
@@ -804,6 +690,17 @@ fn main() {
     let mut uploaded_backdrop_gen = 0u64;
     let mut dirty = true;
     let mut animating = reveal_spring.is_animating();
+    let mut studio: Option<StudioHost> = if open_studio_now {
+        StudioHost::open(&cfg, monitor)
+    } else {
+        None
+    };
+    let mut monitor_info = format!(
+        "{} × {} @ {:.0}%",
+        monitor.width_px,
+        monitor.height_px,
+        monitor.scale * 100.0
+    );
     let mut last_layout = compute_layout_with_measure(
         &bar_view::build_taskbar_tree(&cfg, &entries, &telemetry, None, None, true, canvas_w_pt, canvas_h_pt),
         canvas_w_pt,
@@ -814,7 +711,8 @@ fn main() {
     'main_loop: loop {
         // Block in the OS kernel at 0% idle CPU when settled; wake immediately on any input,
         // shell event, or worker `WM_KANSO_WAKE`. Use 6 ms pacing only while spring-animating.
-        let events = if dirty {
+        let studio_dirty = studio.as_ref().is_some_and(|s| s.dirty);
+        let events = if dirty || studio_dirty {
             window.poll_events()
         } else {
             window.wait_for_events(if animating { Some(6) } else { None })
@@ -891,6 +789,11 @@ fn main() {
                         &mut canvas_w_pt,
                         &mut canvas_h_pt,
                     );
+                    let m = shell::primary_monitor_geometry();
+                    monitor_info = format!("{} × {} @ {:.0}%", m.width_px, m.height_px, m.scale * 100.0);
+                    if let Some(ref mut st) = studio {
+                        st.dirty = true;
+                    }
                     sync_shell_visibility_and_work_area(&cfg);
                     dirty = true;
                 }
@@ -971,6 +874,13 @@ fn main() {
                             "btn-win-taskview" => actions::open_task_view(),
                             "btn-quick-settings" => actions::open_quick_settings(),
                             "btn-clock-notify" => actions::open_notifications(),
+                            "btn-open-settings" => {
+                                if let Some(ref st) = studio {
+                                    st.window.focus();
+                                } else {
+                                    studio = StudioHost::open(&cfg, shell::primary_monitor_geometry());
+                                }
+                            }
                             "btn-show-desktop" => actions::show_desktop(),
                             _ => {}
                         }
@@ -982,7 +892,7 @@ fn main() {
                     screen_x,
                     screen_y,
                 } => {
-                    hold_open_count.fetch_add(1, Ordering::AcqRel);
+                    // Right-clicking a dock icon opens its per-app menu; settings live exclusively in Kanso Studio.
                     let picked_entry = last_layout
                         .hit_test(x_pt, y_pt)
                         .and_then(|h| h.id.strip_prefix("entry:"))
@@ -990,6 +900,7 @@ fn main() {
                         .map(|(idx, e)| (idx, e.clone()));
 
                     if let Some((idx, entry)) = picked_entry {
+                        hold_open_count.fetch_add(1, Ordering::AcqRel);
                         let menu = build_entry_context_menu(&entry, idx, entries.len().min(15));
                         let picked = window.show_popup_menu(&menu, screen_x, screen_y);
                         hold_open_count.fetch_sub(1, Ordering::AcqRel);
@@ -1043,60 +954,167 @@ fn main() {
                             }
                             _ => {}
                         }
-                    } else {
-                        let menu = build_bar_context_menu(&cfg);
-                        let picked = window.show_popup_menu(&menu, screen_x, screen_y);
-                        hold_open_count.fetch_sub(1, Ordering::AcqRel);
-                        if handle_bar_menu_command(
-                            picked,
-                            &mut cfg,
-                            &window,
-                            &mut renderer,
-                            &shared_config,
-                            &shared_order,
-                            &shared_backdrop,
-                            &backdrop_gen,
-                            &hotkeys_enabled,
-                            &auto_hide_revealed,
-                            &mut bar_visible,
-                            &mut canvas_w_pt,
-                            &mut canvas_h_pt,
-                        ) {
-                            break 'main_loop;
-                        }
-                        dirty = true;
                     }
                 }
                 OverlayEvent::TrayRightClick { screen_x, screen_y } => {
-                    let menu = build_bar_context_menu(&cfg);
-                    let picked = window.show_popup_menu(&menu, screen_x, screen_y);
-                    if handle_bar_menu_command(
-                        picked,
-                        &mut cfg,
-                        &window,
-                        &mut renderer,
-                        &shared_config,
-                        &shared_order,
-                        &shared_backdrop,
-                        &backdrop_gen,
-                        &hotkeys_enabled,
-                        &auto_hide_revealed,
-                        &mut bar_visible,
-                        &mut canvas_w_pt,
-                        &mut canvas_h_pt,
-                    ) {
-                        break 'main_loop;
+                    let menu = build_tray_context_menu();
+                    match window.show_popup_menu(&menu, screen_x, screen_y) {
+                        Some(CMD_TRAY_OPEN_STUDIO) => {
+                            if let Some(ref st) = studio {
+                                st.window.focus();
+                            } else {
+                                studio = StudioHost::open(&cfg, shell::primary_monitor_geometry());
+                            }
+                        }
+                        Some(CMD_TRAY_RESTORE_QUIT) => break 'main_loop,
+                        _ => {}
                     }
-                    dirty = true;
                 }
                 OverlayEvent::TrayLeftClick => {
-                    // Reveal bar smoothly when tray icon is clicked.
-                    bar_visible = true;
-                    reveal_spring.set_target(1.0);
-                    auto_hide_revealed.store(true, Ordering::Release);
-                    dirty = true;
+                    if let Some(ref st) = studio {
+                        st.window.focus();
+                    } else {
+                        studio = StudioHost::open(&cfg, shell::primary_monitor_geometry());
+                    }
                 }
             }
+        }
+
+        // Process dedicated Kanso Studio window events (and drop Studio to 0 MB when closed).
+        let mut close_studio_now = false;
+        let mut quit_from_studio = false;
+        if let Some(ref mut st) = studio {
+            let studio_events = st.window.take_events();
+            for sev in studio_events {
+                match sev {
+                    AppWindowEvent::CloseRequested => {
+                        close_studio_now = true;
+                    }
+                    AppWindowEvent::Resized { width_px, height_px } => {
+                        st.width_pt = (width_px as f32 / st.scale).max(640.0);
+                        st.height_pt = (height_px as f32 / st.scale).max(480.0);
+                        let _ = st.renderer.resize(width_px, height_px, st.scale);
+                        st.dirty = true;
+                    }
+                    AppWindowEvent::MouseLeave => {
+                        if st.hovered_id.take().is_some() {
+                            st.dirty = true;
+                        }
+                    }
+                    AppWindowEvent::CaptureLost => {
+                        st.dragging_slider = None;
+                    }
+                    AppWindowEvent::MouseMove { x_pt, y_pt } => {
+                        if let Some((ref slider_id, rect)) = st.dragging_slider.clone() {
+                            let frac = ((x_pt - rect.x) / rect.w.max(1.0)).clamp(0.0, 1.0);
+                            let act = apply_studio_interaction(
+                                slider_id,
+                                Some(frac),
+                                &mut cfg,
+                                &mut st.active_tab,
+                            );
+                            apply_studio_side_effects(
+                                &act,
+                                &cfg,
+                                &window,
+                                &mut renderer,
+                                &shared_config,
+                                &shared_order,
+                                &shared_backdrop,
+                                &backdrop_gen,
+                                &hotkeys_enabled,
+                                &auto_hide_revealed,
+                                &mut bar_visible,
+                                &mut canvas_w_pt,
+                                &mut canvas_h_pt,
+                                st,
+                                &mut dirty,
+                                &mut close_studio_now,
+                                &mut quit_from_studio,
+                            );
+                        } else {
+                            let next_hover = st.last_layout.hit_test(x_pt, y_pt).map(|h| h.id.clone());
+                            if next_hover != st.hovered_id {
+                                st.hovered_id = next_hover;
+                                st.dirty = true;
+                            }
+                        }
+                    }
+                    AppWindowEvent::LeftDown { x_pt, y_pt } => {
+                        if let Some(hit) = st.last_layout.hit_test(x_pt, y_pt).cloned()
+                            && hit.id.starts_with("slider-")
+                        {
+                            let frac = ((x_pt - hit.rect.x) / hit.rect.w.max(1.0)).clamp(0.0, 1.0);
+                            st.dragging_slider = Some((hit.id.clone(), hit.rect));
+                            let act = apply_studio_interaction(
+                                &hit.id,
+                                Some(frac),
+                                &mut cfg,
+                                &mut st.active_tab,
+                            );
+                            apply_studio_side_effects(
+                                &act,
+                                &cfg,
+                                &window,
+                                &mut renderer,
+                                &shared_config,
+                                &shared_order,
+                                &shared_backdrop,
+                                &backdrop_gen,
+                                &hotkeys_enabled,
+                                &auto_hide_revealed,
+                                &mut bar_visible,
+                                &mut canvas_w_pt,
+                                &mut canvas_h_pt,
+                                st,
+                                &mut dirty,
+                                &mut close_studio_now,
+                                &mut quit_from_studio,
+                            );
+                        }
+                    }
+                    AppWindowEvent::LeftUp { x_pt, y_pt } => {
+                        if st.dragging_slider.take().is_some() {
+                            st.dirty = true;
+                        } else if let Some(hit) = st.last_layout.hit_test(x_pt, y_pt).cloned() {
+                            let act = apply_studio_interaction(
+                                &hit.id,
+                                None,
+                                &mut cfg,
+                                &mut st.active_tab,
+                            );
+                            apply_studio_side_effects(
+                                &act,
+                                &cfg,
+                                &window,
+                                &mut renderer,
+                                &shared_config,
+                                &shared_order,
+                                &shared_backdrop,
+                                &backdrop_gen,
+                                &hotkeys_enabled,
+                                &auto_hide_revealed,
+                                &mut bar_visible,
+                                &mut canvas_w_pt,
+                                &mut canvas_h_pt,
+                                st,
+                                &mut dirty,
+                                &mut close_studio_now,
+                                &mut quit_from_studio,
+                            );
+                        }
+                    }
+                }
+            }
+            if !close_studio_now && !quit_from_studio {
+                st.render_if_dirty(&cfg, &monitor_info);
+            }
+        }
+        if quit_from_studio {
+            break 'main_loop;
+        }
+        if close_studio_now {
+            studio = None;
         }
 
         reveal_spring.set_target(if bar_visible { 1.0 } else { 0.0 });
@@ -1182,9 +1200,9 @@ fn reposition_overlay_and_recapture(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn handle_bar_menu_command(
-    picked: Option<u32>,
-    cfg: &mut ReplacementTaskbarConfig,
+fn apply_studio_side_effects(
+    act: &studio_view::StudioAction,
+    cfg: &ReplacementTaskbarConfig,
     window: &OverlayWindow,
     renderer: &mut D2dOverlayRenderer,
     shared_config: &Arc<Mutex<ReplacementTaskbarConfig>>,
@@ -1196,121 +1214,57 @@ fn handle_bar_menu_command(
     bar_visible: &mut bool,
     canvas_w_pt: &mut f32,
     canvas_h_pt: &mut f32,
-) -> bool {
-    let Some(cmd) = picked else {
-        return false;
-    };
-    if cmd == CMD_RESTORE_QUIT {
-        return true;
+    studio: &mut StudioHost,
+    bar_dirty: &mut bool,
+    close_studio_now: &mut bool,
+    quit_from_studio: &mut bool,
+) {
+    if let Some(ref msg) = act.status_message {
+        studio.status_line = msg.clone();
     }
-
-    let mut reposition = false;
-    let mut sync_shell = false;
-    match cmd {
-        CMD_LAYOUT_SPLIT => {
-            cfg.layout = BarLayout::SplitIslands;
-            reposition = true;
-            sync_shell = true;
-        }
-        CMD_LAYOUT_DOCK => {
-            cfg.layout = BarLayout::FloatingDock;
-            reposition = true;
-            sync_shell = true;
-        }
-        CMD_LAYOUT_FULL => {
-            cfg.layout = BarLayout::FullBar;
-            reposition = true;
-            sync_shell = true;
-        }
-        CMD_GLASS_LIQUID => cfg.select_glass_style(GlassStyle::LiquidGlass),
-        CMD_GLASS_FROZEN => cfg.select_glass_style(GlassStyle::FrozenGlass),
-        CMD_GLASS_PRISM => cfg.select_glass_style(GlassStyle::CrystalPrism),
-        CMD_GLASS_SMOKED => cfg.select_glass_style(GlassStyle::SmokedGlass),
-        CMD_THEME_OBSIDIAN => cfg.theme = BarTheme::ObsidianGlass,
-        CMD_THEME_MIDNIGHT => cfg.theme = BarTheme::MidnightFrost,
-        CMD_THEME_EMERALD => cfg.theme = BarTheme::EmeraldCarbon,
-        CMD_THEME_DAYLIGHT => cfg.theme = BarTheme::DaylightGlass,
-        CMD_HEIGHT_COMPACT => {
-            cfg.bar_height = 44.0;
-            reposition = true;
-            sync_shell = true;
-        }
-        CMD_HEIGHT_STANDARD => {
-            cfg.bar_height = 50.0;
-            reposition = true;
-            sync_shell = true;
-        }
-        CMD_HEIGHT_TALL => {
-            cfg.bar_height = 58.0;
-            reposition = true;
-            sync_shell = true;
-        }
-        CMD_RADIUS_SHARP => cfg.corner_radius = 8.0,
-        CMD_RADIUS_SMOOTH => cfg.corner_radius = 17.0,
-        CMD_RADIUS_PILL => cfg.corner_radius = 24.0,
-        CMD_POS_TOGGLE => {
-            cfg.position = match cfg.position {
-                BarPosition::Bottom => BarPosition::Top,
-                BarPosition::Top => BarPosition::Bottom,
-            };
-            reposition = true;
-            sync_shell = true;
-        }
-        CMD_TOGGLE_AUTO_HIDE => {
-            cfg.auto_hide = !cfg.auto_hide;
-            if !cfg.auto_hide {
-                *bar_visible = true;
-                auto_hide_revealed.store(true, Ordering::Release);
-            }
-            sync_shell = true;
-        }
-        CMD_TOGGLE_SCREENSHOTS => {
-            cfg.hide_in_screenshots = !cfg.hide_in_screenshots;
-            window.set_exclude_from_capture(cfg.hide_in_screenshots);
-        }
-        CMD_TOGGLE_PINNED => {
-            cfg.show_pinned_apps = !cfg.show_pinned_apps;
-        }
-        CMD_TOGGLE_METRICS => {
-            cfg.show_system_metrics = !cfg.show_system_metrics;
-        }
-        CMD_TOGGLE_SHORTCUTS => {
-            cfg.enable_win_number_shortcuts = !cfg.enable_win_number_shortcuts;
-            hotkeys_enabled.store(cfg.enable_win_number_shortcuts, Ordering::Release);
-        }
-        CMD_TOGGLE_WORK_AREA => {
-            cfg.reserve_work_area = !cfg.reserve_work_area;
-            sync_shell = true;
-        }
-        CMD_TOGGLE_NATIVE => {
-            cfg.hide_native_taskbar = !cfg.hide_native_taskbar;
-            sync_shell = true;
-        }
-        CMD_RESET_ORDER => {
-            if let Ok(mut order) = shared_order.lock() {
-                order.clear();
-                save_custom_order(&order);
-            }
-        }
-        CMD_RESET_DEFAULTS => {
-            *cfg = ReplacementTaskbarConfig::default();
-            *bar_visible = !cfg.auto_hide;
-            auto_hide_revealed.store(!cfg.auto_hide, Ordering::Release);
-            hotkeys_enabled.store(cfg.enable_win_number_shortcuts, Ordering::Release);
-            window.set_exclude_from_capture(cfg.hide_in_screenshots);
-            reposition = true;
-            sync_shell = true;
-        }
-        _ => {}
+    if act.restore_and_quit {
+        *quit_from_studio = true;
+        return;
     }
-
+    if act.close_studio {
+        *close_studio_now = true;
+        return;
+    }
+    if act.reset_order
+        && let Ok(mut order) = shared_order.lock()
+    {
+        order.clear();
+        save_custom_order(&order);
+        *bar_dirty = true;
+    }
+    if act.tab_changed || act.config_changed || act.reset_order {
+        studio.dirty = true;
+    }
+    if !act.config_changed {
+        return;
+    }
     if let Ok(mut guard) = shared_config.lock() {
         *guard = cfg.clone();
     }
-    if sync_shell {
+    if !cfg.auto_hide {
+        *bar_visible = true;
+        auto_hide_revealed.store(true, Ordering::Release);
+    }
+    if act.screenshots_changed {
+        window.set_exclude_from_capture(cfg.hide_in_screenshots);
+    }
+    if act.hotkeys_changed {
+        hotkeys_enabled.store(cfg.enable_win_number_shortcuts, Ordering::Release);
+    }
+    if act.theme_changed {
+        studio
+            .window
+            .set_dark_titlebar(cfg.theme != BarTheme::DaylightGlass);
+    }
+    if act.sync_shell {
         sync_shell_visibility_and_work_area(cfg);
     }
-    if reposition {
+    if act.reposition {
         reposition_overlay_and_recapture(
             cfg,
             window,
@@ -1321,5 +1275,5 @@ fn handle_bar_menu_command(
             canvas_h_pt,
         );
     }
-    false
+    *bar_dirty = true;
 }
