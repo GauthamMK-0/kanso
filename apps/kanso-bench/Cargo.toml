@@ -1,0 +1,20 @@
+[package]
+name = "kanso-bench"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Comprehensive CPU, RAM, storage, and latency benchmark suite with budget gates for Kanso"
+
+[[bin]]
+name = "kanso-bench"
+path = "src/main.rs"
+
+[dependencies]
+kanso-core.workspace = true
+kanso-win32.workspace = true
+kanso-taskbar.workspace = true
+kanso-ui.workspace = true
+kanso-indexer.workspace = true
+
+[lints]
+workspace = true

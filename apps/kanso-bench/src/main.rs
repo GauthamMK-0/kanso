@@ -1,0 +1,883 @@
+//! Comprehensive CPU, RAM, Storage & Latency benchmark suite for **Kanso**.
+//!
+//! Measures:
+//! - CPU & Latency: UI layout/hit-testing, damped spring physics, taskbar entry merging,
+//!   icon downsampling, D3D11/Direct2D/HLSL Liquid Glass rendering, parallel FS crawling,
+//!   AVX2 indexer queries, and incremental keystroke prefix caching.
+//! - RAM: Process baseline RSS/Private Bytes, GPU/DirectComposition overlay & Studio
+//!   allocation/reclamation, SoA index byte breakdown, and idle IOCP watcher footprint.
+//! - Storage: `memmap2` + `blake3` snapshot size & throughput, `taskbar_order.txt` disk size,
+//!   and release binary sizes on disk.
+//! - Resource Budgets (`--check-budgets`): deterministic pass/fail regression gates.
+
+use std::fs;
+use std::path::PathBuf;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use kanso_core::RgbaColor;
+use kanso_indexer::{
+    FileIndex, MmapSnapshotView, SearchMode, SearchSession, SortOrder, index_directory,
+    load_snapshot_mmap, save_snapshot,
+};
+use kanso_taskbar::{
+    BarTheme, ReplacementTaskbarConfig, TaskbarEntry, apply_custom_order,
+    load_custom_order_from_paths, merge_taskbar_entries, sample_taskbar_entries,
+};
+use kanso_ui::layout::compute_layout;
+use kanso_ui::renderer::D2dOverlayRenderer;
+use kanso_ui::window::OverlayWindow;
+use kanso_ui::{Align, GlassAppearance, Insets, Spring, TextStyle, UiNode};
+use kanso_win32::{
+    CpuMemMeasurement, DesktopWindow, DirectoryWatcher, PinnedShortcut, ResourceTimer,
+    downsample_rgba_box, is_process_elevated, logical_cpu_count, sample_process_resources,
+};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BenchMode {
+    Quick,
+    Standard,
+    Full,
+}
+
+impl BenchMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Quick => "quick",
+            Self::Standard => "standard",
+            Self::Full => "full",
+        }
+    }
+
+    fn index_entries(self) -> usize {
+        match self {
+            Self::Quick => 50_000,
+            Self::Standard => 250_000,
+            Self::Full => 1_000_000,
+        }
+    }
+
+    fn gpu_frames(self) -> usize {
+        match self {
+            Self::Quick => 20,
+            Self::Standard => 60,
+            Self::Full => 120,
+        }
+    }
+
+    fn watch_ms(self) -> u64 {
+        match self {
+            Self::Quick => 500,
+            Self::Standard => 1000,
+            Self::Full => 2000,
+        }
+    }
+}
+
+struct CliArgs {
+    mode: BenchMode,
+    json_path: Option<PathBuf>,
+    check_budgets: bool,
+    release_dir: PathBuf,
+    skip_gpu: bool,
+}
+
+fn parse_args() -> CliArgs {
+    let mut args = CliArgs {
+        mode: BenchMode::Standard,
+        json_path: None,
+        check_budgets: false,
+        release_dir: PathBuf::from("target").join("release"),
+        skip_gpu: false,
+    };
+
+    let raw: Vec<String> = std::env::args().skip(1).collect();
+    let mut i = 0usize;
+    while i < raw.len() {
+        match raw[i].as_str() {
+            "--quick" => {
+                args.mode = BenchMode::Quick;
+                i += 1;
+            }
+            "--standard" => {
+                args.mode = BenchMode::Standard;
+                i += 1;
+            }
+            "--full" => {
+                args.mode = BenchMode::Full;
+                i += 1;
+            }
+            "--check-budgets" => {
+                args.check_budgets = true;
+                i += 1;
+            }
+            "--skip-gpu" => {
+                args.skip_gpu = true;
+                i += 1;
+            }
+            "--json" if i + 1 < raw.len() => {
+                args.json_path = Some(PathBuf::from(&raw[i + 1]));
+                i += 2;
+            }
+            "--release-dir" if i + 1 < raw.len() => {
+                args.release_dir = PathBuf::from(&raw[i + 1]);
+                i += 2;
+            }
+            "--help" | "-h" => {
+                println!(
+                    "kanso-bench [--quick|--standard|--full] [--json PATH] [--check-budgets] [--release-dir PATH] [--skip-gpu]"
+                );
+                std::process::exit(0);
+            }
+            other => {
+                eprintln!("Unknown argument: {other}");
+                std::process::exit(2);
+            }
+        }
+    }
+    args
+}
+
+#[inline]
+fn mb(bytes: u64) -> f64 {
+    bytes as f64 / (1024.0 * 1024.0)
+}
+
+#[inline]
+fn mb_i64(bytes: i64) -> f64 {
+    bytes as f64 / (1024.0 * 1024.0)
+}
+
+fn percentile_us(sorted_us: &[f64], pct: f64) -> f64 {
+    if sorted_us.is_empty() {
+        return 0.0;
+    }
+    let idx = (((sorted_us.len() - 1) as f64) * pct).round() as usize;
+    sorted_us[idx.min(sorted_us.len() - 1)]
+}
+
+fn print_cpu_mem(label: &str, m: CpuMemMeasurement) {
+    println!(
+        "  {label:<32} wall={:>7.2} ms | cpu={:>7.2} ms (1-core {:>5.1}%, host {:>4.1}%) | RSS={:>6.2} MB (priv {:>6.2} MB, dPriv {:>+6.2} MB)",
+        m.elapsed_ms,
+        m.cpu_time_ms,
+        m.cpu_pct_single_core,
+        m.cpu_pct_machine,
+        mb(m.rss_after_bytes),
+        mb(m.private_after_bytes),
+        mb_i64(m.private_delta_bytes),
+    );
+}
+
+fn build_bench_taskbar_tree(entries: &[TaskbarEntry], width_pt: f32, height_pt: f32) -> UiNode {
+    let pal = BarTheme::ObsidianGlass.palette();
+    let glass = GlassAppearance {
+        blur_sigma_pt: 5.5,
+        bevel_pt: 11.0,
+        refraction: 0.45,
+        dispersion: 0.23,
+        vibrancy: 1.45,
+        is_dark: true,
+        tint: pal.glass_tint.with_alpha(0.14),
+        specular_rim: RgbaColor::rgb(255, 255, 255).with_alpha(0.62),
+        border: pal.border,
+        border_width: 0.75,
+        shadow_alpha: 0.38,
+    };
+
+    let left = UiNode::row()
+        .h(52.0)
+        .pad(Insets::xy(10.0, 0.0))
+        .gap(6.0)
+        .radius(17.0)
+        .glass(glass)
+        .align_items(Align::Center)
+        .child(UiNode::row().size(32.0, 32.0).radius(9.0).hit_id("btn-win-start"))
+        .child(
+            UiNode::row()
+                .h(32.0)
+                .pad(Insets::xy(10.0, 0.0))
+                .radius(9.0)
+                .fill(pal.chip_bg)
+                .hit_id("btn-win-search")
+                .child(UiNode::label("Search", TextStyle::new(11.0, 500, pal.text_muted))),
+        );
+
+    let mut center = UiNode::row()
+        .h(52.0)
+        .pad(Insets::xy(8.0, 0.0))
+        .gap(6.0)
+        .radius(17.0)
+        .glass(glass)
+        .align_items(Align::Center);
+    for (idx, e) in entries.iter().take(15).enumerate() {
+        center = center.child(
+            UiNode::col()
+                .size(42.0, 42.0)
+                .radius(11.0)
+                .align_items(Align::Center)
+                .justify(Align::Center)
+                .hit_id(format!("entry:{}", e.id))
+                .child(
+                    UiNode::icon(format!("bench-icon-{}", idx % 15), 28.0)
+                        .radius(6.0)
+                        .with_fallback_badge("A", RgbaColor::rgb(52, 92, 148)),
+                ),
+        );
+    }
+
+    let right = UiNode::row()
+        .h(52.0)
+        .pad(Insets::xy(12.0, 0.0))
+        .gap(8.0)
+        .radius(17.0)
+        .glass(glass)
+        .align_items(Align::Center)
+        .child(UiNode::label(
+            "CPU 12% · RAM 48%",
+            TextStyle::new(10.5, 500, pal.text_muted).tabular(),
+        ))
+        .child(UiNode::label(
+            "14:48",
+            TextStyle::new(12.0, 600, pal.text).tabular(),
+        ))
+        .child(UiNode::row().size(28.0, 28.0).radius(8.0).hit_id("btn-open-settings"));
+
+    UiNode::col()
+        .size(width_pt, height_pt)
+        .pad(Insets::xy(10.0, 10.0))
+        .justify(Align::End)
+        .child(
+            UiNode::row()
+                .w(width_pt - 20.0)
+                .justify(Align::SpaceBetween)
+                .align_items(Align::Center)
+                .child(left)
+                .child(center)
+                .child(right),
+        )
+}
+
+fn build_bench_studio_tree(tab_idx: usize, width_pt: f32, height_pt: f32) -> UiNode {
+    let mut nav = UiNode::col().w(220.0).gap(6.0).pad(Insets::all(12.0));
+    for i in 0..6 {
+        nav = nav.child(
+            UiNode::row()
+                .h(34.0)
+                .pad(Insets::xy(10.0, 0.0))
+                .radius(8.0)
+                .fill(if i == tab_idx {
+                    RgbaColor::new(255, 255, 255, 28)
+                } else {
+                    RgbaColor::new(0, 0, 0, 0)
+                })
+                .hit_id(format!("nav-{i}"))
+                .child(UiNode::label(
+                    format!("Section {i}"),
+                    TextStyle::new(12.0, 600, RgbaColor::rgb(244, 247, 255)),
+                )),
+        );
+    }
+
+    let mut content = UiNode::col().grow(1.0).gap(10.0).pad(Insets::all(16.0));
+    for row in 0..8 {
+        content = content.child(
+            UiNode::row()
+                .h(48.0)
+                .pad(Insets::xy(12.0, 0.0))
+                .justify(Align::SpaceBetween)
+                .align_items(Align::Center)
+                .radius(10.0)
+                .fill(RgbaColor::new(255, 255, 255, 14))
+                .child(UiNode::label(
+                    format!("Control Row {row}"),
+                    TextStyle::new(12.0, 500, RgbaColor::rgb(235, 240, 250)),
+                ))
+                .child(UiNode::row().size(96.0, 26.0).radius(8.0).hit_id(format!("ctl-{row}"))),
+        );
+    }
+
+    UiNode::row()
+        .size(width_pt, height_pt)
+        .fill(RgbaColor::rgb(16, 18, 24))
+        .child(nav)
+        .child(content)
+}
+
+struct BudgetCheck {
+    name: &'static str,
+    actual: f64,
+    limit: f64,
+    unit: &'static str,
+    passed: bool,
+}
+
+fn main() {
+    let args = parse_args();
+    let is_debug = cfg!(debug_assertions);
+    let cpus = logical_cpu_count();
+    let elevated = is_process_elevated();
+    let base_res = sample_process_resources();
+
+    println!(
+        "=== Kanso Comprehensive Benchmark Suite (mode={}, profile={}, CPUs={}, elevated={}) ===",
+        args.mode.as_str(),
+        if is_debug { "debug" } else { "release" },
+        cpus,
+        elevated
+    );
+    println!(
+        "Baseline RSS: {:.2} MB | Peak RSS: {:.2} MB | Private Bytes: {:.2} MB",
+        mb(base_res.working_set_bytes),
+        mb(base_res.peak_working_set_bytes),
+        mb(base_res.private_bytes),
+    );
+
+    // -------------------------------------------------------------------------
+    // 1. CPU & UI Engine Benchmarks
+    // -------------------------------------------------------------------------
+    println!("\n[1/5 CPU & UI Engine Benchmarks]");
+    let entries_15: Vec<TaskbarEntry> = {
+        let mut base = sample_taskbar_entries();
+        while base.len() < 15 {
+            let n = base.len();
+            let mut extra = base[n % 4].clone();
+            extra.id = format!("extra-{n}");
+            extra.label = format!("App{n}");
+            base.push(extra);
+        }
+        base
+    };
+    let cfg = ReplacementTaskbarConfig::default();
+    let canvas_h = cfg.canvas_height_pt();
+    let bar_tree = build_bench_taskbar_tree(&entries_15, 1920.0, canvas_h);
+
+    let layout_iters = 200usize;
+    let mut layout_samples_us = Vec::with_capacity(layout_iters);
+    let t_layout = ResourceTimer::start();
+    for _ in 0..layout_iters {
+        let t0 = Instant::now();
+        let res = compute_layout(&bar_tree, 1920.0, canvas_h);
+        let _ = res.hit_test(960.0, canvas_h - 24.0);
+        std::hint::black_box(&res.commands);
+        layout_samples_us.push(t0.elapsed().as_secs_f64() * 1_000_000.0);
+    }
+    let m_layout = t_layout.finish();
+    layout_samples_us.sort_by(|a, b| a.total_cmp(b));
+    let taskbar_layout_p50_us = percentile_us(&layout_samples_us, 0.50);
+    let taskbar_layout_p95_us = percentile_us(&layout_samples_us, 0.95);
+    println!(
+        "  taskbar_layout (15 apps x{layout_iters}) p50={:.1} us | p95={:.1} us | cpu={:.2} ms",
+        taskbar_layout_p50_us, taskbar_layout_p95_us, m_layout.cpu_time_ms
+    );
+
+    let studio_iters = 100usize;
+    let mut studio_samples_us = Vec::with_capacity(studio_iters);
+    let t_studio_lay = ResourceTimer::start();
+    for i in 0..studio_iters {
+        let tree = build_bench_studio_tree(i % 6, 940.0, 640.0);
+        let t0 = Instant::now();
+        let res = compute_layout(&tree, 940.0, 640.0);
+        std::hint::black_box(&res.commands);
+        studio_samples_us.push(t0.elapsed().as_secs_f64() * 1_000_000.0);
+    }
+    let m_studio_lay = t_studio_lay.finish();
+    studio_samples_us.sort_by(|a, b| a.total_cmp(b));
+    let studio_layout_p50_us = percentile_us(&studio_samples_us, 0.50);
+    println!(
+        "  studio_layout (940x640 x{studio_iters})  p50={:.1} us | p95={:.1} us | cpu={:.2} ms",
+        studio_layout_p50_us,
+        percentile_us(&studio_samples_us, 0.95),
+        m_studio_lay.cpu_time_ms
+    );
+
+    // Spring animation 10,000 steps
+    let t_spring = ResourceTimer::start();
+    let mut spring = Spring::snappy(0.0);
+    for i in 0..10_000u32 {
+        if i % 100 == 0 {
+            spring.set_target(if (i / 100) % 2 == 0 { 1.0 } else { 0.0 });
+        }
+        spring.step(1.0 / 120.0);
+    }
+    std::hint::black_box(spring.value);
+    let m_spring = t_spring.finish();
+    println!(
+        "  spring_physics (10k steps)       wall={:.3} ms ({:.1} ns/step) | cpu={:.2} ms",
+        m_spring.elapsed_ms,
+        (m_spring.elapsed_ms * 1_000_000.0) / 10_000.0,
+        m_spring.cpu_time_ms
+    );
+
+    // Taskbar merge + custom order
+    let bench_pins: Vec<PinnedShortcut> = (0..20)
+        .map(|i| PinnedShortcut {
+            name: format!("PinnedApp{i}"),
+            lnk_path: format!("C:\\Pins\\app_{i}.lnk"),
+            target_exe_stem: Some(format!("app_{i}")),
+        })
+        .collect();
+    let bench_wins: Vec<DesktopWindow> = (0..50)
+        .map(|i| DesktopWindow {
+            hwnd: 100 + i as isize,
+            pid: 2000 + i as u32,
+            title: format!("Window {i}"),
+            exe_path: format!("C:\\Apps\\app_{}.exe", i % 30),
+            exe_stem: format!("app_{}", i % 30),
+            is_focused: i == 0,
+            is_minimized: i % 4 == 0,
+        })
+        .collect();
+    let custom_order: Vec<String> = (0..20).rev().map(|i| format!("pin:pinnedapp{i}")).collect();
+    let mut merge_samples_us = Vec::with_capacity(200);
+    let t_merge = ResourceTimer::start();
+    for _ in 0..200 {
+        let t0 = Instant::now();
+        let mut merged = merge_taskbar_entries(&bench_pins, &bench_wins, true);
+        apply_custom_order(&mut merged, &custom_order);
+        std::hint::black_box(merged.len());
+        merge_samples_us.push(t0.elapsed().as_secs_f64() * 1_000_000.0);
+    }
+    let m_merge = t_merge.finish();
+    merge_samples_us.sort_by(|a, b| a.total_cmp(b));
+    println!(
+        "  merge+order (50w/20p x200)       p50={:.1} us | cpu={:.2} ms",
+        percentile_us(&merge_samples_us, 0.50),
+        m_merge.cpu_time_ms
+    );
+
+    // 256x256 -> 64x64 box downsample
+    let src_icon = vec![180u8; 256 * 256 * 4];
+    let mut ds_samples_us = Vec::with_capacity(40);
+    let t_ds = ResourceTimer::start();
+    for _ in 0..40 {
+        let t0 = Instant::now();
+        let out = downsample_rgba_box(&src_icon, 256, 256, 64, 64);
+        std::hint::black_box(out.len());
+        ds_samples_us.push(t0.elapsed().as_secs_f64() * 1_000_000.0);
+    }
+    let m_ds = t_ds.finish();
+    ds_samples_us.sort_by(|a, b| a.total_cmp(b));
+    println!(
+        "  icon_downsample (256->64 x40)    p50={:.1} us | cpu={:.2} ms",
+        percentile_us(&ds_samples_us, 0.50),
+        m_ds.cpu_time_ms
+    );
+
+    // -------------------------------------------------------------------------
+    // 2. GPU & Window RAM Lifecycle Benchmark
+    // -------------------------------------------------------------------------
+    let mut gpu_overlay_priv_delta_mb = 0.0f64;
+    let mut gpu_frame_p50_ms = 0.0f64;
+    let mut gpu_studio_priv_delta_mb = 0.0f64;
+    let mut gpu_studio_reclaimed_mb = 0.0f64;
+    let mut gpu_has_liquid_glass = false;
+
+    if !args.skip_gpu {
+        println!("\n[2/5 GPU & Window RAM Lifecycle (D3D11 + Direct2D + DirectComposition + HLSL)]");
+        let ov_init_t = ResourceTimer::start();
+        let ov_win = OverlayWindow::new("Kanso Bench Overlay", -32000, -32000, 1920, 104, 1.0, true)
+            .expect("create offscreen OverlayWindow");
+        ov_win.set_visible(false);
+        let mut renderer =
+            D2dOverlayRenderer::new(ov_win.hwnd(), 1920, 104, 1.0).expect("create renderer");
+        let ov_init_m = ov_init_t.finish();
+        gpu_has_liquid_glass = renderer.has_liquid_glass();
+        gpu_overlay_priv_delta_mb = mb_i64(ov_init_m.private_delta_bytes);
+        print_cpu_mem("overlay+D3D11/HLSL init", ov_init_m);
+        println!("  HLSL LiquidGlassPass active: {gpu_has_liquid_glass}");
+
+        // Upload 960x52 BGRA8 backdrop and 15 64x64 RGBA icons
+        let mut bgra = vec![0u8; 960 * 52 * 4];
+        for (idx, px) in bgra.chunks_exact_mut(4).enumerate() {
+            px[0] = (idx % 255) as u8;
+            px[1] = ((idx / 2) % 255) as u8;
+            px[2] = 72;
+            px[3] = 255;
+        }
+        renderer.upload_backdrop_bgra(960, 52, &bgra);
+        let icon_rgba = vec![210u8; 64 * 64 * 4];
+        for i in 0..15 {
+            renderer.upload_icon_rgba(format!("bench-icon-{i}"), 64, &icon_rgba);
+        }
+
+        let bar_cmds = compute_layout(&bar_tree, 1920.0, canvas_h).commands;
+        let frames = args.mode.gpu_frames();
+        let mut frame_us = Vec::with_capacity(frames);
+        let render_t = ResourceTimer::start();
+        for f in 0..frames {
+            let t0 = Instant::now();
+            renderer
+                .render_with_transform(&bar_cmds, 1920.0, canvas_h, (f % 2) as f32 * 0.25, 1.0)
+                .expect("render taskbar frame");
+            frame_us.push(t0.elapsed().as_secs_f64() * 1_000_000.0);
+        }
+        let render_m = render_t.finish();
+        frame_us.sort_by(|a, b| a.total_cmp(b));
+        gpu_frame_p50_ms = percentile_us(&frame_us, 0.50) / 1000.0;
+        let gpu_frame_p95_ms = percentile_us(&frame_us, 0.95) / 1000.0;
+        println!(
+            "  render {frames} frames (1920x104)   p50={:.3} ms | p95={:.3} ms | cpu={:.2} ms (host {:.1}%) | peakRSS={:.2} MB",
+            gpu_frame_p50_ms,
+            gpu_frame_p95_ms,
+            render_m.cpu_time_ms,
+            render_m.cpu_pct_machine,
+            mb(render_m.peak_rss_bytes)
+        );
+        drop(renderer);
+        drop(ov_win);
+
+        // Simulate on-demand Studio GPU window open + close memory reclamation
+        let before_studio = sample_process_resources();
+        {
+            let st_win =
+                OverlayWindow::new("Kanso Bench Studio", -32000, -32000, 940, 640, 1.0, true)
+                    .expect("create offscreen Studio host");
+            st_win.set_visible(false);
+            let mut st_ren =
+                D2dOverlayRenderer::new(st_win.hwnd(), 940, 640, 1.0).expect("studio renderer");
+            let st_cmds = compute_layout(&build_bench_studio_tree(0, 940.0, 640.0), 940.0, 640.0).commands;
+            st_ren.render(&st_cmds, 940.0, 640.0).expect("studio render");
+            let during_studio = sample_process_resources();
+            gpu_studio_priv_delta_mb =
+                mb_i64(during_studio.private_bytes as i64 - before_studio.private_bytes as i64);
+        }
+        let after_studio = sample_process_resources();
+        let after_delta = after_studio.private_bytes as i64 - before_studio.private_bytes as i64;
+        gpu_studio_reclaimed_mb = (gpu_studio_priv_delta_mb - mb_i64(after_delta)).max(0.0);
+        println!(
+            "  studio_lifecycle (940x640)       open_dPriv={:+.2} MB | post_drop_dPriv={:+.2} MB | reclaimed={:.2} MB",
+            gpu_studio_priv_delta_mb,
+            mb_i64(after_delta),
+            gpu_studio_reclaimed_mb
+        );
+    } else {
+        println!("\n[2/5 GPU & Window RAM Lifecycle: SKIPPED via --skip-gpu]");
+    }
+
+    // -------------------------------------------------------------------------
+    // 3. File Indexer CPU, RAM & Storage Benchmarks
+    // -------------------------------------------------------------------------
+    let entry_target = args.mode.index_entries();
+    println!("\n[3/5 File Indexer CPU, RAM & Query Benchmarks ({entry_target} entries)]");
+    let gen_t = ResourceTimer::start();
+    let index = FileIndex::generate_synthetic(entry_target);
+    let gen_m = gen_t.finish();
+    print_cpu_mem("generate_synthetic + SoA", gen_m);
+
+    let bd = index.memory_breakdown();
+    println!(
+        "  SoA breakdown: entries={} dirs={} | hot={:.2} MB | cold={:.2} MB | orig={:.2} MB | total={:.2} MB ({:.2} B/entry)",
+        bd.entry_count,
+        bd.dir_count,
+        mb(bd.hot_bytes as u64),
+        mb(bd.cold_bytes as u64),
+        mb(bd.orig_bytes as u64),
+        mb(bd.total_bytes as u64),
+        bd.bytes_per_entry
+    );
+
+    // Real parallel crawl over workspace `crates/` (resolved to an absolute path for `\\?\` Win32 APIs)
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let crawl_root = if cwd.join("crates").exists() {
+        cwd.join("crates")
+    } else {
+        cwd
+    };
+    let crawl_t = ResourceTimer::start();
+    let (crawled_idx, crawl_info) =
+        index_directory(&crawl_root, None).expect("index_directory on workspace");
+    let crawl_m = crawl_t.finish();
+    println!(
+        "  crawl '{}' ({} entries): wall={:.2} ms | cpu={:.2} ms",
+        crawl_root.display(),
+        crawled_idx.len(),
+        crawl_m.elapsed_ms,
+        crawl_m.cpu_time_ms
+    );
+    let _ = crawl_info;
+
+    // Query benchmark suite
+    let mut session = SearchSession::new();
+    let queries = [
+        ("config", SearchMode::Auto),
+        ("config ext:rs", SearchMode::Auto),
+        ("size:>10mb !log", SearchMode::Auto),
+        ("path:ML_Projects ext:toml", SearchMode::Auto),
+        ("~lpptsk", SearchMode::Auto),
+    ];
+    let mut config_ext_rs_p50_ms = 0.0f64;
+    for (q, mode) in queries {
+        let mut q_samples_us = Vec::with_capacity(15);
+        let q_t = ResourceTimer::start();
+        let mut last_hits = 0usize;
+        let mut last_pass = 0usize;
+        let mut last_scan = 0usize;
+        for _ in 0..15 {
+            session.invalidate_cache();
+            let rep = session.search(&index, q, mode, SortOrder::Relevance, 50, None);
+            last_hits = rep.total_matches;
+            last_pass = rep.sig_passed;
+            last_scan = rep.scanned_candidates;
+            q_samples_us.push(rep.elapsed_us as f64);
+        }
+        let q_m = q_t.finish();
+        q_samples_us.sort_by(|a, b| a.total_cmp(b));
+        let p50_ms = percentile_us(&q_samples_us, 0.50) / 1000.0;
+        if q == "config ext:rs" {
+            config_ext_rs_p50_ms = p50_ms;
+        }
+        let pass_pct = if last_scan > 0 {
+            (last_pass as f64 / last_scan as f64) * 100.0
+        } else {
+            100.0
+        };
+        println!(
+            "  query={:<28} hits={:>6} | pass={:>5.2}% | p50={:>6.2} ms | 15x cpu={:.1}% host",
+            format!("\"{q}\""),
+            last_hits,
+            pass_pct,
+            p50_ms,
+            q_m.cpu_pct_machine
+        );
+    }
+
+    // Incremental prefix cache curve
+    session.invalidate_cache();
+    let mut prefix_us = Vec::new();
+    for p in ["c", "co", "con", "conf", "confi", "config"] {
+        let rep = session.search(&index, p, SearchMode::Substring, SortOrder::Relevance, 50, None);
+        prefix_us.push((p, rep.used_prefix_cache, rep.elapsed_us));
+    }
+    println!(
+        "  prefix_cache \"c\"->\"config\": {}",
+        prefix_us
+            .iter()
+            .map(|(p, c, us)| format!("{p}:{us}us({})", if *c { "hit" } else { "cold" }))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+
+    // -------------------------------------------------------------------------
+    // 4. Storage, Persistence & IOCP Idle Watcher Benchmarks
+    // -------------------------------------------------------------------------
+    println!("\n[4/5 Storage, Snapshot Persistence & IOCP Watcher Footprint]");
+    let bench_tmp = std::env::temp_dir().join(format!("kanso_bench_tmp_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&bench_tmp);
+    fs::create_dir_all(&bench_tmp).expect("create bench tmp dir");
+
+    let snap_path = bench_tmp.join("file_index.bin");
+    let save_t = ResourceTimer::start();
+    let snap_bytes = save_snapshot(&index, &snap_path).expect("save_snapshot");
+    let save_m = save_t.finish();
+    let disk_bytes_per_entry = snap_bytes as f64 / index.len().max(1) as f64;
+    let save_mb_s = mb(snap_bytes) / (save_m.elapsed_ms / 1000.0).max(1e-6);
+
+    let open_t = ResourceTimer::start();
+    let view = MmapSnapshotView::open(&snap_path).expect("MmapSnapshotView::open");
+    assert_eq!(view.entry_count, index.len());
+    let open_m = open_t.finish();
+    drop(view);
+
+    let hydrate_t = ResourceTimer::start();
+    let hydrated = load_snapshot_mmap(&snap_path).expect("load_snapshot_mmap");
+    assert_eq!(hydrated.len(), index.len());
+    let hydrate_m = hydrate_t.finish();
+
+    println!(
+        "  snapshot save: {:.2} MB ({:.2} B/entry) in {:.2} ms ({:.1} MB/s)",
+        mb(snap_bytes),
+        disk_bytes_per_entry,
+        save_m.elapsed_ms,
+        save_mb_s
+    );
+    println!(
+        "  mmap open: {:.3} ms | mmap+blake3 hydrate: {:.2} ms ({:.1} MB/s)",
+        open_m.elapsed_ms,
+        hydrate_m.elapsed_ms,
+        mb(snap_bytes) / (hydrate_m.elapsed_ms / 1000.0).max(1e-6)
+    );
+
+    // Taskbar order storage
+    let order_path = bench_tmp.join("taskbar_order.txt");
+    let legacy_path = bench_tmp.join("legacy_order.txt");
+    let order_lines: Vec<String> = entries_15.iter().map(|e| format!("entry:{}", e.id)).collect();
+    let order_t0 = Instant::now();
+    fs::write(&order_path, order_lines.join("\n") + "\n").expect("write order");
+    let loaded_order = load_custom_order_from_paths(&order_path, &legacy_path);
+    assert_eq!(loaded_order.len(), entries_15.len());
+    let order_rt_us = order_t0.elapsed().as_secs_f64() * 1_000_000.0;
+    let order_bytes = fs::metadata(&order_path).map(|m| m.len()).unwrap_or(0);
+    println!("  taskbar_order.txt: {order_bytes} B on disk | round-trip={order_rt_us:.1} us");
+
+    // Live IOCP watcher idle CPU/RAM
+    let watch_dir = bench_tmp.join("watch");
+    fs::create_dir_all(&watch_dir).expect("mkdir watch");
+    let (w_tx, w_rx) = mpsc::channel();
+    let mut watcher = DirectoryWatcher::start(watch_dir.clone(), w_tx).expect("DirectoryWatcher");
+    let watch_ms = args.mode.watch_ms();
+    let w_t = ResourceTimer::start();
+    std::thread::sleep(Duration::from_millis(watch_ms));
+    while w_rx.try_recv().is_ok() {}
+    let w_m = w_t.finish();
+    watcher.stop();
+    print_cpu_mem(&format!("IOCP watcher idle ({watch_ms}ms)"), w_m);
+
+    // Release binary sizes on disk
+    let bin_names = ["kanso-daemon.exe", "kanso-index-bench.exe", "kanso-bench.exe"];
+    let mut bin_sizes_bytes: Vec<(&'static str, Option<u64>)> = Vec::new();
+    for name in bin_names {
+        let p = args.release_dir.join(name);
+        let sz = fs::metadata(&p).ok().map(|m| m.len());
+        if let Some(bytes) = sz {
+            println!("  release binary {name:<22} {:.2} MB ({} B)", mb(bytes), bytes);
+        }
+        bin_sizes_bytes.push((name, sz));
+    }
+
+    let _ = fs::remove_dir_all(&bench_tmp);
+
+    // -------------------------------------------------------------------------
+    // 5. Resource Budgets & JSON Export
+    // -------------------------------------------------------------------------
+    let layout_limit_ms = if is_debug { 25.0 } else { 5.0 };
+    let query_limit_ms = if is_debug { 150.0 } else { 25.0 };
+    let mut budgets = vec![
+        BudgetCheck {
+            name: "soa_bytes_per_entry",
+            actual: bd.bytes_per_entry,
+            limit: 120.0,
+            unit: "B/entry",
+            passed: bd.bytes_per_entry <= 120.0,
+        },
+        BudgetCheck {
+            name: "snapshot_disk_bytes_per_entry",
+            actual: disk_bytes_per_entry,
+            limit: 110.0,
+            unit: "B/entry",
+            passed: disk_bytes_per_entry <= 110.0,
+        },
+        BudgetCheck {
+            name: "mmap_open_ms",
+            actual: open_m.elapsed_ms,
+            limit: 50.0,
+            unit: "ms",
+            passed: open_m.elapsed_ms <= 50.0,
+        },
+        BudgetCheck {
+            name: "taskbar_layout_p50_ms",
+            actual: taskbar_layout_p50_us / 1000.0,
+            limit: layout_limit_ms,
+            unit: "ms",
+            passed: (taskbar_layout_p50_us / 1000.0) <= layout_limit_ms,
+        },
+        BudgetCheck {
+            name: "indexer_query_config_ext_rs_p50_ms",
+            actual: config_ext_rs_p50_ms,
+            limit: query_limit_ms,
+            unit: "ms",
+            passed: config_ext_rs_p50_ms <= query_limit_ms,
+        },
+        BudgetCheck {
+            name: "iocp_watcher_idle_host_cpu_pct",
+            actual: w_m.cpu_pct_machine,
+            limit: 10.0,
+            unit: "%",
+            passed: w_m.cpu_pct_machine <= 10.0,
+        },
+    ];
+
+    if !args.skip_gpu {
+        budgets.push(BudgetCheck {
+            name: "gpu_overlay_private_delta_mb",
+            actual: gpu_overlay_priv_delta_mb,
+            limit: 128.0,
+            unit: "MB",
+            passed: gpu_overlay_priv_delta_mb <= 128.0,
+        });
+    }
+    if let Some((_, Some(daemon_bytes))) = bin_sizes_bytes.first() {
+        let daemon_mb = mb(*daemon_bytes);
+        budgets.push(BudgetCheck {
+            name: "kanso_daemon_release_exe_mb",
+            actual: daemon_mb,
+            limit: 5.0,
+            unit: "MB",
+            passed: daemon_mb <= 5.0,
+        });
+    }
+
+    println!("\n[5/5 Resource Budget Verification]");
+    let mut all_passed = true;
+    for b in &budgets {
+        let tag = if b.passed { "PASS" } else { "FAIL" };
+        if !b.passed {
+            all_passed = false;
+        }
+        println!(
+            "  [{tag}] {:<36} actual={:>8.3} {} (limit <= {:.3} {})",
+            b.name, b.actual, b.unit, b.limit, b.unit
+        );
+    }
+
+    if let Some(ref json_path) = args.json_path {
+        if let Some(parent) = json_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent).expect("create json output directory");
+        }
+        let bin_json = bin_sizes_bytes
+            .iter()
+            .map(|(n, sz)| format!("    \"{n}\": {}", sz.map_or("null".to_owned(), |v| v.to_string())))
+            .collect::<Vec<_>>()
+            .join(",\n");
+        let budgets_json = budgets
+            .iter()
+            .map(|b| {
+                format!(
+                    "    {{\"name\": \"{}\", \"actual\": {:.4}, \"limit\": {:.4}, \"unit\": \"{}\", \"passed\": {}}}",
+                    b.name, b.actual, b.limit, b.unit, b.passed
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",\n");
+
+        let json = format!(
+            "{{\n  \"mode\": \"{}\",\n  \"profile\": \"{}\",\n  \"logical_cpus\": {},\n  \"elevated\": {},\n  \"baseline_rss_mb\": {:.4},\n  \"baseline_private_mb\": {:.4},\n  \"cpu_and_latency\": {{\n    \"taskbar_layout_p50_us\": {:.3},\n    \"taskbar_layout_p95_us\": {:.3},\n    \"studio_layout_p50_us\": {:.3},\n    \"spring_10k_wall_ms\": {:.4},\n    \"gpu_frame_p50_ms\": {:.4},\n    \"indexer_query_config_ext_rs_p50_ms\": {:.4},\n    \"iocp_watcher_idle_host_cpu_pct\": {:.4}\n  }},\n  \"ram\": {{\n    \"gpu_has_liquid_glass\": {},\n    \"gpu_overlay_private_delta_mb\": {:.4},\n    \"gpu_studio_private_delta_mb\": {:.4},\n    \"gpu_studio_reclaimed_mb\": {:.4},\n    \"soa_entries\": {},\n    \"soa_total_mb\": {:.4},\n    \"soa_bytes_per_entry\": {:.4}\n  }},\n  \"storage\": {{\n    \"snapshot_bytes\": {},\n    \"snapshot_disk_bytes_per_entry\": {:.4},\n    \"snapshot_save_ms\": {:.4},\n    \"mmap_open_ms\": {:.4},\n    \"mmap_hydrate_ms\": {:.4},\n    \"taskbar_order_bytes\": {},\n    \"release_binaries_bytes\": {{\n{bin_json}\n    }}\n  }},\n  \"budgets_all_passed\": {},\n  \"budgets\": [\n{budgets_json}\n  ]\n}}\n",
+            args.mode.as_str(),
+            if is_debug { "debug" } else { "release" },
+            cpus,
+            elevated,
+            mb(base_res.working_set_bytes),
+            mb(base_res.private_bytes),
+            taskbar_layout_p50_us,
+            taskbar_layout_p95_us,
+            studio_layout_p50_us,
+            m_spring.elapsed_ms,
+            gpu_frame_p50_ms,
+            config_ext_rs_p50_ms,
+            w_m.cpu_pct_machine,
+            gpu_has_liquid_glass,
+            gpu_overlay_priv_delta_mb,
+            gpu_studio_priv_delta_mb,
+            gpu_studio_reclaimed_mb,
+            bd.entry_count,
+            mb(bd.total_bytes as u64),
+            bd.bytes_per_entry,
+            snap_bytes,
+            disk_bytes_per_entry,
+            save_m.elapsed_ms,
+            open_m.elapsed_ms,
+            hydrate_m.elapsed_ms,
+            order_bytes,
+            all_passed,
+        );
+        fs::write(json_path, json).expect("write benchmark json report");
+        println!("\nExported benchmark report: {}", json_path.display());
+    }
+
+    if args.check_budgets && !all_passed {
+        eprintln!("\nResource budget check FAILED.");
+        std::process::exit(1);
+    }
+}

@@ -7,6 +7,7 @@ members = [
     "crates/kanso-ui",
     "crates/kanso-indexer",
     "apps/kanso-daemon",
+    "apps/kanso-bench",
 ]
 exclude = [
     "legacy/lappy-taskbar",
@@ -22,6 +23,7 @@ kanso-core = { path = "crates/kanso-core" }
 kanso-win32 = { path = "crates/kanso-win32" }
 kanso-taskbar = { path = "crates/kanso-taskbar" }
 kanso-ui = { path = "crates/kanso-ui" }
+kanso-indexer = { path = "crates/kanso-indexer" }
 blake3 = "1.8"
 memchr = "2"
 memmap2 = "0.9"
