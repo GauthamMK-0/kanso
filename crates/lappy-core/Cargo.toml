@@ -1,9 +1,0 @@
-[package]
-name = "lappy-core"
-version.workspace = true
-edition.workspace = true
-license.workspace = true
-description = "Core traits, color tokens, and lifecycle primitives for the LappyTools Windows UI customizer framework"
-
-[lints]
-workspace = true

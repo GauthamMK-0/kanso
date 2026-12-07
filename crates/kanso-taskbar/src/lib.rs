@@ -1,12 +1,12 @@
-//! Seelen-UI-inspired Windows 11 Replacement Taskbar domain model for **LappyTools**.
+//! Windows 11 Replacement Taskbar domain model for **Kanso**.
 //!
 //! Defines layout modes ([`BarLayout`]: Split Islands, Floating Dock, Full Bar),
 //! themes ([`BarTheme`]), Liquid/Frozen Glass optical materials ([`GlassStyle`], [`GlassParams`]),
 //! positioning ([`BarPosition`]), configuration ([`ReplacementTaskbarConfig`]),
 //! and live pinned + running window merging ([`merge_taskbar_entries`]).
 
-use lappy_core::RgbaColor;
-use lappy_win32::{DesktopWindow, MonitorGeometry, PinnedShortcut};
+use kanso_core::RgbaColor;
+use kanso_win32::{DesktopWindow, MonitorGeometry, PinnedShortcut};
 
 /// Visual structure of the replacement taskbar.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -779,22 +779,22 @@ pub fn reorder_entry(
     true
 }
 
-/// Local user data path where LappyTools saves icon order (never touches the Windows Registry).
+/// Local user data path where Kanso saves icon order (never touches the Windows Registry).
 #[must_use]
 pub fn custom_order_file_path() -> std::path::PathBuf {
     if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
         if !local_app_data.trim().is_empty() {
             return std::path::PathBuf::from(local_app_data)
-                .join("LappyTools")
+                .join("Kanso")
                 .join("taskbar_order.txt");
         }
     }
     std::env::temp_dir()
-        .join("LappyTools")
+        .join("Kanso")
         .join("taskbar_order.txt")
 }
 
-/// Loads saved taskbar entry IDs from `%LOCALAPPDATA%\LappyTools\taskbar_order.txt`.
+/// Loads saved taskbar entry IDs from `%LOCALAPPDATA%\Kanso\taskbar_order.txt`.
 #[must_use]
 pub fn load_custom_order() -> Vec<String> {
     let path = custom_order_file_path();
@@ -809,7 +809,7 @@ pub fn load_custom_order() -> Vec<String> {
         .collect()
 }
 
-/// Persists taskbar entry IDs to `%LOCALAPPDATA%\LappyTools\taskbar_order.txt`.
+/// Persists taskbar entry IDs to `%LOCALAPPDATA%\Kanso\taskbar_order.txt`.
 pub fn save_custom_order(order: &[String]) {
     let path = custom_order_file_path();
     if let Some(parent) = path.parent() {
@@ -906,7 +906,7 @@ pub fn sample_taskbar_entries() -> Vec<TaskbarEntry> {
         TaskbarEntry {
             id: "sample-explorer".into(),
             label: "Files".into(),
-            tooltip: "File Explorer · C:\\ML_Projects\\LappyTools".into(),
+            tooltip: "File Explorer · C:\\Projects\\kanso".into(),
             icon_key: "sample-explorer".into(),
             launch_path: None,
             windows: vec![mk_win(1, "File Explorer", "explorer", false, false)],
@@ -931,7 +931,7 @@ pub fn sample_taskbar_entries() -> Vec<TaskbarEntry> {
         TaskbarEntry {
             id: "sample-code".into(),
             label: "IDE".into(),
-            tooltip: "Antigravity IDE — LappyTools".into(),
+            tooltip: "Antigravity IDE — Kanso".into(),
             icon_key: "sample-code".into(),
             launch_path: None,
             windows: vec![mk_win(3, "Antigravity IDE", "antigravity", false, false)],

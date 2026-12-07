@@ -3,19 +3,19 @@
 version = 4
 
 [[package]]
-name = "lappy-core"
+name = "kanso-core"
 version = "0.3.0"
 
 [[package]]
-name = "lappy-taskbar"
+name = "kanso-taskbar"
 version = "0.3.0"
 dependencies = [
- "lappy-core",
- "lappy-win32",
+ "kanso-core",
+ "kanso-win32",
 ]
 
 [[package]]
-name = "lappy-win32"
+name = "kanso-win32"
 version = "0.3.0"
 dependencies = [
  "windows-sys",

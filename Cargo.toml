@@ -1,9 +1,9 @@
 [workspace]
 resolver = "3"
 members = [
-    "crates/lappy-core",
-    "crates/lappy-win32",
-    "crates/lappy-taskbar",
+    "crates/kanso-core",
+    "crates/kanso-win32",
+    "crates/kanso-taskbar",
 ]
 exclude = [
     "legacy/lappy-taskbar",
@@ -15,8 +15,8 @@ edition = "2024"
 license = "MIT"
 
 [workspace.dependencies]
-lappy-core = { path = "crates/lappy-core" }
-lappy-win32 = { path = "crates/lappy-win32" }
+kanso-core = { path = "crates/kanso-core" }
+kanso-win32 = { path = "crates/kanso-win32" }
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
