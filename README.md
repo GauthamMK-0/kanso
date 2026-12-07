@@ -24,29 +24,32 @@
 ## Workspace Crates
 
 - **`apps/kanso-daemon`** (`bin: kanso-daemon`) — Always-on lightweight native Windows customization daemon (`~23–37 MB` RAM, `~10–16 MB` GPU commit, `1.79 MB` release exe).
+- **`apps/kanso-bench`** (`bin: kanso-bench`) — Comprehensive CPU, RAM, storage, and latency benchmark suite with automated `--check-budgets` verification.
 - **`crates/kanso-ui`** — Native D3D11 + Direct2D + DirectWrite + DirectComposition + `taffy` flexbox overlay engine with a real-time **HLSL Liquid Glass** refraction pass (`liquid_glass.rs`), damped spring animations (`anim.rs`), click-through `WM_NCHITTEST` regions, native Win32 popup menus, and system tray support.
 - **`crates/kanso-core`** — Framework primitives (`RgbaColor`, `ThemeAccent`, `ApplyReport`, `CustomizerModule`).
-- **`crates/kanso-win32`** — Pure in-memory Win32 backend: Per-Monitor V2 DPI, `Shell_TrayWnd` hide/restore, `SPI_SETWORKAREA` work-area reservation, `EnumWindows` + UWP `ApplicationFrameHost` resolution, `64×64` supersampled icon extraction, `DesktopStripCapturer`, global `Win+1..0` hook, and live CPU/RAM/battery/clock telemetry.
+- **`crates/kanso-win32`** — Pure in-memory Win32 backend: Per-Monitor V2 DPI, `Shell_TrayWnd` hide/restore, `SPI_SETWORKAREA` work-area reservation, `EnumWindows` + UWP `ApplicationFrameHost` resolution, `64×64` supersampled icon extraction, `DesktopStripCapturer`, global `Win+1..0` hook, raw `$MFT`/USN reader, parallel directory crawler, process metrics, and live CPU/RAM/battery/clock telemetry.
 - **`crates/kanso-taskbar`** — Pure domain logic: layouts, themes, optical glass presets, `AutoHideController`, `BackdropPacer`, and local icon ordering with automatic legacy migration.
+- **`crates/kanso-indexer`** — Ultra-fast Structure-of-Arrays (SoA) file index with AVX2 signature pre-filtering, incremental keystroke prefix cache, and zero-registry `memmap2` + `blake3` snapshots.
 - **`legacy/`** — Standalone archived Rune + `wgpu` DX12 prototype (`legacy/lappy-taskbar/`, `legacy/run-studio.bat`, `legacy/restore-taskbar.bat`; excluded from the root workspace).
 
 ---
 
-## Verification & CI Guardrails
+## Verification, Guardrails & Benchmarks
 
 ```powershell
-$env:PATH = "$env:USERPROFILE\.cargo\bin;C:\msys64\ucrt64\bin;$env:PATH"
-powershell -ExecutionPolicy Bypass -File scripts/check-registry-guard.ps1
-$env:RUSTFLAGS = "-D warnings"; cargo check --workspace --all-targets; Remove-Item Env:RUSTFLAGS
-cargo test --workspace
-cargo build --workspace
+# Canonical full verification (Registry Guard + Architecture Guard + Warnings-as-Errors + Tests + Build + Quick Budgets)
+powershell -ExecutionPolicy Bypass -File scripts/verify.ps1 -Bench
+
+# Full CPU / RAM / Storage / Latency benchmark report
+powershell -ExecutionPolicy Bypass -File scripts/run-benchmarks.ps1 -Mode standard -CheckBudgets
 ```
 
 ---
 
 ## Documentation Index
 
-- **[AGENTS.md](AGENTS.md)** — AI agent operating manual, hard invariants, anti-hallucination rules & verification workflow
+- **[CONTRIBUTING.md](CONTRIBUTING.md)** — Contributor workflow, crate DAG rules, Git hooks, regression testing & resource budgets
+- **[AGENTS.md](AGENTS.md)** — AI agent operating manual, anti-context-rot protocol, hard invariants & verification workflow
 - **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** — Crate dependency DAG and runtime architecture
 - **[docs/DESIGN_SYSTEM.md](docs/DESIGN_SYSTEM.md)** — Visual tokens, typography ramp & HLSL Liquid Glass calibration
 - **[docs/TASKBAR_SPEC.md](docs/TASKBAR_SPEC.md)** — Detailed specification of shell lifecycle, backdrop streaming, auto-hide & hotkeys

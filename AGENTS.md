@@ -2,6 +2,12 @@
 
 This document is the authoritative operating manual and guardrail specification for AI coding agents working in `Kanso`. Follow these rules strictly to prevent hallucinations, silent OS mutations, or Win32/GPU regressions as the codebase grows.
 
+> **Anti-Context-Rot Protocol (Re-Anchor Every Turn & Before Every Commit)**:
+> Even in long sessions or after context compaction, NEVER rely on memory for pass/fail state or architectural rules. Before finishing any task or staging any commit:
+> 1. Re-verify mechanically with `powershell -ExecutionPolicy Bypass -File scripts/verify.ps1 -Bench`.
+> 2. Inspect `git status` and `git diff` to confirm clean, atomic, single-purpose changes.
+> 3. Follow [CONTRIBUTING.md](CONTRIBUTING.md) for commit formatting (`.githooks/commit-msg`), `// SAFETY:` comments, and resource budgets.
+
 ---
 
 ## 1. Project Identity & Scope
@@ -17,26 +23,32 @@ This document is the authoritative operating manual and guardrail specification 
 Dependency flow is strictly acyclic (`top -> bottom`):
 
 ```text
-apps/kanso-daemon (lightweight resident overlay daemon, ~23 MB RAM)
+apps/kanso-daemon (lightweight resident overlay daemon, ~23–37 MB RAM)
+apps/kanso-bench  (CPU, RAM, storage & latency benchmark + budget CLI)
   ├── crates/kanso-ui      (D3D11 + Direct2D + DirectWrite + DirectComposition + Taffy)
   ├── crates/kanso-taskbar (domain model, layout/glass config, order & auto-hide state)
-  ├── crates/kanso-win32   (pure in-memory Win32 shell, icons, GDI capture, hotkeys)
+  ├── crates/kanso-indexer (SoA file index, AVX2 SIMD filtering, memmap2 + blake3 cache)
+  ├── crates/kanso-win32   (pure in-memory Win32 shell, icons, GDI capture, MFT/USN, hotkeys)
   └── crates/kanso-core    (RgbaColor, ThemeAccent, CustomizerModule abstractions)
 ```
 
 | Path | Role |
 | :--- | :--- |
 | `apps/kanso-daemon/` | Lightweight native Windows customization daemon (`bin: kanso-daemon`) |
+| `apps/kanso-bench/` | CPU, RAM, storage & latency benchmark runner + budget tests (`bin: kanso-bench`) |
 | `crates/kanso-ui/` | Native D3D11 + Direct2D + DirectWrite + DirectComposition + `taffy` overlay UI engine |
 | `crates/kanso-core/` | Framework primitives (`RgbaColor`, `ThemeAccent`, `ApplyReport`, `CustomizerModule`) |
-| `crates/kanso-win32/` | Win32 APIs: `shell.rs`, `windows.rs`, `backdrop.rs`, `actions.rs`, `telemetry.rs`, `hotkeys.rs` |
+| `crates/kanso-win32/` | Win32 APIs: `shell.rs`, `windows.rs`, `backdrop.rs`, `actions.rs`, `telemetry.rs`, `hotkeys.rs`, `mft.rs`, `fs_crawl.rs`, `process_metrics.rs` |
 | `crates/kanso-taskbar/` | Pure domain logic (`BarLayout`, `BarTheme`, `GlassStyle`, `AutoHideController`, `BackdropPacer`, order persistence) |
+| `crates/kanso-indexer/` | Dual-mode Windows file indexer (`store.rs`, `query.rs`, `signature.rs`, `persistence.rs`, `pool.rs`, `engine.rs`) |
 | `legacy/` | Archived Rune + `wgpu` DX12 prototype (`legacy/lappy-taskbar/`, `legacy/run-studio.bat`, `legacy/restore-taskbar.bat`) |
 | `docs/` | `ARCHITECTURE.md`, `DESIGN_SYSTEM.md`, `TASKBAR_SPEC.md`, `ROADMAP.md` |
-| `scripts/` | Automated guardrail & verification scripts (`check-registry-guard.ps1`) |
-| `.github/workflows/` | GitHub Actions CI (`ci.yml`) |
+| `scripts/` | Automated guardrails & verification (`check-registry-guard.ps1`, `check-architecture-guard.ps1`, `verify.ps1`, `run-benchmarks.ps1`, `install-hooks.ps1`) |
+| `.githooks/` | Repo-local Git hooks (`pre-commit`, `commit-msg`) |
+| `.github/` | CI workflow (`workflows/ci.yml`), `copilot-instructions.md`, `PULL_REQUEST_TEMPLATE.md` |
+| `CONTRIBUTING.md` | Contributor & agent standards, DAG rules, test isolation & resource budgets |
 
-Never add circular dependencies or leak Win32 FFI directly into `crates/kanso-core`, `crates/kanso-taskbar`, or `crates/kanso-ui/src/layout.rs`.
+Never add circular dependencies or leak `unsafe`/Win32 FFI into pure-Rust modules (`crates/kanso-core`, `crates/kanso-taskbar`, `crates/kanso-ui/src/{anim,layout}.rs`, `apps/kanso-daemon/src/{interaction,bar_view,studio_view}.rs`). Enforced mechanically by `scripts/check-architecture-guard.ps1`.
 
 ---
 
@@ -93,17 +105,25 @@ Before referencing or calling an unfamiliar symbol from `windows-sys` or any new
 
 ## 5. Required Verification Commands (Definition of Done)
 
-Before finishing any change, run all checks that correspond to `.github/workflows/ci.yml`:
+Before finishing any change, run the canonical one-command verifier (which mirrors `.github/workflows/ci.yml`):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts/verify.ps1 -Bench
+```
+
+Or run individual stages manually in Windows PowerShell 5.1:
 
 ```powershell
 $env:PATH = "$env:USERPROFILE\.cargo\bin;C:\msys64\ucrt64\bin;$env:PATH"
 powershell -ExecutionPolicy Bypass -File scripts/check-registry-guard.ps1
+powershell -ExecutionPolicy Bypass -File scripts/check-architecture-guard.ps1
 $env:RUSTFLAGS = "-D warnings"; cargo check --workspace --all-targets; Remove-Item Env:RUSTFLAGS
 cargo test --workspace
 cargo build --workspace
+powershell -ExecutionPolicy Bypass -File scripts/run-benchmarks.ps1 -Mode quick -CheckBudgets
 ```
 
-(On CI and machines with Clippy installed, also run `cargo clippy --workspace --all-targets`.)
+(On CI and machines with Clippy installed, `scripts/verify.ps1` also runs `cargo clippy --workspace --all-targets`.)
 
 ### Testing Requirements for Future Features
 
