@@ -530,15 +530,14 @@ impl D2dOverlayRenderer {
         }
     }
 
-    fn render_once(
-        &mut self,
+    fn draw_glass_pills_range(
+        &self,
         commands: &[DrawCmd],
         canvas_w_pt: f32,
         canvas_h_pt: f32,
         y_offset_pt: f32,
-        global_opacity: f32,
-    ) -> WinResult<()> {
-        let opacity = global_opacity.clamp(0.0, 1.0);
+        opacity: f32,
+    ) -> bool {
         let pills: Vec<(Rect, f32, GlassAppearance)> = commands
             .iter()
             .filter_map(|c| match c {
@@ -550,145 +549,204 @@ impl D2dOverlayRenderer {
                 _ => None,
             })
             .collect();
+        if pills.is_empty() {
+            return true;
+        }
+        let Some(ref rtv) = self.gpu.rtv else {
+            return false;
+        };
+        let Some(ref lg) = self.gpu.liquid_glass else {
+            return false;
+        };
+        lg.draw_pills(
+            &self.gpu.d3d_ctx,
+            rtv,
+            self.width_px,
+            self.height_px,
+            canvas_w_pt,
+            canvas_h_pt,
+            y_offset_pt,
+            opacity,
+            &pills,
+        )
+    }
 
-        // SAFETY: Clear backbuffer -> D3D11 HLSL Liquid Glass pass -> Direct2D foreground pass -> Present.
+    fn draw_d2d_batch(
+        &mut self,
+        commands: &[DrawCmd],
+        y_offset_pt: f32,
+        opacity: f32,
+        glass_drawn: bool,
+    ) -> WinResult<()> {
+        if commands.is_empty() {
+            return Ok(());
+        }
+        // SAFETY: Direct2D foreground/background batch onto the active composition swapchain backbuffer.
+        unsafe {
+            self.gpu.dc.BeginDraw();
+            self.gpu.dc.SetTransform(&Matrix3x2 {
+                M11: 1.0,
+                M12: 0.0,
+                M21: 0.0,
+                M22: 1.0,
+                M31: 0.0,
+                M32: y_offset_pt,
+            });
+
+            for cmd in commands {
+                match cmd {
+                    DrawCmd::GlassPill {
+                        rect,
+                        radius,
+                        appearance,
+                    } => {
+                        if !glass_drawn {
+                            let rr = D2D1_ROUNDED_RECT {
+                                rect: to_d2d_rect(*rect),
+                                radiusX: *radius,
+                                radiusY: *radius,
+                            };
+                            self.gpu.solid_brush.SetColor(&to_d2d_color(
+                                appearance.tint.with_alpha(0.75),
+                                opacity,
+                            ));
+                            self.gpu.dc.FillRoundedRectangle(&rr, &self.gpu.solid_brush);
+                            self.gpu
+                                .solid_brush
+                                .SetColor(&to_d2d_color(appearance.border, opacity));
+                            self.gpu.dc.DrawRoundedRectangle(
+                                &rr,
+                                &self.gpu.solid_brush,
+                                appearance.border_width,
+                                None,
+                            );
+                        }
+                    }
+                    DrawCmd::FillRoundedRect {
+                        rect,
+                        radius,
+                        color,
+                    } => {
+                        let rr = D2D1_ROUNDED_RECT {
+                            rect: to_d2d_rect(*rect),
+                            radiusX: *radius,
+                            radiusY: *radius,
+                        };
+                        self.gpu
+                            .solid_brush
+                            .SetColor(&to_d2d_color(*color, opacity));
+                        self.gpu.dc.FillRoundedRectangle(&rr, &self.gpu.solid_brush);
+                    }
+                    DrawCmd::StrokeRoundedRect {
+                        rect,
+                        radius,
+                        width,
+                        color,
+                    } => {
+                        let rr = D2D1_ROUNDED_RECT {
+                            rect: to_d2d_rect(*rect),
+                            radiusX: *radius,
+                            radiusY: *radius,
+                        };
+                        self.gpu
+                            .solid_brush
+                            .SetColor(&to_d2d_color(*color, opacity));
+                        self.gpu
+                            .dc
+                            .DrawRoundedRectangle(&rr, &self.gpu.solid_brush, *width, None);
+                    }
+                    DrawCmd::Icon {
+                        rect,
+                        icon_key,
+                        fallback_letter,
+                        radius,
+                    } => {
+                        if let Some(bmp) = self.icon_cache.get(icon_key) {
+                            let dst = to_d2d_rect(*rect);
+                            self.gpu.dc.DrawBitmap(
+                                bmp,
+                                Some(&dst),
+                                opacity,
+                                D2D1_INTERPOLATION_MODE_LINEAR,
+                                None,
+                                None,
+                            );
+                        } else if let Some((letter, bg)) = fallback_letter {
+                            let rr = D2D1_ROUNDED_RECT {
+                                rect: to_d2d_rect(*rect),
+                                radiusX: (*radius).max(7.0),
+                                radiusY: (*radius).max(7.0),
+                            };
+                            self.gpu.solid_brush.SetColor(&to_d2d_color(*bg, opacity));
+                            self.gpu.dc.FillRoundedRectangle(&rr, &self.gpu.solid_brush);
+
+                            let style = TextStyle::new(
+                                (rect.h * 0.48).clamp(10.0, 14.0),
+                                700,
+                                RgbaColor::rgb(255, 255, 255),
+                            )
+                            .centered();
+                            self.draw_text(*rect, letter, style, opacity);
+                        }
+                    }
+                    DrawCmd::Text { rect, text, style } => {
+                        self.draw_text(*rect, text, *style, opacity);
+                    }
+                }
+            }
+
+            self.gpu.dc.SetTransform(&Matrix3x2::identity());
+            self.gpu.dc.EndDraw(None, None)?;
+            Ok(())
+        }
+    }
+
+    fn render_once(
+        &mut self,
+        commands: &[DrawCmd],
+        canvas_w_pt: f32,
+        canvas_h_pt: f32,
+        y_offset_pt: f32,
+        global_opacity: f32,
+    ) -> WinResult<()> {
+        let opacity = global_opacity.clamp(0.0, 1.0);
+
+        // SAFETY: Clear backbuffer -> optional pre-glass D2D backgrounds -> HLSL glass -> D2D foreground -> Present.
         unsafe {
             let clear = [0.0f32, 0.0, 0.0, 0.0];
-            let mut glass_drawn = false;
             if let Some(ref rtv) = self.gpu.rtv {
                 self.gpu.d3d_ctx.ClearRenderTargetView(rtv, &clear);
-                if let Some(ref lg) = self.gpu.liquid_glass {
-                    glass_drawn = lg.draw_pills(
-                        &self.gpu.d3d_ctx,
-                        rtv,
-                        self.width_px,
-                        self.height_px,
+            }
+        }
+
+        if opacity > 0.005 {
+            match first_glass_pill_index(commands) {
+                Some(idx) if idx > 0 => {
+                    self.draw_d2d_batch(&commands[..idx], y_offset_pt, opacity, true)?;
+                    let glass_drawn = self.draw_glass_pills_range(
+                        &commands[idx..],
                         canvas_w_pt,
                         canvas_h_pt,
                         y_offset_pt,
                         opacity,
-                        &pills,
                     );
+                    self.draw_d2d_batch(&commands[idx..], y_offset_pt, opacity, glass_drawn)?;
+                }
+                _ => {
+                    let glass_drawn = self.draw_glass_pills_range(
+                        commands,
+                        canvas_w_pt,
+                        canvas_h_pt,
+                        y_offset_pt,
+                        opacity,
+                    );
+                    self.draw_d2d_batch(commands, y_offset_pt, opacity, glass_drawn)?;
                 }
             }
+        }
 
-            if opacity > 0.005 {
-                self.gpu.dc.BeginDraw();
-                self.gpu.dc.SetTransform(&Matrix3x2 {
-                    M11: 1.0,
-                    M12: 0.0,
-                    M21: 0.0,
-                    M22: 1.0,
-                    M31: 0.0,
-                    M32: y_offset_pt,
-                });
-
-                for cmd in commands {
-                    match cmd {
-                        DrawCmd::GlassPill {
-                            rect,
-                            radius,
-                            appearance,
-                        } => {
-                            if !glass_drawn {
-                                let rr = D2D1_ROUNDED_RECT {
-                                    rect: to_d2d_rect(*rect),
-                                    radiusX: *radius,
-                                    radiusY: *radius,
-                                };
-                                self.gpu.solid_brush.SetColor(&to_d2d_color(
-                                    appearance.tint.with_alpha(0.75),
-                                    opacity,
-                                ));
-                                self.gpu.dc.FillRoundedRectangle(&rr, &self.gpu.solid_brush);
-                                self.gpu
-                                    .solid_brush
-                                    .SetColor(&to_d2d_color(appearance.border, opacity));
-                                self.gpu.dc.DrawRoundedRectangle(
-                                    &rr,
-                                    &self.gpu.solid_brush,
-                                    appearance.border_width,
-                                    None,
-                                );
-                            }
-                        }
-                        DrawCmd::FillRoundedRect {
-                            rect,
-                            radius,
-                            color,
-                        } => {
-                            let rr = D2D1_ROUNDED_RECT {
-                                rect: to_d2d_rect(*rect),
-                                radiusX: *radius,
-                                radiusY: *radius,
-                            };
-                            self.gpu
-                                .solid_brush
-                                .SetColor(&to_d2d_color(*color, opacity));
-                            self.gpu.dc.FillRoundedRectangle(&rr, &self.gpu.solid_brush);
-                        }
-                        DrawCmd::StrokeRoundedRect {
-                            rect,
-                            radius,
-                            width,
-                            color,
-                        } => {
-                            let rr = D2D1_ROUNDED_RECT {
-                                rect: to_d2d_rect(*rect),
-                                radiusX: *radius,
-                                radiusY: *radius,
-                            };
-                            self.gpu
-                                .solid_brush
-                                .SetColor(&to_d2d_color(*color, opacity));
-                            self.gpu
-                                .dc
-                                .DrawRoundedRectangle(&rr, &self.gpu.solid_brush, *width, None);
-                        }
-                        DrawCmd::Icon {
-                            rect,
-                            icon_key,
-                            fallback_letter,
-                            radius,
-                        } => {
-                            if let Some(bmp) = self.icon_cache.get(icon_key) {
-                                let dst = to_d2d_rect(*rect);
-                                self.gpu.dc.DrawBitmap(
-                                    bmp,
-                                    Some(&dst),
-                                    opacity,
-                                    D2D1_INTERPOLATION_MODE_LINEAR,
-                                    None,
-                                    None,
-                                );
-                            } else if let Some((letter, bg)) = fallback_letter {
-                                let rr = D2D1_ROUNDED_RECT {
-                                    rect: to_d2d_rect(*rect),
-                                    radiusX: (*radius).max(7.0),
-                                    radiusY: (*radius).max(7.0),
-                                };
-                                self.gpu.solid_brush.SetColor(&to_d2d_color(*bg, opacity));
-                                self.gpu.dc.FillRoundedRectangle(&rr, &self.gpu.solid_brush);
-
-                                let style = TextStyle::new(
-                                    (rect.h * 0.48).clamp(10.0, 14.0),
-                                    700,
-                                    RgbaColor::rgb(255, 255, 255),
-                                )
-                                .centered();
-                                self.draw_text(*rect, letter, style, opacity);
-                            }
-                        }
-                        DrawCmd::Text { rect, text, style } => {
-                            self.draw_text(*rect, text, *style, opacity);
-                        }
-                    }
-                }
-
-                self.gpu.dc.SetTransform(&Matrix3x2::identity());
-                self.gpu.dc.EndDraw(None, None)?;
-            }
-
+        // SAFETY: Presenting the composition swapchain frame.
+        unsafe {
             self.gpu.swap_chain.Present(1, Default::default()).ok()?;
             Ok(())
         }
@@ -714,5 +772,74 @@ impl D2dOverlayRenderer {
                 D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
             );
         }
+    }
+}
+
+/// Returns the index of the first [`DrawCmd::GlassPill`] so opaque background primitives before it
+/// render beneath the HLSL glass pass instead of painting over it.
+#[must_use]
+pub fn first_glass_pill_index(commands: &[DrawCmd]) -> Option<usize> {
+    commands
+        .iter()
+        .position(|cmd| matches!(cmd, DrawCmd::GlassPill { .. }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dummy_glass() -> GlassAppearance {
+        GlassAppearance {
+            blur_sigma_pt: 2.6,
+            bevel_pt: 10.0,
+            refraction: 0.5,
+            dispersion: 0.25,
+            vibrancy: 1.5,
+            is_dark: true,
+            tint: RgbaColor::new(16, 18, 26, 32),
+            specular_rim: RgbaColor::new(255, 255, 255, 180),
+            border: RgbaColor::new(255, 255, 255, 60),
+            border_width: 0.75,
+            shadow_alpha: 0.35,
+        }
+    }
+
+    #[test]
+    fn first_glass_pill_index_distinguishes_overlay_and_studio_lists() {
+        assert_eq!(first_glass_pill_index(&[]), None);
+
+        let rect = Rect::new(0.0, 0.0, 100.0, 40.0);
+        let overlay = [
+            DrawCmd::GlassPill {
+                rect,
+                radius: 12.0,
+                appearance: dummy_glass(),
+            },
+            DrawCmd::Text {
+                rect,
+                text: "Kanso".into(),
+                style: TextStyle::new(12.0, 600, RgbaColor::rgb(255, 255, 255)),
+            },
+        ];
+        assert_eq!(first_glass_pill_index(&overlay), Some(0));
+
+        let studio = [
+            DrawCmd::FillRoundedRect {
+                rect,
+                radius: 0.0,
+                color: RgbaColor::rgb(16, 19, 27),
+            },
+            DrawCmd::FillRoundedRect {
+                rect,
+                radius: 12.0,
+                color: RgbaColor::rgb(26, 40, 68),
+            },
+            DrawCmd::GlassPill {
+                rect,
+                radius: 14.0,
+                appearance: dummy_glass(),
+            },
+        ];
+        assert_eq!(first_glass_pill_index(&studio), Some(2));
     }
 }
