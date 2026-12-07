@@ -45,6 +45,16 @@ const CMD_TOGGLE_SCREENSHOTS: u32 = 1032;
 const CMD_TOGGLE_NATIVE: u32 = 1033;
 const CMD_TOGGLE_METRICS: u32 = 1034;
 const CMD_RESET_ORDER: u32 = 1035;
+const CMD_TOGGLE_PINNED: u32 = 1036;
+const CMD_TOGGLE_WORK_AREA: u32 = 1037;
+const CMD_TOGGLE_SHORTCUTS: u32 = 1038;
+const CMD_HEIGHT_COMPACT: u32 = 1041;
+const CMD_HEIGHT_STANDARD: u32 = 1042;
+const CMD_HEIGHT_TALL: u32 = 1043;
+const CMD_RADIUS_SHARP: u32 = 1051;
+const CMD_RADIUS_SMOOTH: u32 = 1052;
+const CMD_RADIUS_PILL: u32 = 1053;
+const CMD_RESET_DEFAULTS: u32 = 1090;
 const CMD_RESTORE_QUIT: u32 = 1099;
 
 const CMD_ENTRY_FOCUS: u32 = 2001;
@@ -122,7 +132,7 @@ fn compute_overlay_bounds_px(
     cfg: &ReplacementTaskbarConfig,
     monitor: MonitorGeometry,
 ) -> (i32, i32, i32, i32, f32, f32) {
-    let canvas_h_pt = (cfg.bar_height.clamp(42.0, 64.0) + cfg.effective_margin() + 8.0).ceil();
+    let canvas_h_pt = cfg.canvas_height_pt().ceil();
     let canvas_h_px = ((canvas_h_pt * monitor.scale).round() as i32).max(24);
     let y_px = match cfg.position {
         BarPosition::Bottom => monitor.top_px + monitor.height_px - canvas_h_px,
@@ -475,6 +485,42 @@ fn build_bar_context_menu(cfg: &ReplacementTaskbarConfig) -> Vec<MenuItem> {
                 },
             ],
         },
+        MenuItem::Submenu {
+            label: "Dimensions".to_owned(),
+            items: vec![
+                MenuItem::Action {
+                    id: CMD_HEIGHT_COMPACT,
+                    label: "Height: Compact (44 pt)".to_owned(),
+                    checked: (cfg.bar_height - 44.0).abs() < 2.0,
+                },
+                MenuItem::Action {
+                    id: CMD_HEIGHT_STANDARD,
+                    label: "Height: Standard (50 pt)".to_owned(),
+                    checked: (cfg.bar_height - 50.0).abs() < 2.0,
+                },
+                MenuItem::Action {
+                    id: CMD_HEIGHT_TALL,
+                    label: "Height: Tall (58 pt)".to_owned(),
+                    checked: (cfg.bar_height - 58.0).abs() < 2.0,
+                },
+                MenuItem::Separator,
+                MenuItem::Action {
+                    id: CMD_RADIUS_SHARP,
+                    label: "Corners: Sharp (8 pt)".to_owned(),
+                    checked: (cfg.corner_radius - 8.0).abs() < 2.0,
+                },
+                MenuItem::Action {
+                    id: CMD_RADIUS_SMOOTH,
+                    label: "Corners: Smooth (17 pt)".to_owned(),
+                    checked: (cfg.corner_radius - 17.0).abs() < 2.0,
+                },
+                MenuItem::Action {
+                    id: CMD_RADIUS_PILL,
+                    label: "Corners: Pill (24 pt)".to_owned(),
+                    checked: (cfg.corner_radius - 24.0).abs() < 2.0,
+                },
+            ],
+        },
         MenuItem::Separator,
         MenuItem::Action {
             id: CMD_POS_TOGGLE,
@@ -496,18 +542,39 @@ fn build_bar_context_menu(cfg: &ReplacementTaskbarConfig) -> Vec<MenuItem> {
             checked: cfg.hide_in_screenshots,
         },
         MenuItem::Action {
+            id: CMD_TOGGLE_PINNED,
+            label: "Show Pinned Apps".to_owned(),
+            checked: cfg.show_pinned_apps,
+        },
+        MenuItem::Action {
             id: CMD_TOGGLE_METRICS,
             label: "Show CPU / RAM Telemetry".to_owned(),
             checked: cfg.show_system_metrics,
+        },
+        MenuItem::Action {
+            id: CMD_TOGGLE_SHORTCUTS,
+            label: "Enable Win + 1..0 Shortcuts".to_owned(),
+            checked: cfg.enable_win_number_shortcuts,
+        },
+        MenuItem::Action {
+            id: CMD_TOGGLE_WORK_AREA,
+            label: "Reserve Screen Work Area".to_owned(),
+            checked: cfg.reserve_work_area,
         },
         MenuItem::Action {
             id: CMD_TOGGLE_NATIVE,
             label: "Hide Native Windows Taskbar".to_owned(),
             checked: cfg.hide_native_taskbar,
         },
+        MenuItem::Separator,
         MenuItem::Action {
             id: CMD_RESET_ORDER,
             label: "Reset Icon Order".to_owned(),
+            checked: false,
+        },
+        MenuItem::Action {
+            id: CMD_RESET_DEFAULTS,
+            label: "Reset Settings to Defaults".to_owned(),
             checked: false,
         },
         MenuItem::Separator,
@@ -962,6 +1029,7 @@ fn main() {
                             &mut renderer,
                             &shared_config,
                             &shared_order,
+                            &hotkeys_enabled,
                             &auto_hide_revealed,
                             &mut bar_visible,
                             &mut canvas_w_pt,
@@ -982,6 +1050,7 @@ fn main() {
                         &mut renderer,
                         &shared_config,
                         &shared_order,
+                        &hotkeys_enabled,
                         &auto_hide_revealed,
                         &mut bar_visible,
                         &mut canvas_w_pt,
@@ -1063,6 +1132,7 @@ fn handle_bar_menu_command(
     renderer: &mut D2dOverlayRenderer,
     shared_config: &Arc<Mutex<ReplacementTaskbarConfig>>,
     shared_order: &Arc<Mutex<Vec<String>>>,
+    hotkeys_enabled: &Arc<AtomicBool>,
     auto_hide_revealed: &Arc<AtomicBool>,
     bar_visible: &mut bool,
     canvas_w_pt: &mut f32,
@@ -1101,6 +1171,24 @@ fn handle_bar_menu_command(
         CMD_THEME_MIDNIGHT => cfg.theme = BarTheme::MidnightFrost,
         CMD_THEME_EMERALD => cfg.theme = BarTheme::EmeraldCarbon,
         CMD_THEME_DAYLIGHT => cfg.theme = BarTheme::DaylightGlass,
+        CMD_HEIGHT_COMPACT => {
+            cfg.bar_height = 44.0;
+            reposition = true;
+            sync_shell = true;
+        }
+        CMD_HEIGHT_STANDARD => {
+            cfg.bar_height = 50.0;
+            reposition = true;
+            sync_shell = true;
+        }
+        CMD_HEIGHT_TALL => {
+            cfg.bar_height = 58.0;
+            reposition = true;
+            sync_shell = true;
+        }
+        CMD_RADIUS_SHARP => cfg.corner_radius = 8.0,
+        CMD_RADIUS_SMOOTH => cfg.corner_radius = 17.0,
+        CMD_RADIUS_PILL => cfg.corner_radius = 24.0,
         CMD_POS_TOGGLE => {
             cfg.position = match cfg.position {
                 BarPosition::Bottom => BarPosition::Top,
@@ -1121,8 +1209,19 @@ fn handle_bar_menu_command(
             cfg.hide_in_screenshots = !cfg.hide_in_screenshots;
             window.set_exclude_from_capture(cfg.hide_in_screenshots);
         }
+        CMD_TOGGLE_PINNED => {
+            cfg.show_pinned_apps = !cfg.show_pinned_apps;
+        }
         CMD_TOGGLE_METRICS => {
             cfg.show_system_metrics = !cfg.show_system_metrics;
+        }
+        CMD_TOGGLE_SHORTCUTS => {
+            cfg.enable_win_number_shortcuts = !cfg.enable_win_number_shortcuts;
+            hotkeys_enabled.store(cfg.enable_win_number_shortcuts, Ordering::Release);
+        }
+        CMD_TOGGLE_WORK_AREA => {
+            cfg.reserve_work_area = !cfg.reserve_work_area;
+            sync_shell = true;
         }
         CMD_TOGGLE_NATIVE => {
             cfg.hide_native_taskbar = !cfg.hide_native_taskbar;
@@ -1133,6 +1232,15 @@ fn handle_bar_menu_command(
                 order.clear();
                 save_custom_order(&order);
             }
+        }
+        CMD_RESET_DEFAULTS => {
+            *cfg = ReplacementTaskbarConfig::default();
+            *bar_visible = !cfg.auto_hide;
+            auto_hide_revealed.store(!cfg.auto_hide, Ordering::Release);
+            hotkeys_enabled.store(cfg.enable_win_number_shortcuts, Ordering::Release);
+            window.set_exclude_from_capture(cfg.hide_in_screenshots);
+            reposition = true;
+            sync_shell = true;
         }
         _ => {}
     }

@@ -2,56 +2,36 @@
 
 use kanso_core::RgbaColor;
 use kanso_taskbar::{
-    BarLayout, BarPosition, BarThemePalette, ReplacementTaskbarConfig, TaskbarEntry,
+    BarLayout, BarPosition, BarThemePalette, ReplacementTaskbarConfig, TOOLTIP_HEADROOM_PT,
+    TaskbarEntry, shortcut_label_for_index,
 };
 use kanso_ui::{Align, GlassAppearance, Insets, TextStyle, UiNode};
 use kanso_win32::SystemMetricsSnapshot;
 
-fn glass_for_config(cfg: &ReplacementTaskbarConfig, pal: BarThemePalette) -> GlassAppearance {
+/// Maps [`ReplacementTaskbarConfig::resolved_glass_params`] directly to [`GlassAppearance`]
+/// so both presets and fine-grained frost/refraction/tint controls drive the HLSL Liquid Glass shader.
+#[must_use]
+pub fn glass_for_config(cfg: &ReplacementTaskbarConfig, pal: BarThemePalette) -> GlassAppearance {
     let gp = cfg.resolved_glass_params();
-    use kanso_taskbar::GlassStyle;
 
-    // Calibrate true iOS 26 Liquid Glass: crystal-clear optical center, vivid backdrop color bleed,
-    // sheer tint, curved Snell edge refraction, and subtle RGB prism dispersion.
-    let (blur_sigma_pt, refraction, dispersion, vibrancy, tint_alpha, rim_alpha) =
-        match cfg.glass_style {
-            GlassStyle::LiquidGlass => (
-                2.6,
-                0.52,
-                0.26,
-                1.52,
-                if pal.dark { 0.11 } else { 0.16 },
-                if pal.dark { 0.72 } else { 0.92 },
-            ),
-            GlassStyle::CrystalPrism => (
-                1.1,
-                0.68,
-                0.42,
-                1.62,
-                if pal.dark { 0.06 } else { 0.10 },
-                if pal.dark { 0.88 } else { 1.0 },
-            ),
-            GlassStyle::FrozenGlass => (
-                12.5,
-                0.20,
-                0.06,
-                1.28,
-                if pal.dark { 0.28 } else { 0.42 },
-                if pal.dark { 0.52 } else { 0.78 },
-            ),
-            GlassStyle::SmokedGlass => (
-                9.5,
-                0.14,
-                0.04,
-                1.15,
-                if pal.dark { 0.48 } else { 0.55 },
-                if pal.dark { 0.36 } else { 0.62 },
-            ),
-        };
+    let blur_sigma_pt = (0.8 + gp.frost.powf(1.5) * 14.5).clamp(0.8, 16.0);
+    let refraction = ((gp.depth_pt / 18.0) * 0.72 + (gp.magnification - 1.0) * 4.5).clamp(0.08, 0.85);
+    let dispersion = (gp.dispersion * 1.65).clamp(0.0, 0.75);
+    let vibrancy = (1.62 - gp.frost * 0.36).clamp(1.12, 1.65);
+    let tint_alpha = if pal.dark {
+        (gp.tint_amount * 0.95).clamp(0.05, 0.55)
+    } else {
+        (gp.tint_amount * 1.15 + 0.04).clamp(0.08, 0.62)
+    };
+    let rim_alpha = if pal.dark {
+        (gp.rim * 0.72).clamp(0.22, 0.95)
+    } else {
+        (gp.rim * 0.88).clamp(0.35, 1.0)
+    };
 
     GlassAppearance {
         blur_sigma_pt,
-        bevel_pt: gp.bevel_pt.clamp(6.0, 16.0),
+        bevel_pt: gp.bevel_pt.clamp(4.0, 18.0),
         refraction,
         dispersion,
         vibrancy,
@@ -358,6 +338,90 @@ fn build_right_cluster(
         .child(show_desktop)
 }
 
+fn truncate_tooltip(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
+
+fn build_tooltip_band(
+    entries: &[TaskbarEntry],
+    hovered_id: Option<&str>,
+    dragging_id: Option<&str>,
+    cfg: &ReplacementTaskbarConfig,
+    pal: BarThemePalette,
+    glass: GlassAppearance,
+    canvas_w_pt: f32,
+) -> UiNode {
+    let mut band = UiNode::row()
+        .size(canvas_w_pt, TOOLTIP_HEADROOM_PT)
+        .justify(Align::Center)
+        .align_items(Align::Center);
+
+    if dragging_id.is_some() {
+        return band;
+    }
+
+    let hovered_entry = hovered_id
+        .and_then(|id| id.strip_prefix("entry:"))
+        .and_then(|entry_id| {
+            entries
+                .iter()
+                .take(15)
+                .enumerate()
+                .find(|(_, e)| e.id == entry_id)
+        });
+
+    if let Some((idx, entry)) = hovered_entry {
+        let mut pill = UiNode::row()
+            .h(28.0)
+            .pad(Insets::xy(10.0, 0.0))
+            .gap(7.0)
+            .radius(9.5)
+            .align_items(Align::Center)
+            .glass(GlassAppearance {
+                bevel_pt: (glass.bevel_pt * 0.65).clamp(4.0, 12.0),
+                dispersion: glass.dispersion * 0.65,
+                shadow_alpha: glass.shadow_alpha * 0.85,
+                ..glass
+            });
+        // Tooltips are visual-only overlays and should remain click-through.
+        pill.interactive_surface = false;
+
+        if cfg.enable_win_number_shortcuts
+            && let Some(badge) = shortcut_label_for_index(idx)
+        {
+            pill = pill.child(
+                UiNode::row()
+                    .h(18.0)
+                    .pad(Insets::xy(5.0, 0.0))
+                    .radius(5.0)
+                    .align_items(Align::Center)
+                    .fill(pal.active_chip_bg)
+                    .border(0.6, pal.border.with_alpha(0.75))
+                    .child(UiNode::label(
+                        badge,
+                        TextStyle::new(9.5, 650, pal.text).tabular(),
+                    )),
+            );
+        }
+
+        let tip_text = truncate_tooltip(&entry.tooltip, 52);
+        pill = pill.child(UiNode::label(
+            tip_text,
+            TextStyle::new(10.5, 550, pal.text),
+        ));
+
+        band = band.child(pill);
+    }
+
+    band
+}
+
 /// Builds the complete declarative `UiNode` tree for the taskbar overlay canvas.
 #[must_use]
 pub fn build_taskbar_tree(
@@ -381,6 +445,15 @@ pub fn build_taskbar_tree(
     let bar_h = cfg.bar_height.clamp(42.0, 64.0);
     let radius = cfg.effective_radius();
 
+    let tooltip_band = build_tooltip_band(
+        entries,
+        hovered_id,
+        dragging_id,
+        cfg,
+        pal,
+        glass,
+        canvas_w_pt,
+    );
     let left_cluster = build_left_cluster(pal, hovered_id);
     let center_dock = build_center_dock(entries, hovered_id, dragging_id, pal, bar_h, radius);
     let right_cluster = build_right_cluster(telemetry, cfg, pal, hovered_id);
@@ -474,29 +547,26 @@ pub fn build_taskbar_tree(
             bottom: 0.0,
         },
     };
-    let v_align = match cfg.position {
-        BarPosition::Bottom => Align::End,
-        BarPosition::Top => Align::Start,
-    };
-
-    UiNode::col()
+    let root = UiNode::col()
         .size(canvas_w_pt, canvas_h_pt)
         .pad(root_pad)
-        .justify(v_align)
-        .align_items(Align::Stretch)
-        .child(strip)
+        .align_items(Align::Stretch);
+
+    match cfg.position {
+        BarPosition::Bottom => root.justify(Align::End).child(tooltip_band).child(strip),
+        BarPosition::Top => root.justify(Align::Start).child(strip).child(tooltip_band),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kanso_taskbar::sample_taskbar_entries;
+    use kanso_taskbar::{BarTheme, GlassStyle, sample_taskbar_entries};
+    use kanso_ui::DrawCmd;
     use kanso_ui::layout::compute_layout;
 
-    #[test]
-    fn taskbar_tree_renders_all_layouts_and_click_through_when_hidden() {
-        let entries = sample_taskbar_entries();
-        let telemetry = SystemMetricsSnapshot {
+    fn sample_telemetry() -> SystemMetricsSnapshot {
+        SystemMetricsSnapshot {
             cpu_usage_pct: 14.0,
             memory_load_pct: 52,
             memory_used_gb: 8.3,
@@ -505,23 +575,143 @@ mod tests {
             date_short: "Mon, Dec 7".to_owned(),
             battery_pct: Some(88),
             battery_charging: false,
-        };
+        }
+    }
+
+    #[test]
+    fn taskbar_tree_renders_all_layouts_edges_and_click_through_when_hidden() {
+        let entries = sample_taskbar_entries();
+        let telemetry = sample_telemetry();
 
         let mut cfg = ReplacementTaskbarConfig::default();
-        for layout in [BarLayout::SplitIslands, BarLayout::FloatingDock, BarLayout::FullBar] {
-            cfg.layout = layout;
-            let tree = build_taskbar_tree(&cfg, &entries, &telemetry, None, None, true, 1707.0, 62.0);
-            let res = compute_layout(&tree, 1707.0, 62.0);
-            assert!(res.hit_regions.iter().any(|h| h.id == "btn-win-start"));
-            assert!(res.hit_regions.iter().any(|h| h.id == "btn-clock-notify"));
-            assert!(res.hit_regions.iter().any(|h| h.id == "entry:sample-zen"));
+        for position in [BarPosition::Bottom, BarPosition::Top] {
+            cfg.position = position;
+            for layout in [BarLayout::SplitIslands, BarLayout::FloatingDock, BarLayout::FullBar] {
+                cfg.layout = layout;
+                let h = cfg.canvas_height_pt();
+                let tree = build_taskbar_tree(&cfg, &entries, &telemetry, None, None, true, 1707.0, h);
+                let res = compute_layout(&tree, 1707.0, h);
+                assert!(res.hit_regions.iter().any(|r| r.id == "btn-win-start"));
+                assert!(res.hit_regions.iter().any(|r| r.id == "btn-clock-notify"));
+                assert!(res.hit_regions.iter().any(|r| r.id == "entry:sample-zen"));
+            }
         }
 
         // Hidden bar must have zero interactive rects (100% click-through).
+        let h = cfg.canvas_height_pt();
         let hidden_tree =
-            build_taskbar_tree(&cfg, &entries, &telemetry, None, None, false, 1707.0, 62.0);
-        let hidden_res = compute_layout(&hidden_tree, 1707.0, 62.0);
+            build_taskbar_tree(&cfg, &entries, &telemetry, None, None, false, 1707.0, h);
+        let hidden_res = compute_layout(&hidden_tree, 1707.0, h);
         assert!(hidden_res.interactive_rects.is_empty());
         assert!(hidden_res.commands.is_empty());
+    }
+
+    #[test]
+    fn hovering_dock_entry_renders_tooltip_and_win_number_shortcut_badge() {
+        let entries = sample_taskbar_entries();
+        let telemetry = sample_telemetry();
+        let mut cfg = ReplacementTaskbarConfig::default();
+        let h = cfg.canvas_height_pt();
+
+        // Slot index 1 (`sample-zen`) should display "Win+2" and its tooltip text.
+        let tree = build_taskbar_tree(
+            &cfg,
+            &entries,
+            &telemetry,
+            Some("entry:sample-zen"),
+            None,
+            true,
+            1707.0,
+            h,
+        );
+        let res = compute_layout(&tree, 1707.0, h);
+        let texts: Vec<&str> = res
+            .commands
+            .iter()
+            .filter_map(|c| match c {
+                DrawCmd::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(texts.contains(&"Win+2"), "expected Win+2 badge, got {texts:?}");
+        assert!(
+            texts.iter().any(|t| t.contains("Zen Browser")),
+            "expected tooltip text, got {texts:?}"
+        );
+
+        // Disabling shortcuts hides the "Win+2" keycap while keeping the tooltip.
+        cfg.enable_win_number_shortcuts = false;
+        let tree_no_hk = build_taskbar_tree(
+            &cfg,
+            &entries,
+            &telemetry,
+            Some("entry:sample-zen"),
+            None,
+            true,
+            1707.0,
+            h,
+        );
+        let res_no_hk = compute_layout(&tree_no_hk, 1707.0, h);
+        let texts_no_hk: Vec<&str> = res_no_hk
+            .commands
+            .iter()
+            .filter_map(|c| match c {
+                DrawCmd::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(!texts_no_hk.contains(&"Win+2"));
+        assert!(texts_no_hk.iter().any(|t| t.contains("Zen Browser")));
+    }
+
+    #[test]
+    fn glass_for_config_respects_resolved_glass_params_and_custom_overrides() {
+        let mut cfg = ReplacementTaskbarConfig::default();
+        cfg.select_glass_style(GlassStyle::LiquidGlass);
+        let pal = cfg.theme.palette();
+
+        let low_frost = {
+            cfg.glass_frost = 0.15;
+            glass_for_config(&cfg, pal)
+        };
+        let high_frost = {
+            cfg.glass_frost = 0.90;
+            glass_for_config(&cfg, pal)
+        };
+        assert!(high_frost.blur_sigma_pt > low_frost.blur_sigma_pt);
+
+        let low_ref = {
+            cfg.glass_refraction = 0.10;
+            glass_for_config(&cfg, pal)
+        };
+        let high_ref = {
+            cfg.glass_refraction = 0.95;
+            glass_for_config(&cfg, pal)
+        };
+        assert!(high_ref.refraction > low_ref.refraction);
+        assert!(high_ref.dispersion > low_ref.dispersion);
+
+        let prism_tint = {
+            cfg.select_glass_style(GlassStyle::CrystalPrism);
+            glass_for_config(&cfg, pal)
+        };
+        let smoked_tint = {
+            cfg.select_glass_style(GlassStyle::SmokedGlass);
+            glass_for_config(&cfg, pal)
+        };
+        assert!(smoked_tint.tint.a > prism_tint.tint.a);
+    }
+
+    #[test]
+    fn dark_and_daylight_themes_render_distinct_glass_surfaces() {
+        let mut cfg = ReplacementTaskbarConfig::default();
+        cfg.theme = BarTheme::ObsidianGlass;
+        let dark_g = glass_for_config(&cfg, cfg.theme.palette());
+        assert!(dark_g.is_dark);
+
+        cfg.theme = BarTheme::DaylightGlass;
+        let light_g = glass_for_config(&cfg, cfg.theme.palette());
+        assert!(!light_g.is_dark);
+        assert_ne!(dark_g.tint, light_g.tint);
     }
 }
