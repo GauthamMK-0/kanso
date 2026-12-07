@@ -172,7 +172,8 @@ pub fn init_com_apartment() {
     }
 }
 
-/// Enumerates real visible, uncloaked, non-tool top-level windows currently open on the desktop.
+/// Enumerates real visible, uncloaked, non-tool top-level windows currently open on the desktop,
+/// excluding any window belonging to `exclude_pid`.
 #[must_use]
 pub fn enumerate_taskbar_windows(exclude_pid: u32) -> Vec<DesktopWindow> {
     #[cfg(target_os = "windows")]
@@ -182,6 +183,22 @@ pub fn enumerate_taskbar_windows(exclude_pid: u32) -> Vec<DesktopWindow> {
     #[cfg(not(target_os = "windows"))]
     {
         let _ = exclude_pid;
+        Vec::new()
+    }
+}
+
+/// Enumerates real visible, uncloaked, non-tool top-level windows currently open on the desktop,
+/// excluding specific `HWND`s (such as the taskbar overlay itself) while keeping same-process
+/// application windows like Kanso Studio visible in the taskbar.
+#[must_use]
+pub fn enumerate_taskbar_windows_excluding(exclude_hwnds: &[isize]) -> Vec<DesktopWindow> {
+    #[cfg(target_os = "windows")]
+    {
+        win_imp::enumerate_taskbar_windows_excluding(exclude_hwnds)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = exclude_hwnds;
         Vec::new()
     }
 }
@@ -299,8 +316,9 @@ mod win_imp {
         }
     }
 
-    struct EnumState {
+    struct EnumState<'a> {
         exclude_pid: u32,
+        exclude_hwnds: &'a [isize],
         foreground: HWND,
         out: Vec<DesktopWindow>,
     }
@@ -422,7 +440,10 @@ mod win_imp {
 
     unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
         // SAFETY: `lparam` points to `EnumState` alive on the stack for the duration of `EnumWindows`.
-        let state = unsafe { &mut *(lparam as *mut EnumState) };
+        let state = unsafe { &mut *(lparam as *mut EnumState<'_>) };
+        if state.exclude_hwnds.contains(&(hwnd as isize)) {
+            return 1;
+        }
         if !is_taskbar_eligible(hwnd) {
             return 1;
         }
@@ -432,7 +453,7 @@ mod win_imp {
         unsafe {
             GetWindowThreadProcessId(hwnd, &raw mut pid);
         }
-        if pid == 0 || pid == state.exclude_pid {
+        if pid == 0 || (state.exclude_pid != 0 && pid == state.exclude_pid) {
             return 1;
         }
 
@@ -479,6 +500,22 @@ mod win_imp {
         let foreground = unsafe { GetForegroundWindow() };
         let mut state = EnumState {
             exclude_pid,
+            exclude_hwnds: &[],
+            foreground,
+            out: Vec::new(),
+        };
+        // SAFETY: `&raw mut state` stays valid until `EnumWindows` returns.
+        unsafe {
+            EnumWindows(Some(enum_proc), (&raw mut state) as LPARAM);
+        }
+        state.out
+    }
+
+    pub fn enumerate_taskbar_windows_excluding(exclude_hwnds: &[isize]) -> Vec<DesktopWindow> {
+        let foreground = unsafe { GetForegroundWindow() };
+        let mut state = EnumState {
+            exclude_pid: 0,
+            exclude_hwnds,
             foreground,
             out: Vec::new(),
         };
@@ -837,7 +874,13 @@ mod win_imp {
             .to_ascii_lowercase();
         matches!(
             stem.as_str(),
-            "applicationframehost" | "javaw" | "java" | "pythonw" | "python" | "electron"
+            "applicationframehost"
+                | "javaw"
+                | "java"
+                | "pythonw"
+                | "python"
+                | "electron"
+                | "kanso-daemon"
         )
     }
 
@@ -922,5 +965,171 @@ mod tests {
         ];
         let out = downsample_rgba_box(&src, 2, 2, 1, 1);
         assert_eq!(out, vec![255, 255, 255, 128]);
+    }
+
+    #[cfg(target_os = "windows")]
+    mod win_tests {
+        use super::*;
+        use std::mem::size_of;
+        use std::ptr::null_mut;
+        use std::sync::Mutex;
+        use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+        use windows_sys::Win32::Graphics::Gdi::{CreateBitmap, DeleteObject};
+        use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CW_USEDEFAULT, CreateIconIndirect, CreateWindowExW, DefWindowProcW, DestroyIcon,
+            DestroyWindow, HICON, ICON_BIG, ICONINFO, IsIconic, RegisterClassExW, SW_MINIMIZE,
+            SW_SHOW, SW_SHOWNOACTIVATE, SendMessageW, ShowWindow, WM_SETICON, WNDCLASSEXW,
+            WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW, WS_POPUP,
+        };
+
+        static WIN_ENUM_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+        unsafe extern "system" fn test_wnd_proc(
+            hwnd: HWND,
+            msg: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+        ) -> LRESULT {
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+
+        struct TestWindow {
+            hwnd: HWND,
+        }
+
+        impl TestWindow {
+            fn create(title: &str, ex_style: u32, style: u32, show_cmd: i32) -> Self {
+                let class_name: Vec<u16> = "KansoWin32EnumTestClass\0".encode_utf16().collect();
+                let title_w: Vec<u16> = format!("{title}\0").encode_utf16().collect();
+                // SAFETY: Creating a test HWND owned by `TestWindow` and cleaned up in `Drop`.
+                unsafe {
+                    let hinstance = GetModuleHandleW(null_mut());
+                    let mut wc: WNDCLASSEXW = std::mem::zeroed();
+                    wc.cbSize = size_of::<WNDCLASSEXW>() as u32;
+                    wc.lpfnWndProc = Some(test_wnd_proc);
+                    wc.hInstance = hinstance;
+                    wc.lpszClassName = class_name.as_ptr();
+                    let _ = RegisterClassExW(&raw const wc);
+
+                    let hwnd = CreateWindowExW(
+                        ex_style,
+                        class_name.as_ptr(),
+                        title_w.as_ptr(),
+                        style,
+                        CW_USEDEFAULT,
+                        CW_USEDEFAULT,
+                        320,
+                        240,
+                        null_mut(),
+                        null_mut(),
+                        hinstance,
+                        null_mut(),
+                    );
+                    assert!(!hwnd.is_null(), "CreateWindowExW failed for {title}");
+                    let _ = ShowWindow(hwnd, show_cmd);
+                    Self { hwnd }
+                }
+            }
+
+            fn hwnd_raw(&self) -> isize {
+                self.hwnd as isize
+            }
+        }
+
+        impl Drop for TestWindow {
+            fn drop(&mut self) {
+                // SAFETY: Destroying test HWND created in `TestWindow::create`.
+                unsafe {
+                    let _ = DestroyWindow(self.hwnd);
+                }
+            }
+        }
+
+        #[test]
+        fn enumerate_excluding_hwnd_includes_same_process_studio_window_and_excludes_overlay() {
+            let _guard = WIN_ENUM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let studio = TestWindow::create("Kanso Studio", 0, WS_OVERLAPPEDWINDOW, SW_SHOW);
+            let overlay = TestWindow::create(
+                "Kanso Taskbar",
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                WS_POPUP,
+                SW_SHOWNOACTIVATE,
+            );
+
+            let listed = enumerate_taskbar_windows_excluding(&[overlay.hwnd_raw()]);
+            assert!(
+                listed.iter().any(|w| w.hwnd == studio.hwnd_raw()),
+                "same-process Studio window should appear in taskbar enumeration: {listed:?}"
+            );
+            assert!(
+                !listed.iter().any(|w| w.hwnd == overlay.hwnd_raw()),
+                "excluded overlay HWND must not appear in taskbar enumeration: {listed:?}"
+            );
+
+            // Minimized Studio must still remain in the taskbar and restore via `focus_window`.
+            unsafe {
+                let _ = ShowWindow(studio.hwnd, SW_MINIMIZE);
+            }
+            let listed_min = enumerate_taskbar_windows_excluding(&[overlay.hwnd_raw()]);
+            let studio_min = listed_min
+                .iter()
+                .find(|w| w.hwnd == studio.hwnd_raw())
+                .expect("minimized Studio window should still be enumerated");
+            assert!(studio_min.is_minimized);
+
+            crate::actions::focus_window(studio.hwnd_raw());
+            unsafe {
+                assert_eq!(IsIconic(studio.hwnd), 0);
+            }
+
+            // Legacy PID exclusion still excludes same-process windows when requested.
+            let pid_excluded = enumerate_taskbar_windows(std::process::id());
+            assert!(!pid_excluded.iter().any(|w| w.hwnd == studio.hwnd_raw()));
+
+            let studio_hwnd = studio.hwnd_raw();
+            drop(studio);
+            let after_drop = enumerate_taskbar_windows_excluding(&[overlay.hwnd_raw()]);
+            assert!(!after_drop.iter().any(|w| w.hwnd == studio_hwnd));
+        }
+
+        #[test]
+        fn kanso_daemon_prefers_window_icon_via_wm_geticon() {
+            let _guard = WIN_ENUM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let win = TestWindow::create("Kanso Studio", 0, WS_OVERLAPPEDWINDOW, SW_SHOW);
+
+            // SAFETY: Creating a solid 16×16 HICON and attaching it via `WM_SETICON`.
+            let hicon: HICON = unsafe {
+                let bgra = vec![0xFFu8; 16 * 16 * 4];
+                let color_bm = CreateBitmap(16, 16, 1, 32, bgra.as_ptr().cast());
+                let mask_bits = [0u8; 32];
+                let mask_bm = CreateBitmap(16, 16, 1, 1, mask_bits.as_ptr().cast());
+                let info = ICONINFO {
+                    fIcon: 1,
+                    xHotspot: 0,
+                    yHotspot: 0,
+                    hbmMask: mask_bm,
+                    hbmColor: color_bm,
+                };
+                let icon = CreateIconIndirect(&raw const info);
+                let _ = DeleteObject(color_bm);
+                let _ = DeleteObject(mask_bm);
+                assert!(!icon.is_null());
+                SendMessageW(win.hwnd, WM_SETICON, ICON_BIG as usize, icon as isize);
+                icon
+            };
+
+            let rgba = extract_window_icon_rgba(
+                win.hwnd_raw(),
+                "C:\\Program Files\\Kanso\\kanso-daemon.exe",
+            );
+            unsafe {
+                let _ = DestroyIcon(hicon);
+            }
+
+            let rgba = rgba.expect("expected WM_GETICON RGBA for kanso-daemon");
+            assert_eq!(rgba.len(), (ICON_EXPORT_SIZE * ICON_EXPORT_SIZE * 4) as usize);
+            assert!(rgba.chunks_exact(4).any(|px| px[3] > 0));
+        }
     }
 }

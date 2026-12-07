@@ -44,6 +44,6 @@ pub use shell::{
 pub use telemetry::{SystemMetricsSnapshot, SystemTelemetrySampler};
 pub use windows::{
     DesktopWindow, ICON_EXPORT_SIZE, PinnedShortcut, discover_pinned_shortcuts,
-    downsample_rgba_box, enumerate_taskbar_windows, extract_file_icon_rgba,
-    extract_window_icon_rgba, init_com_apartment,
+    downsample_rgba_box, enumerate_taskbar_windows, enumerate_taskbar_windows_excluding,
+    extract_file_icon_rgba, extract_window_icon_rgba, init_com_apartment,
 };

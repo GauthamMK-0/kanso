@@ -119,45 +119,63 @@ mod win_imp {
     };
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId, IsIconic, PostMessageW,
-        SW_MINIMIZE, SW_RESTORE, SW_SHOWNORMAL, SetForegroundWindow, ShowWindow, WM_CLOSE,
+        ASFW_ANY, AllowSetForegroundWindow, BringWindowToTop, GetForegroundWindow,
+        GetWindowThreadProcessId, IsIconic, IsWindow, PostMessageW, SW_MINIMIZE, SW_RESTORE,
+        SW_SHOWNORMAL, SetForegroundWindow, ShowWindow, SwitchToThisWindow, WM_CLOSE,
     };
 
     pub fn focus_window(hwnd_val: isize) {
         let hwnd = hwnd_val as HWND;
-        if hwnd.is_null() {
-            return;
-        }
-        // SAFETY: Standard Win32 foreground/restore management with temporary thread-input attach.
+        // SAFETY: Validating live HWND and performing standard Win32 restore/foreground activation.
         unsafe {
-            let fg = GetForegroundWindow();
+            if hwnd.is_null() || IsWindow(hwnd) == 0 {
+                return;
+            }
             if IsIconic(hwnd) != 0 {
                 ShowWindow(hwnd, SW_RESTORE);
             }
 
+            let _ = AllowSetForegroundWindow(ASFW_ANY);
+
+            let fg = GetForegroundWindow();
             let cur_tid = GetCurrentThreadId();
             let fg_tid = if !fg.is_null() {
                 GetWindowThreadProcessId(fg, std::ptr::null_mut())
             } else {
                 0
             };
-            let attached =
+            let target_tid = GetWindowThreadProcessId(hwnd, std::ptr::null_mut());
+
+            let attached_fg =
                 fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, 1) != 0;
+            let attached_target = target_tid != 0
+                && target_tid != cur_tid
+                && target_tid != fg_tid
+                && AttachThreadInput(cur_tid, target_tid, 1) != 0;
+
             BringWindowToTop(hwnd);
-            SetForegroundWindow(hwnd);
-            if attached {
+            let ok = SetForegroundWindow(hwnd) != 0;
+
+            if attached_target {
+                AttachThreadInput(cur_tid, target_tid, 0);
+            }
+            if attached_fg {
                 AttachThreadInput(cur_tid, fg_tid, 0);
+            }
+
+            if !ok || GetForegroundWindow() != hwnd {
+                SwitchToThisWindow(hwnd, 1);
             }
         }
     }
 
     pub fn focus_or_toggle_window(hwnd_val: isize) {
         let hwnd = hwnd_val as HWND;
-        if hwnd.is_null() {
-            return;
-        }
         // SAFETY: Standard Win32 minimize check before delegating to `focus_window`.
         unsafe {
+            if hwnd.is_null() || IsWindow(hwnd) == 0 {
+                return;
+            }
             let fg = GetForegroundWindow();
             if fg == hwnd && IsIconic(hwnd) == 0 {
                 ShowWindow(hwnd, SW_MINIMIZE);
