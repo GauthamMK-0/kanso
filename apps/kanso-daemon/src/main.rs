@@ -873,7 +873,10 @@ fn main() {
         for ev in events {
             match ev {
                 OverlayEvent::Quit => break 'main_loop,
-                OverlayEvent::Wake => {}
+                OverlayEvent::Wake
+                | OverlayEvent::CaptureLost
+                | OverlayEvent::DisplayChanged
+                | OverlayEvent::TaskbarCreated => {}
                 OverlayEvent::MouseLeave => {
                     if hovered_id.is_some() {
                         hovered_id = None;

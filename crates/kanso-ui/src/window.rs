@@ -1,11 +1,14 @@
 //! Lightweight Win32 DirectComposition overlay window (`WS_EX_NOREDIRECTIONBITMAP`),
-//! native Win32 popup menus, and system tray host.
+//! native Win32 popup menus, named-mutex single-instance guard, and system tray host.
 
 use std::cell::RefCell;
 
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM,
+};
 use windows::Win32::Graphics::Gdi::{CreateBitmap, DeleteObject, ScreenToClient};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::{CreateMutexW, INFINITE};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
 };
@@ -16,13 +19,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
     DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetWindowLongPtrW,
     GWLP_USERDATA, HICON, HMENU, HTCLIENT, HTTRANSPARENT, ICONINFO, IDC_ARROW, LoadCursorW,
-    MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, PM_REMOVE, PeekMessageW,
-    PostMessageW, PostQuitMessage, RegisterClassExW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
-    SWP_SHOWWINDOW, SetForegroundWindow, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TrackPopupMenuEx, TranslateMessage,
-    WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_APP, WM_DESTROY, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_NCHITTEST, WM_RBUTTONUP, WM_USER, WNDCLASSEXW, WS_EX_NOACTIVATE,
-    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, MWMO_INPUTAVAILABLE,
+    MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW, PostMessageW, PostQuitMessage,
+    QS_ALLINPUT, RegisterClassExW, RegisterWindowMessageW, SW_HIDE, SW_SHOWNOACTIVATE,
+    SWP_NOACTIVATE, SWP_SHOWWINDOW, SetForegroundWindow, SetWindowDisplayAffinity,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD,
+    TrackPopupMenuEx, TranslateMessage, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_APP, WM_CANCELMODE,
+    WM_CAPTURECHANGED, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST, WM_QUIT, WM_RBUTTONUP, WM_USER, WNDCLASSEXW,
+    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{PCWSTR, Result as WinResult};
 
@@ -34,13 +39,48 @@ const WM_KANSO_TRAY: u32 = WM_USER + 42;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const TRAY_UID: u32 = 1;
 
-/// User-facing events delivered by [`OverlayWindow::poll_events`].
+/// Kernel named-mutex guard ensuring only one instance of a Kanso process runs at a time.
+pub struct SingleInstanceGuard {
+    handle: HANDLE,
+}
+
+impl SingleInstanceGuard {
+    /// Attempts to acquire a named local Win32 mutex. Returns `None` if another instance already owns it.
+    #[must_use]
+    pub fn acquire(name: &str) -> Option<Self> {
+        let wide: Vec<u16> = format!("{name}\0").encode_utf16().collect();
+        // SAFETY: Creating a named local mutex and checking `ERROR_ALREADY_EXISTS` atomically.
+        unsafe {
+            let Ok(handle) = CreateMutexW(None, false, PCWSTR(wide.as_ptr())) else {
+                return None;
+            };
+            if GetLastError() == ERROR_ALREADY_EXISTS {
+                let _ = CloseHandle(handle);
+                return None;
+            }
+            Some(Self { handle })
+        }
+    }
+}
+
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        // SAFETY: Closing our owned mutex handle on process exit.
+        unsafe {
+            let _ = CloseHandle(self.handle);
+        }
+    }
+}
+
+/// User-facing events delivered by [`OverlayWindow::wait_for_events`] / [`OverlayWindow::poll_events`].
 #[derive(Clone, Debug)]
 pub enum OverlayEvent {
     MouseMove { x_pt: f32, y_pt: f32 },
     MouseLeave,
     LeftDown { x_pt: f32, y_pt: f32 },
     LeftUp { x_pt: f32, y_pt: f32 },
+    /// Mouse capture was lost externally (Alt+Tab, Win key, UAC, or `WM_CANCELMODE`).
+    CaptureLost,
     RightClick {
         x_pt: f32,
         y_pt: f32,
@@ -49,6 +89,10 @@ pub enum OverlayEvent {
     },
     TrayRightClick { screen_x: i32, screen_y: i32 },
     TrayLeftClick,
+    /// Monitor resolution, work area, or DPI scale changed.
+    DisplayChanged,
+    /// `explorer.exe` restarted and broadcast `"TaskbarCreated"`.
+    TaskbarCreated,
     Wake,
     Quit,
 }
@@ -70,6 +114,7 @@ pub enum MenuItem {
 
 struct WindowShared {
     scale: f32,
+    taskbar_created_msg: u32,
     interactive_rects: Vec<Rect>,
     tracking_leave: bool,
     events: Vec<OverlayEvent>,
@@ -80,6 +125,7 @@ pub struct OverlayWindow {
     hwnd: HWND,
     shared: Box<RefCell<WindowShared>>,
     tray_icon: Option<HICON>,
+    tray_tooltip: String,
 }
 
 impl OverlayWindow {
@@ -95,9 +141,11 @@ impl OverlayWindow {
     ) -> WinResult<Self> {
         let class_name: Vec<u16> = "KansoOverlayWindowClass\0".encode_utf16().collect();
         let title_w: Vec<u16> = format!("{title}\0").encode_utf16().collect();
+        let tb_msg_name: Vec<u16> = "TaskbarCreated\0".encode_utf16().collect();
 
         // SAFETY: Registering our window class and creating a DirectComposition-backed popup HWND.
         unsafe {
+            let taskbar_created_msg = RegisterWindowMessageW(PCWSTR(tb_msg_name.as_ptr()));
             let hinstance = GetModuleHandleW(None)?;
             let wc = WNDCLASSEXW {
                 cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
@@ -131,6 +179,7 @@ impl OverlayWindow {
 
             let shared = Box::new(RefCell::new(WindowShared {
                 scale: scale.max(1.0),
+                taskbar_created_msg,
                 interactive_rects: Vec::new(),
                 tracking_leave: false,
                 events: Vec::new(),
@@ -146,12 +195,14 @@ impl OverlayWindow {
             let _ = SetWindowDisplayAffinity(hwnd, affinity);
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
 
+            let tooltip = "Kanso Taskbar (Right-click for options)".to_owned();
             let mut win = Self {
                 hwnd,
                 shared,
                 tray_icon: None,
+                tray_tooltip: tooltip,
             };
-            win.install_tray_icon("Kanso Taskbar (Right-click for options)");
+            win.install_tray_icon();
             Ok(win)
         }
     }
@@ -187,6 +238,17 @@ impl OverlayWindow {
         self.shared.borrow_mut().interactive_rects = rects;
     }
 
+    /// Shows or hides the overlay window without activating it (used for clean edge recapture).
+    pub fn set_visible(&self, visible: bool) {
+        // SAFETY: Updating visibility of our own popup HWND without stealing focus.
+        unsafe {
+            let _ = ShowWindow(
+                self.hwnd,
+                if visible { SW_SHOWNOACTIVATE } else { SW_HIDE },
+            );
+        }
+    }
+
     /// Repositions and resizes the overlay window in physical screen pixels without stealing focus.
     pub fn set_bounds(&self, x_px: i32, y_px: i32, width_px: i32, height_px: i32, scale: f32) {
         self.shared.borrow_mut().scale = scale.max(1.0);
@@ -219,13 +281,38 @@ impl OverlayWindow {
         }
     }
 
-    /// Drains all pending Win32 messages and returns high-level [`OverlayEvent`]s.
+    /// Re-installs the system tray icon (called after `explorer.exe` broadcasts `TaskbarCreated`).
+    pub fn reinstall_tray_icon(&mut self) {
+        self.remove_tray_icon();
+        self.install_tray_icon();
+    }
+
+    /// Blocks efficiently via `MsgWaitForMultipleObjectsEx` until a Win32 message arrives
+    /// (or `timeout_ms` elapses when `Some`), then drains all queued [`OverlayEvent`]s.
+    pub fn wait_for_events(&self, timeout_ms: Option<u32>) -> Vec<OverlayEvent> {
+        let initial = self.poll_events();
+        if !initial.is_empty() {
+            return initial;
+        }
+        // SAFETY: Sleeping the UI thread in the OS kernel until any message arrives (0% idle CPU).
+        unsafe {
+            let _ = MsgWaitForMultipleObjectsEx(
+                None,
+                timeout_ms.unwrap_or(INFINITE),
+                QS_ALLINPUT,
+                MWMO_INPUTAVAILABLE,
+            );
+        }
+        self.poll_events()
+    }
+
+    /// Drains all pending Win32 messages without blocking and returns high-level [`OverlayEvent`]s.
     pub fn poll_events(&self) -> Vec<OverlayEvent> {
         // SAFETY: Standard Win32 non-blocking message pump on the UI thread.
         unsafe {
             let mut msg: MSG = std::mem::zeroed();
             while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
-                if msg.message == windows::Win32::UI::WindowsAndMessaging::WM_QUIT {
+                if msg.message == WM_QUIT {
                     self.shared.borrow_mut().events.push(OverlayEvent::Quit);
                     break;
                 }
@@ -257,7 +344,7 @@ impl OverlayWindow {
         }
     }
 
-    fn install_tray_icon(&mut self, tooltip: &str) {
+    fn install_tray_icon(&mut self) {
         // SAFETY: Creating a small 16×16 cyan/white Kanso grid tray icon via `Shell_NotifyIconW`.
         unsafe {
             let Some(hicon) = create_kanso_tray_hicon() else {
@@ -272,7 +359,7 @@ impl OverlayWindow {
                 hIcon: hicon,
                 ..Default::default()
             };
-            for (dst, src) in nid.szTip.iter_mut().zip(tooltip.encode_utf16()) {
+            for (dst, src) in nid.szTip.iter_mut().zip(self.tray_tooltip.encode_utf16()) {
                 *dst = src;
             }
             if Shell_NotifyIconW(NIM_ADD, &nid).as_bool() {
@@ -282,11 +369,9 @@ impl OverlayWindow {
             }
         }
     }
-}
 
-impl Drop for OverlayWindow {
-    fn drop(&mut self) {
-        // SAFETY: Removing tray icon, clearing userdata pointer, and destroying our HWND on exit.
+    fn remove_tray_icon(&mut self) {
+        // SAFETY: Removing our tray icon and freeing its `HICON` handle.
         unsafe {
             if let Some(hicon) = self.tray_icon.take() {
                 let nid = NOTIFYICONDATAW {
@@ -298,6 +383,15 @@ impl Drop for OverlayWindow {
                 let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
                 let _ = DestroyIcon(hicon);
             }
+        }
+    }
+}
+
+impl Drop for OverlayWindow {
+    fn drop(&mut self) {
+        self.remove_tray_icon();
+        // SAFETY: Clearing userdata pointer and destroying our HWND on exit.
+        unsafe {
             SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
             let _ = DestroyWindow(self.hwnd);
         }
@@ -389,7 +483,7 @@ unsafe extern "system" fn wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    // SAFETY: Standard Win32 window procedure reading our `GWLP_USERDATA` `RefCell<WindowShared>`.
+    // SAFETY: Never hold a `RefCell` borrow across any Win32 API call that could re-enter `wnd_proc`.
     unsafe {
         let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<WindowShared>;
         if ptr.is_null() {
@@ -397,15 +491,24 @@ unsafe extern "system" fn wnd_proc(
         }
         let shared = &*ptr;
 
+        let tb_created = shared.borrow().taskbar_created_msg;
+        if tb_created != 0 && msg == tb_created {
+            shared.borrow_mut().events.push(OverlayEvent::TaskbarCreated);
+            return LRESULT(0);
+        }
+
         match msg {
             WM_NCHITTEST => {
                 let (sx, sy) = lparam_xy(lparam);
                 let mut pt = POINT { x: sx, y: sy };
                 let _ = ScreenToClient(hwnd, &mut pt);
-                let st = shared.borrow();
-                let x_pt = pt.x as f32 / st.scale;
-                let y_pt = pt.y as f32 / st.scale;
-                if st.interactive_rects.iter().any(|r| r.contains(x_pt, y_pt)) {
+                let hit = {
+                    let st = shared.borrow();
+                    let x_pt = pt.x as f32 / st.scale;
+                    let y_pt = pt.y as f32 / st.scale;
+                    st.interactive_rects.iter().any(|r| r.contains(x_pt, y_pt))
+                };
+                if hit {
                     LRESULT(HTCLIENT as isize)
                 } else {
                     LRESULT(HTTRANSPARENT as isize)
@@ -413,8 +516,20 @@ unsafe extern "system" fn wnd_proc(
             }
             WM_MOUSEMOVE => {
                 let (cx, cy) = lparam_xy(lparam);
-                let mut st = shared.borrow_mut();
-                if !st.tracking_leave {
+                let need_track = {
+                    let mut st = shared.borrow_mut();
+                    let x_pt = cx as f32 / st.scale;
+                    let y_pt = cy as f32 / st.scale;
+                    st.events.push(OverlayEvent::MouseMove { x_pt, y_pt });
+                    if !st.tracking_leave {
+                        st.tracking_leave = true;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                // Drop `RefCell` borrow BEFORE calling `TrackMouseEvent` to prevent re-entrant panics.
+                if need_track {
                     let mut tme = TRACKMOUSEEVENT {
                         cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
                         dwFlags: TME_LEAVE,
@@ -422,11 +537,7 @@ unsafe extern "system" fn wnd_proc(
                         dwHoverTime: 0,
                     };
                     let _ = TrackMouseEvent(&mut tme);
-                    st.tracking_leave = true;
                 }
-                let x_pt = cx as f32 / st.scale;
-                let y_pt = cy as f32 / st.scale;
-                st.events.push(OverlayEvent::MouseMove { x_pt, y_pt });
                 LRESULT(0)
             }
             WM_MOUSELEAVE => {
@@ -451,6 +562,10 @@ unsafe extern "system" fn wnd_proc(
                 let x_pt = cx as f32 / st.scale;
                 let y_pt = cy as f32 / st.scale;
                 st.events.push(OverlayEvent::LeftUp { x_pt, y_pt });
+                LRESULT(0)
+            }
+            WM_CAPTURECHANGED | WM_CANCELMODE => {
+                shared.borrow_mut().events.push(OverlayEvent::CaptureLost);
                 LRESULT(0)
             }
             WM_RBUTTONUP => {
@@ -479,6 +594,16 @@ unsafe extern "system" fn wnd_proc(
                     });
                 } else if mouse_msg == WM_LBUTTONUP {
                     shared.borrow_mut().events.push(OverlayEvent::TrayLeftClick);
+                }
+                LRESULT(0)
+            }
+            WM_DISPLAYCHANGE | WM_DPICHANGED => {
+                shared.borrow_mut().events.push(OverlayEvent::DisplayChanged);
+                LRESULT(0)
+            }
+            WM_ENDSESSION => {
+                if wparam.0 != 0 {
+                    shared.borrow_mut().events.push(OverlayEvent::Quit);
                 }
                 LRESULT(0)
             }
