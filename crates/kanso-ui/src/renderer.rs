@@ -291,6 +291,12 @@ impl D2dOverlayRenderer {
         })
     }
 
+    /// Returns `true` when the D3D11 HLSL Liquid Glass pass compiled and initialized successfully.
+    #[must_use]
+    pub fn has_liquid_glass(&self) -> bool {
+        self.gpu.liquid_glass.is_some()
+    }
+
     /// Rebuilds D3D11/Direct2D/DirectComposition resources after `D2DERR_RECREATE_TARGET` or GPU reset.
     fn recover_device(&mut self) -> WinResult<()> {
         self.icon_cache.clear();

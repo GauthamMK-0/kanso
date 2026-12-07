@@ -558,26 +558,28 @@ fn build_entry_context_menu(entry: &TaskbarEntry, idx: usize, total: usize) -> V
     items
 }
 
-fn parse_initial_config() -> ReplacementTaskbarConfig {
+fn parse_config_from_args<'a>(
+    args: impl IntoIterator<Item = &'a str>,
+) -> ReplacementTaskbarConfig {
     let mut cfg = ReplacementTaskbarConfig::default();
-    let args: Vec<String> = std::env::args().collect();
-    let mut i = 1;
-    while i < args.len() {
-        match args[i].as_str() {
+    let list: Vec<&'a str> = args.into_iter().collect();
+    let mut i = 0usize;
+    while i < list.len() {
+        match list[i] {
             "--auto-hide" => cfg.auto_hide = true,
             "--show-in-screenshots" => cfg.hide_in_screenshots = false,
             "--top" => cfg.position = BarPosition::Top,
-            "--layout" if i + 1 < args.len() => {
+            "--layout" if i + 1 < list.len() => {
                 i += 1;
-                cfg.layout = match args[i].as_str() {
+                cfg.layout = match list[i] {
                     "dock" | "floating" => BarLayout::FloatingDock,
                     "full" => BarLayout::FullBar,
                     _ => BarLayout::SplitIslands,
                 };
             }
-            "--glass" if i + 1 < args.len() => {
+            "--glass" if i + 1 < list.len() => {
                 i += 1;
-                let style = match args[i].as_str() {
+                let style = match list[i] {
                     "frozen" => GlassStyle::FrozenGlass,
                     "prism" => GlassStyle::CrystalPrism,
                     "smoked" => GlassStyle::SmokedGlass,
@@ -585,9 +587,9 @@ fn parse_initial_config() -> ReplacementTaskbarConfig {
                 };
                 cfg.select_glass_style(style);
             }
-            "--theme" if i + 1 < args.len() => {
+            "--theme" if i + 1 < list.len() => {
                 i += 1;
-                cfg.theme = match args[i].as_str() {
+                cfg.theme = match list[i] {
                     "midnight" => BarTheme::MidnightFrost,
                     "emerald" => BarTheme::EmeraldCarbon,
                     "daylight" | "light" => BarTheme::DaylightGlass,
@@ -599,6 +601,11 @@ fn parse_initial_config() -> ReplacementTaskbarConfig {
         i += 1;
     }
     cfg
+}
+
+fn parse_initial_config() -> ReplacementTaskbarConfig {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    parse_config_from_args(args.iter().map(String::as_str))
 }
 
 fn main() {
@@ -1424,4 +1431,118 @@ fn apply_studio_side_effects(
         );
     }
     *bar_dirty = true;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kanso_taskbar::sample_taskbar_entries;
+
+    #[test]
+    fn parse_config_from_args_handles_all_cli_flags_and_trailing_incomplete_flags() {
+        let cfg = parse_config_from_args([
+            "--auto-hide",
+            "--show-in-screenshots",
+            "--top",
+            "--layout",
+            "dock",
+            "--glass",
+            "prism",
+            "--theme",
+            "daylight",
+        ]);
+        assert!(cfg.auto_hide);
+        assert!(!cfg.hide_in_screenshots);
+        assert_eq!(cfg.position, BarPosition::Top);
+        assert_eq!(cfg.layout, BarLayout::FloatingDock);
+        assert_eq!(cfg.glass_style, GlassStyle::CrystalPrism);
+        assert_eq!(cfg.theme, BarTheme::DaylightGlass);
+
+        // Trailing flag without value and unknown flags must not panic
+        let fallback = parse_config_from_args([
+            "--unknown-flag",
+            "--layout",
+            "full",
+            "--theme",
+            "midnight",
+            "--glass",
+        ]);
+        assert_eq!(fallback.layout, BarLayout::FullBar);
+        assert_eq!(fallback.theme, BarTheme::MidnightFrost);
+        assert_eq!(fallback.glass_style, GlassStyle::LiquidGlass);
+    }
+
+    #[test]
+    fn compute_overlay_bounds_px_respects_edges_dpi_and_multi_monitor_offsets() {
+        let mut cfg = ReplacementTaskbarConfig::default();
+        let mon = MonitorGeometry {
+            left_px: -1920,
+            top_px: 120,
+            width_pt: 1280.0,
+            height_pt: 720.0,
+            scale: 1.5,
+            width_px: 1920,
+            height_px: 1080,
+        };
+
+        cfg.position = BarPosition::Bottom;
+        let (x_b, y_b, w_b, h_b, cw_b, ch_b) = compute_overlay_bounds_px(&cfg, mon);
+        assert_eq!(x_b, -1920);
+        assert_eq!(w_b, 1920);
+        assert_eq!(y_b + h_b, mon.top_px + mon.height_px);
+        assert!((cw_b - 1280.0).abs() < 1e-4);
+        assert!((ch_b - cfg.canvas_height_pt().ceil()).abs() < 1e-4);
+
+        cfg.position = BarPosition::Top;
+        let (x_t, y_t, w_t, h_t, _, _) = compute_overlay_bounds_px(&cfg, mon);
+        assert_eq!(x_t, -1920);
+        assert_eq!(y_t, 120);
+        assert_eq!(w_t, 1920);
+        assert_eq!(h_t, h_b);
+    }
+
+    #[test]
+    fn context_menu_builders_and_entry_signature_cover_all_states() {
+        let tray = build_tray_context_menu();
+        assert!(tray.iter().any(|item| matches!(item, MenuItem::Action { id, .. } if *id == CMD_TRAY_OPEN_STUDIO)));
+        assert!(tray.iter().any(|item| matches!(item, MenuItem::Action { id, .. } if *id == CMD_TRAY_RESTORE_QUIT)));
+
+        let mut entries = sample_taskbar_entries();
+        assert!(entries.len() >= 3);
+
+        // Middle running entry has Focus, Minimize, optional Launch, Close, Move Left & Move Right
+        let mid = build_entry_context_menu(&entries[1], 1, entries.len());
+        let mid_ids: Vec<u32> = mid
+            .iter()
+            .filter_map(|m| match m {
+                MenuItem::Action { id, .. } => Some(*id),
+                _ => None,
+            })
+            .collect();
+        assert!(mid_ids.contains(&CMD_ENTRY_FOCUS));
+        assert!(mid_ids.contains(&CMD_ENTRY_MINIMIZE));
+        assert!(mid_ids.contains(&CMD_ENTRY_CLOSE));
+        assert!(mid_ids.contains(&CMD_ENTRY_MOVE_LEFT));
+        assert!(mid_ids.contains(&CMD_ENTRY_MOVE_RIGHT));
+
+        // First entry has no Move Left; last entry has no Move Right
+        let first = build_entry_context_menu(&entries[0], 0, entries.len());
+        assert!(!first.iter().any(|m| matches!(m, MenuItem::Action { id, .. } if *id == CMD_ENTRY_MOVE_LEFT)));
+
+        let last = build_entry_context_menu(&entries[entries.len() - 1], entries.len() - 1, entries.len());
+        assert!(!last.iter().any(|m| matches!(m, MenuItem::Action { id, .. } if *id == CMD_ENTRY_MOVE_RIGHT)));
+
+        // Pinned-only entry has Launch instead of Focus/Minimize/Close
+        entries[0].windows.clear();
+        entries[0].launch_path = Some("C:\\Apps\\Pinned.lnk".to_owned());
+        let pinned_menu = build_entry_context_menu(&entries[0], 0, entries.len());
+        assert!(pinned_menu.iter().any(|m| matches!(m, MenuItem::Action { id, .. } if *id == CMD_ENTRY_LAUNCH)));
+        assert!(!pinned_menu.iter().any(|m| matches!(m, MenuItem::Action { id, .. } if *id == CMD_ENTRY_CLOSE)));
+
+        // entry_signature changes when focus/tooltip changes
+        let sig_before = entry_signature(&entries);
+        entries[1].is_focused = !entries[1].is_focused;
+        let sig_after = entry_signature(&entries);
+        assert_ne!(sig_before, sig_after);
+    }
 }

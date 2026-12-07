@@ -813,4 +813,76 @@ mod tests {
         let idle_regions = compute_window_region_rects(&idle_res, 0.0, 1707.0, h);
         assert!(!idle_regions.iter().any(|r| r.contains(1707.0 * 0.5, 6.0)));
     }
+
+    #[test]
+    fn full_matrix_layouts_edges_themes_and_styles_produce_unobstructed_hits() {
+        let entries = sample_taskbar_entries();
+        let telemetry = sample_telemetry();
+        let core_ids = [
+            "btn-win-start",
+            "btn-win-search",
+            "btn-win-taskview",
+            "btn-quick-settings",
+            "btn-clock-notify",
+            "btn-open-settings",
+            "btn-show-desktop",
+            "entry:sample-zen",
+        ];
+
+        for layout in BarLayout::ALL {
+            for position in BarPosition::ALL {
+                for theme in BarTheme::ALL {
+                    for style in GlassStyle::ALL {
+                        let mut cfg = ReplacementTaskbarConfig {
+                            layout,
+                            position,
+                            theme,
+                            ..ReplacementTaskbarConfig::default()
+                        };
+                        cfg.select_glass_style(style);
+
+                        let h = cfg.canvas_height_pt();
+                        let tree = build_taskbar_tree(
+                            &cfg,
+                            &entries,
+                            &telemetry,
+                            None,
+                            None,
+                            true,
+                            1707.0,
+                            h,
+                        );
+                        let res = compute_layout(&tree, 1707.0, h);
+                        let glass_pills = res
+                            .commands
+                            .iter()
+                            .filter(|c| matches!(c, DrawCmd::GlassPill { .. }))
+                            .count();
+                        assert!(glass_pills >= 1);
+
+                        let regions = compute_window_region_rects(&res, 0.0, 1707.0, h);
+                        assert!(!regions.is_empty());
+
+                        for id in core_ids {
+                            let hr = res
+                                .hit_regions
+                                .iter()
+                                .find(|r| r.id == id)
+                                .unwrap_or_else(|| panic!("missing hit region {id}"));
+                            assert!(hr.rect.w > 0.0 && hr.rect.h > 0.0);
+                            let cx = hr.rect.x + hr.rect.w * 0.5;
+                            let cy = hr.rect.y + hr.rect.h * 0.5;
+                            assert_eq!(
+                                res.hit_test(cx, cy).map(|r| r.id.as_str()),
+                                Some(id),
+                                "hit region {id} obstructed in {layout:?}/{position:?}"
+                            );
+                            assert!(res.is_interactive_point(cx, cy));
+                            assert!(regions.iter().any(|rr| rr.contains(cx, cy)));
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
