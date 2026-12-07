@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Enforces the LappyTools zero Windows Registry write invariant across Rust sources.
+    Enforces the Kanso zero Windows Registry write invariant across Rust sources.
 .DESCRIPTION
     Scans all *.rs files under crates/ and apps/, strips single-line and block comments,
     and fails with exit code 1 if any forbidden Windows Registry write API or key token
