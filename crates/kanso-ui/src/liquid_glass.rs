@@ -2,21 +2,22 @@
 //!
 //! Renders rounded-rectangle SDF glass islands directly onto the composition swapchain backbuffer
 //! with Snell's Law curved edge refraction, RGB chromatic dispersion, backdrop vibrancy boost,
-//! sheer architectural tint, and 360° directional Fresnel specular caustics (~0 MB extra RAM).
+//! sheer architectural tint, seamless ambient drop shadow, and 360° directional Fresnel caustics.
 
 use std::ffi::c_void;
 
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::{D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, ID3DBlob};
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_SHADER_RESOURCE, D3D11_BLEND_DESC, D3D11_BLEND_INV_SRC_ALPHA,
-    D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD, D3D11_BUFFER_DESC, D3D11_COLOR_WRITE_ENABLE_ALL,
-    D3D11_COMPARISON_NEVER, D3D11_CPU_ACCESS_WRITE, D3D11_FILTER_MIN_MAG_MIP_LINEAR,
-    D3D11_MAP_WRITE_DISCARD, D3D11_MAPPED_SUBRESOURCE, D3D11_RENDER_TARGET_BLEND_DESC,
-    D3D11_SAMPLER_DESC, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
-    D3D11_USAGE_DYNAMIC, D3D11_VIEWPORT, ID3D11BlendState, ID3D11Buffer, ID3D11Device,
-    ID3D11DeviceContext, ID3D11PixelShader, ID3D11RenderTargetView, ID3D11SamplerState,
-    ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader,
+    D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_SHADER_RESOURCE, D3D11_BLEND_DESC,
+    D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD, D3D11_BUFFER_DESC,
+    D3D11_COLOR_WRITE_ENABLE_ALL, D3D11_COMPARISON_NEVER, D3D11_CPU_ACCESS_WRITE,
+    D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_MAP_WRITE_DISCARD, D3D11_MAPPED_SUBRESOURCE,
+    D3D11_RENDER_TARGET_BLEND_DESC, D3D11_SAMPLER_DESC, D3D11_TEXTURE_ADDRESS_CLAMP,
+    D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_DYNAMIC, D3D11_VIEWPORT,
+    ID3D11BlendState, ID3D11Buffer, ID3D11Device, ID3D11DeviceContext, ID3D11PixelShader,
+    ID3D11RenderTargetView, ID3D11SamplerState, ID3D11ShaderResourceView, ID3D11Texture2D,
+    ID3D11VertexShader,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::core::{PCSTR, Result as WinResult};
@@ -72,7 +73,6 @@ float3 sampleBlurred(float2 uv, float blur_pt, float2 canvas_pt) {
     float2 step_uv = blur_pt / max(canvas_pt, float2(1.0, 1.0));
     float3 acc = backdropTex.Sample(linearClamp, saturate(uv)).rgb * 0.22;
 
-    // 12-tap dual-ring optical disc filter (smooth & fast on integrated GPUs)
     const float2 ring1[6] = {
         float2( 1.000,  0.000), float2( 0.500,  0.866), float2(-0.500,  0.866),
         float2(-1.000,  0.000), float2(-0.500, -0.866), float2( 0.500, -0.866)
@@ -93,7 +93,6 @@ float3 sampleBlurred(float2 uv, float blur_pt, float2 canvas_pt) {
 float3 boostVibrancy(float3 rgb, float sat_boost, float is_dark) {
     float luma = dot(rgb, float3(0.2126, 0.7152, 0.0722));
     float3 boosted = lerp(float3(luma, luma, luma), rgb, sat_boost);
-    // Subtle optical clarity lift so glass never turns muddy over dark wallpapers
     boosted = saturate(boosted + (is_dark > 0.5 ? 0.035 : 0.015));
     return boosted;
 }
@@ -110,23 +109,22 @@ float4 ps_main(VSOut i) : SV_TARGET {
     float d = sdRoundedBox(local, half_size, radius);
     float global_op = blur_vib_op.w;
 
-    // Soft ambient shadow outside the glass silhouette
-    float shadow_spread = 10.0;
-    if (d > 1.0) {
-        float2 sh_local = local - float2(0.0, 2.5);
-        float d_sh = sdRoundedBox(sh_local, half_size, radius);
-        float sh = exp(-max(d_sh, 0.0) * 0.32) * blur_vib_op.z * 0.55 * global_op;
-        if (sh < 0.002) discard;
-        return float4(0.0, 0.0, 0.0, sh);
+    // Continuous ambient shadow (no hard cutoff seam at d == 1.0)
+    float2 sh_local = local - float2(0.0, 2.5);
+    float d_sh = sdRoundedBox(sh_local, half_size, radius);
+    float sh_a = exp(-max(d_sh, 0.0) * 0.32) * blur_vib_op.z * 0.55 * global_op;
+
+    // Smooth anti-aliased glass silhouette mask
+    float aa = 1.0 - smoothstep(-0.75, 0.75, d);
+    if (aa <= 0.001) {
+        if (sh_a < 0.002) discard;
+        return float4(0.0, 0.0, 0.0, sh_a);
     }
 
-    // Smooth anti-aliased silhouette mask
-    float aa = 1.0 - smoothstep(-0.75, 0.75, d);
-
-    // Curved Liquid Glass lens rim profile (strongest near the bevel edge, flat in center)
+    // Curved Liquid Glass lens rim profile
     float bevel = max(optics.y, 2.0);
-    float edge_t = smoothstep(-bevel, 0.0, d);          // 0 in center, 1 at rim
-    float curve = pow(edge_t, 1.85);                    // convex optical meniscus curve
+    float edge_t = smoothstep(-bevel, 0.0, d);
+    float curve = pow(edge_t, 1.85);
     float2 grad = sdRoundedBoxGrad(local, half_size, radius);
 
     // Snell's Law curved edge refraction + subtle center lens magnification
@@ -149,13 +147,13 @@ float4 ps_main(VSOut i) : SV_TARGET {
         col = sampleBlurred(refract_uv, blur_pt, canvas_pt);
     }
 
-    // Apple-style backdrop vibrancy so wallpaper & window color shifts pop vividly through glass
+    // Apple-style backdrop vibrancy
     col = boostVibrancy(col, blur_vib_op.y, border_alpha_pad.y);
 
     // Sheer architectural tint wash
     col = lerp(col, tint_rgba.rgb, saturate(tint_rgba.a));
 
-    // Directional 360-degree Liquid Glass Fresnel specular caustics (top-left + bottom-right)
+    // Directional 360-degree Liquid Glass Fresnel specular caustics
     float2 light_dir = normalize(float2(-0.45, -0.89));
     float ndl_top = saturate(dot(grad, light_dir));
     float ndl_bot = saturate(dot(grad, -light_dir));
@@ -173,8 +171,11 @@ float4 ps_main(VSOut i) : SV_TARGET {
     float border_mask = smoothstep(-bw - 0.5, -bw * 0.35, d) * aa;
     col = lerp(col, border_rgba.rgb, border_mask * border_alpha_pad.x);
 
-    float out_a = aa * global_op;
-    return float4(saturate(col) * out_a, out_a);
+    // Seamless Porter-Duff source-over composite of glass over ambient drop shadow
+    float glass_a = aa * global_op;
+    float3 premul_rgb = saturate(col) * glass_a;
+    float out_a = glass_a + sh_a * (1.0 - glass_a);
+    return float4(premul_rgb, out_a);
 }
 "#;
 
@@ -189,6 +190,24 @@ struct GlassConstants {
     rim_rgba: [f32; 4],
     border_rgba: [f32; 4],
     border_alpha_pad: [f32; 4],
+}
+
+/// Synthesizes a subtle ambient `BGRA8` fallback strip so glass pills always render cleanly
+/// even if desktop capture fails or the desktop behind the bar is pure black.
+fn synthesize_fallback_bgra(width: u32, height: u32) -> Vec<u8> {
+    let mut out = Vec::with_capacity((width * height * 4) as usize);
+    for y in 0..height {
+        let ny = y as f32 / height.max(1) as f32;
+        for x in 0..width {
+            let nx = x as f32 / width.max(1) as f32;
+            let wave = (nx * std::f32::consts::TAU).sin() * 0.5 + 0.5;
+            let r = (24.0 + wave * 28.0) as u8;
+            let g = (38.0 + wave * 42.0 + (1.0 - ny) * 18.0) as u8;
+            let b = (62.0 + (1.0 - wave) * 48.0 + (1.0 - ny) * 20.0) as u8;
+            out.extend_from_slice(&[b, g, r, 255]);
+        }
+    }
+    out
 }
 
 /// D3D11 optical Liquid Glass shader pass sharing the renderer's `ID3D11Device`.
@@ -224,13 +243,13 @@ fn compile_hlsl(entry: &[u8], target: &[u8]) -> WinResult<ID3DBlob> {
 }
 
 impl LiquidGlassPass {
-    /// Compiles the HLSL Liquid Glass shaders and allocates lightweight D3D11 pipeline state.
-    pub fn new(device: &ID3D11Device) -> WinResult<Self> {
+    /// Compiles the HLSL Liquid Glass shaders, initializes D3D11 state, and uploads a fallback texture.
+    pub fn new(device: &ID3D11Device, ctx: &ID3D11DeviceContext) -> WinResult<Self> {
         let vs_blob = compile_hlsl(b"vs_main\0", b"vs_5_0\0")?;
         let ps_blob = compile_hlsl(b"ps_main\0", b"ps_5_0\0")?;
 
         // SAFETY: Creating D3D11 vertex/pixel shaders, constant buffer, sampler, and alpha blend state.
-        unsafe {
+        let mut this = unsafe {
             let vs_bytes = std::slice::from_raw_parts(
                 vs_blob.GetBufferPointer().cast::<u8>(),
                 vs_blob.GetBufferSize(),
@@ -288,15 +307,20 @@ impl LiquidGlassPass {
             device.CreateBlendState(&blend_desc, Some(&mut blend))?;
             let blend = blend.expect("blend state");
 
-            Ok(Self {
+            Self {
                 vs,
                 ps,
                 cbuf,
                 sampler,
                 blend,
                 backdrop_tex: None,
-            })
-        }
+            }
+        };
+
+        // Pre-seed an ambient fallback strip so glass pills are never invisible before capture.
+        let fallback = synthesize_fallback_bgra(64, 16);
+        this.upload_backdrop(device, ctx, 64, 16, &fallback);
+        Ok(this)
     }
 
     /// Uploads raw top-down `BGRA8` desktop pixels into the D3D11 shader resource texture.
@@ -362,7 +386,7 @@ impl LiquidGlassPass {
         }
     }
 
-    /// Draws all Liquid Glass islands directly onto `rtv` using hardware Snell refraction.
+    /// Draws all Liquid Glass islands directly onto `rtv`. Returns `true` if pills were rendered.
     #[allow(clippy::too_many_arguments)]
     pub fn draw_pills(
         &self,
@@ -375,12 +399,12 @@ impl LiquidGlassPass {
         y_offset_pt: f32,
         global_opacity: f32,
         pills: &[(Rect, f32, GlassAppearance)],
-    ) {
+    ) -> bool {
         let Some((bw, bh, _, ref srv)) = self.backdrop_tex else {
-            return;
+            return false;
         };
         if pills.is_empty() || global_opacity <= 0.005 {
-            return;
+            return true;
         }
 
         // SAFETY: Standard D3D11 draw pass on the active swapchain render target view.
@@ -453,5 +477,6 @@ impl LiquidGlassPass {
             ctx.PSSetShaderResources(0, Some(&[None]));
             ctx.OMSetRenderTargets(None, None);
         }
+        true
     }
 }

@@ -226,14 +226,8 @@ impl UiNode {
 
     #[must_use]
     pub fn label(text: impl Into<String>, style: TextStyle) -> Self {
-        let s = text.into();
-        // Estimate intrinsic text width conservatively; DirectWrite renders crisply inside the box.
-        let est_w = (s.chars().count() as f32 * style.size_pt * 0.56).max(8.0);
-        let est_h = (style.size_pt * 1.35).ceil();
         Self {
-            width: Some(est_w),
-            height: Some(est_h),
-            text: Some((s, style)),
+            text: Some((text.into(), style)),
             ..Self::default()
         }
     }
@@ -431,25 +425,57 @@ impl LayoutResult {
     }
 }
 
-/// Computes `taffy` flexbox layout for `root` inside a `(width_pt, height_pt)` canvas.
+/// Fallback pure-Rust text size heuristic used for headless layout tests.
+#[must_use]
+pub fn estimate_text_size(text: &str, style: TextStyle) -> (f32, f32) {
+    let est_w = (text.chars().count() as f32 * style.size_pt * 0.62 + 2.0).max(8.0);
+    let est_h = (style.size_pt * 1.35).ceil();
+    (est_w, est_h)
+}
+
+/// Computes `taffy` flexbox layout for `root` inside `(width_pt, height_pt)` using a fallback
+/// pure-Rust text estimator (ideal for headless unit tests).
 #[must_use]
 pub fn compute_layout(root: &UiNode, width_pt: f32, height_pt: f32) -> LayoutResult {
+    compute_layout_with_measure(root, width_pt, height_pt, estimate_text_size)
+}
+
+/// Computes `taffy` flexbox layout for `root` inside `(width_pt, height_pt)` using an exact
+/// platform text measurer (such as DirectWrite `IDWriteTextLayout::GetMetrics`).
+#[must_use]
+pub fn compute_layout_with_measure<F>(
+    root: &UiNode,
+    width_pt: f32,
+    height_pt: f32,
+    mut measure_text: F,
+) -> LayoutResult
+where
+    F: FnMut(&str, TextStyle) -> (f32, f32),
+{
     let mut tree: TaffyTree<usize> = TaffyTree::new();
     let mut flat_nodes: Vec<&UiNode> = Vec::new();
 
-    fn insert_node<'a>(
+    fn insert_node<'a, F: FnMut(&str, TextStyle) -> (f32, f32)>(
         tree: &mut TaffyTree<usize>,
         flat: &mut Vec<&'a UiNode>,
         node: &'a UiNode,
+        measure_text: &mut F,
     ) -> NodeId {
         let child_ids: Vec<NodeId> = node
             .children
             .iter()
-            .map(|c| insert_node(tree, flat, c))
+            .map(|c| insert_node(tree, flat, c, measure_text))
             .collect();
 
         let idx = flat.len();
         flat.push(node);
+
+        let (resolved_w, resolved_h) = if let Some((ref s, style)) = node.text {
+            let (mw, mh) = measure_text(s, style);
+            (node.width.or(Some(mw)), node.height.or(Some(mh)))
+        } else {
+            (node.width, node.height)
+        };
 
         let style = Style {
             display: Display::Flex,
@@ -482,8 +508,8 @@ pub fn compute_layout(root: &UiNode, width_pt: f32, height_pt: f32) -> LayoutRes
                 bottom: length(node.padding.bottom),
             },
             size: Size {
-                width: node.width.map(length).unwrap_or_else(auto),
-                height: node.height.map(length).unwrap_or_else(auto),
+                width: resolved_w.map(length).unwrap_or_else(auto),
+                height: resolved_h.map(length).unwrap_or_else(auto),
             },
             min_size: Size {
                 width: node.min_width.map(length).unwrap_or_else(auto),
@@ -504,7 +530,7 @@ pub fn compute_layout(root: &UiNode, width_pt: f32, height_pt: f32) -> LayoutRes
         id
     }
 
-    let root_id = insert_node(&mut tree, &mut flat_nodes, root);
+    let root_id = insert_node(&mut tree, &mut flat_nodes, root, &mut measure_text);
     let _ = tree.compute_layout(
         root_id,
         Size {
@@ -656,5 +682,24 @@ mod tests {
         // Topmost hit on the Start button should resolve to btn-start, not island-left.
         let hit = res.hit_test(30.0, 28.0).expect("btn-start hit");
         assert_eq!(hit.id, "btn-start");
+    }
+
+    #[test]
+    fn compute_layout_with_measure_uses_custom_text_metrics() {
+        let root = UiNode::row().size(400.0, 40.0).child(UiNode::label(
+            "Wide Localized Text",
+            TextStyle::new(12.0, 700, RgbaColor::rgb(255, 255, 255)),
+        ));
+        let res = compute_layout_with_measure(&root, 400.0, 40.0, |_, _| (188.0, 20.0));
+        let text_rect = res
+            .commands
+            .iter()
+            .find_map(|c| match c {
+                DrawCmd::Text { rect, .. } => Some(*rect),
+                _ => None,
+            })
+            .expect("text draw command");
+        assert!((text_rect.w - 188.0).abs() < 0.01);
+        assert!((text_rect.h - 20.0).abs() < 0.01);
     }
 }
