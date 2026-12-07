@@ -1,0 +1,16 @@
+[package]
+name = "kanso-indexer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Ultra-fast zero-registry Windows file indexer for Kanso with SoA arena storage, AVX2 SIMD filtering, and memmap2 snapshots"
+
+[dependencies]
+blake3.workspace = true
+kanso-win32.workspace = true
+memchr.workspace = true
+memmap2.workspace = true
+rustc-hash.workspace = true
+
+[lints]
+workspace = true

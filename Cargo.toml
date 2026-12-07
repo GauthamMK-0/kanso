@@ -5,6 +5,7 @@ members = [
     "crates/kanso-win32",
     "crates/kanso-taskbar",
     "crates/kanso-ui",
+    "crates/kanso-indexer",
     "apps/kanso-daemon",
 ]
 exclude = [
@@ -21,6 +22,10 @@ kanso-core = { path = "crates/kanso-core" }
 kanso-win32 = { path = "crates/kanso-win32" }
 kanso-taskbar = { path = "crates/kanso-taskbar" }
 kanso-ui = { path = "crates/kanso-ui" }
+blake3 = "1.8"
+memchr = "2"
+memmap2 = "0.9"
+rustc-hash = "2"
 taffy = "0.15"
 windows-numerics = "0.3"
 windows = { version = "0.62", features = [
@@ -48,10 +53,14 @@ windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
+    "Win32_Security",
     "Win32_System_Com",
     "Win32_System_Console",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
     "Win32_System_LibraryLoader",
     "Win32_System_Power",
+    "Win32_System_ProcessStatus",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_Storage_FileSystem",
