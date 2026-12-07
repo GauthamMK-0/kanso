@@ -9,14 +9,31 @@
 
 pub mod actions;
 pub mod backdrop;
+pub mod fs_crawl;
 pub mod hotkeys;
+pub mod mft;
+pub mod process_metrics;
 pub mod shell;
 pub mod telemetry;
 pub mod windows;
 
 pub use backdrop::{CapturedStrip, DesktopStripCapturer, bgra_has_non_black, capture_desktop_strip_rgba};
+pub use fs_crawl::{
+    CrawledEntry, CrawledTree, DirectoryWatchEvent, DirectoryWatcher, WatchEventKind,
+    crawl_directory_parallel,
+};
 pub use hotkeys::{
     WinNumberHotkey, map_vk_to_taskbar_slot, start_win_number_hook, stop_win_number_hook,
+};
+pub use mft::{
+    NTFS_ROOT_RECORD_ID, RECORD_FLAG_HIDDEN, RECORD_FLAG_IS_DIR, RECORD_FLAG_REPARSE,
+    RECORD_FLAG_SYSTEM, RawFileRecord, UsnChangeEvent, UsnChangeKind, UsnJournalCheckpoint,
+    UsnPollError, VolumeInfo, enumerate_local_volumes, poll_usn_journal, query_usn_journal,
+    scan_volume_raw_mft, scan_volume_usn_enum,
+};
+pub use process_metrics::{
+    CpuMemMeasurement, ProcessResourceSnapshot, ResourceTimer, is_process_elevated,
+    logical_cpu_count, sample_process_resources,
 };
 pub use shell::{
     MonitorGeometry, compute_reserved_work_area, cursor_position_px, foreground_window_id,
