@@ -64,6 +64,15 @@ Violating any of these will break system safety or user trust:
 5. **Workspace Compiler Lints**:
    - Both `unsafe_op_in_unsafe_fn = "deny"` and `unused_must_use = "deny"` are enforced workspace-wide in `Cargo.toml`.
 
+6. **Guard Self-Initiated `ReleaseCapture()` Against Synchronous `WM_CAPTURECHANGED`**:
+   - Always bracket `ReleaseCapture()` inside `WM_LBUTTONUP` with a `releasing_capture` flag (never holding a `RefCell` borrow across `ReleaseCapture()`), and suppress `CaptureLost` in `WM_CAPTURECHANGED` while `releasing_capture` is `true`. Otherwise `CaptureLost` fires ahead of `LeftUp` and silently swallows normal clicks.
+
+7. **Never Starve Sibling Windows in `OverlayWindow::wait_for_events`**:
+   - `PeekMessageW(..., None, ...)` dispatches messages for every window on the UI thread (including Kanso Studio's `AppWindow`). `OverlayWindow::wait_for_events` MUST return immediately whenever `PeekMessageW` dispatched any message, and the daemon main loop MUST check `studio.window.has_events()` before blocking in the kernel wait.
+
+8. **Exclude Overlay HWNDs by Handle, Never `self_pid`, in Taskbar Enumeration**:
+   - Use `kanso_win32::enumerate_taskbar_windows_excluding(&[hwnd_raw])` in `kanso-daemon` instead of `enumerate_taskbar_windows(self_pid)`, so open Kanso Studio windows appear as interactive apps on the taskbar while the overlay window stays excluded.
+
 ---
 
 ## 4. Anti-Hallucination & Verification Rules
@@ -95,6 +104,13 @@ cargo build --workspace
 ```
 
 (On CI and machines with Clippy installed, also run `cargo clippy --workspace --all-targets`.)
+
+### Testing Requirements for Future Features
+
+Every new UI control, interaction flow, or Win32 windowing/shell behavior MUST ship with automated tests before merging:
+1. **Pure-Rust Interaction Controllers (`apps/kanso-daemon/src/interaction.rs`)**: Keep pointer/click/drag/keyboard state machines pure Rust (zero Win32/GPU FFI) so full interaction sequences can be tested headlessly.
+2. **Hit-ID Exhaustiveness & Layout Coverage**: Whenever adding or modifying controls in `studio_view.rs` or `bar_view.rs`, verify that every `HitRegion` is unobstructed by `hit_test`, enclosed in `interactive_rects` and `compute_window_region_rects` (for the taskbar), and produces a real non-no-op action across all `BarLayout`s and `BarPosition`s.
+3. **Real Win32 Window Lifecycle & Message-Pump Tests**: Any change to `wnd_proc` (`OverlayWindow`/`AppWindow`), `ReleaseCapture`/`SetCapture`, `wait_for_events`, `EnumWindows` filtering, or window focus/restore MUST include or pass Win32 HWND tests in `crates/kanso-ui/src/window.rs` and `crates/kanso-win32/src/windows.rs`.
 
 Update `docs/` whenever architecture, design tokens, or specs change, and verify `git status` is clean when asked to commit.
 
