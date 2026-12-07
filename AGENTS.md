@@ -17,13 +17,17 @@ This document is the authoritative operating manual and guardrail specification 
 Dependency flow is strictly acyclic (`top -> bottom`):
 
 ```text
-crates/kanso-taskbar (domain model, layout/glass config, order & auto-hide state)
-  ├── crates/kanso-win32 (pure in-memory Win32 shell, icons, GDI capture, hotkeys)
-  └── crates/kanso-core  (RgbaColor, ThemeAccent, CustomizerModule abstractions)
+apps/kanso-daemon (lightweight resident overlay daemon, ~23 MB RAM)
+  ├── crates/kanso-ui      (D3D11 + Direct2D + DirectWrite + DirectComposition + Taffy)
+  ├── crates/kanso-taskbar (domain model, layout/glass config, order & auto-hide state)
+  ├── crates/kanso-win32   (pure in-memory Win32 shell, icons, GDI capture, hotkeys)
+  └── crates/kanso-core    (RgbaColor, ThemeAccent, CustomizerModule abstractions)
 ```
 
 | Path | Role |
 | :--- | :--- |
+| `apps/kanso-daemon/` | Lightweight native Windows customization daemon (`bin: kanso-daemon`) |
+| `crates/kanso-ui/` | Native D3D11 + Direct2D + DirectWrite + DirectComposition + `taffy` overlay UI engine |
 | `crates/kanso-core/` | Framework primitives (`RgbaColor`, `ThemeAccent`, `ApplyReport`, `CustomizerModule`) |
 | `crates/kanso-win32/` | Win32 APIs: `shell.rs`, `windows.rs`, `backdrop.rs`, `actions.rs`, `telemetry.rs`, `hotkeys.rs` |
 | `crates/kanso-taskbar/` | Pure domain logic (`BarLayout`, `BarTheme`, `GlassStyle`, `AutoHideController`, `BackdropPacer`, order persistence) |
@@ -32,7 +36,7 @@ crates/kanso-taskbar (domain model, layout/glass config, order & auto-hide state
 | `scripts/` | Automated guardrail & verification scripts (`check-registry-guard.ps1`) |
 | `.github/workflows/` | GitHub Actions CI (`ci.yml`) |
 
-Never add circular dependencies or leak Win32 FFI directly into `crates/kanso-core` or `crates/kanso-taskbar`.
+Never add circular dependencies or leak Win32 FFI directly into `crates/kanso-core`, `crates/kanso-taskbar`, or `crates/kanso-ui/src/layout.rs`.
 
 ---
 
