@@ -17,6 +17,7 @@ use kanso_taskbar::{
     load_custom_order, merge_taskbar_entries, reorder_entry, resolve_entry_activation,
     save_custom_order,
 };
+use kanso_ui::Spring;
 use kanso_ui::layout::compute_layout;
 use kanso_ui::renderer::D2dOverlayRenderer;
 use kanso_ui::window::{MenuItem, OverlayEvent, OverlayWindow};
@@ -146,8 +147,8 @@ fn capture_strip_into(
     gen_counter: &AtomicU64,
 ) -> bool {
     let (_, strip_y_px, width_px, height_px, _, _) = compute_overlay_bounds_px(cfg, monitor);
-    let dst_w = (width_px as u32 / 3).clamp(256, 768);
-    let dst_h = (height_px as u32 / 2).clamp(24, 96);
+    let dst_w = (width_px as u32 / 2).clamp(384, 1024);
+    let dst_h = (height_px as u32 / 2).clamp(32, 128);
 
     if capturer.capture_bgra_into(
         monitor.left_px,
@@ -742,15 +743,23 @@ fn main() {
     let mut hovered_id: Option<String> = None;
     let mut dragging: Option<DragState> = None;
     let mut bar_visible = !cfg.auto_hide;
+    // Start at 0.0 so the taskbar smoothly springs out from the screen edge on startup & auto-hide.
+    let mut reveal_spring = Spring::snappy(0.0);
+    reveal_spring.set_target(if bar_visible { 1.0 } else { 0.0 });
+    let mut last_frame_time = Instant::now();
     let mut uploaded_backdrop_gen = 0u64;
     let mut dirty = true;
     let mut last_layout = compute_layout(
-        &bar_view::build_taskbar_tree(&cfg, &entries, &telemetry, None, None, bar_visible, canvas_w_pt, canvas_h_pt),
+        &bar_view::build_taskbar_tree(&cfg, &entries, &telemetry, None, None, true, canvas_w_pt, canvas_h_pt),
         canvas_w_pt,
         canvas_h_pt,
     );
 
     'main_loop: loop {
+        let now = Instant::now();
+        let dt_sec = now.duration_since(last_frame_time).as_secs_f32();
+        last_frame_time = now;
+
         while let Ok(msg) = rx.try_recv() {
             match msg {
                 WorkerMsg::EntriesUpdated(next) => {
@@ -772,6 +781,7 @@ fn main() {
                 WorkerMsg::AutoHideChanged(revealed) => {
                     if bar_visible != revealed {
                         bar_visible = revealed;
+                        reveal_spring.set_target(if bar_visible { 1.0 } else { 0.0 });
                         if !bar_visible {
                             hovered_id = None;
                         }
@@ -982,15 +992,24 @@ fn main() {
                     dirty = true;
                 }
                 OverlayEvent::TrayLeftClick => {
-                    // Reveal bar briefly when tray icon is clicked.
+                    // Reveal bar smoothly when tray icon is clicked.
                     bar_visible = true;
+                    reveal_spring.set_target(1.0);
                     auto_hide_revealed.store(true, Ordering::Release);
                     dirty = true;
                 }
             }
         }
 
+        reveal_spring.set_target(if bar_visible { 1.0 } else { 0.0 });
+        let animating = reveal_spring.step(dt_sec);
+        if animating {
+            dirty = true;
+        }
+
         if dirty {
+            let progress = reveal_spring.value;
+            let visible_for_draw = progress > 0.005 || bar_visible;
             let drag_id = dragging.as_ref().filter(|d| d.moved).map(|d| d.entry_id.as_str());
             let tree = bar_view::build_taskbar_tree(
                 &cfg,
@@ -998,18 +1017,36 @@ fn main() {
                 &telemetry,
                 hovered_id.as_deref(),
                 drag_id,
-                bar_visible,
+                visible_for_draw,
                 canvas_w_pt,
                 canvas_h_pt,
             );
             last_layout = compute_layout(&tree, canvas_w_pt, canvas_h_pt);
-            window.set_interactive_rects(last_layout.interactive_rects.clone());
-            let _ = renderer.render(&last_layout.commands, canvas_w_pt, canvas_h_pt);
+            if progress >= 0.15 {
+                window.set_interactive_rects(last_layout.interactive_rects.clone());
+            } else {
+                window.set_interactive_rects(Vec::new());
+            }
+
+            let slide_dist = canvas_h_pt + 14.0;
+            let y_offset_pt = match cfg.position {
+                BarPosition::Bottom => (1.0 - progress) * slide_dist,
+                BarPosition::Top => -(1.0 - progress) * slide_dist,
+            };
+            let global_opacity = (progress * 1.15).clamp(0.0, 1.0);
+            let _ = renderer.render_with_transform(
+                &last_layout.commands,
+                canvas_w_pt,
+                canvas_h_pt,
+                y_offset_pt,
+                global_opacity,
+            );
             dirty = false;
         }
 
-        // Sleep briefly to keep idle CPU at ~0%; background threads post WM_KANSO_WAKE immediately.
-        std::thread::sleep(Duration::from_millis(12));
+        // High-refresh 120 Hz pacing only while spring-animating; calm low-CPU sleep at rest.
+        let sleep_ms = if animating { 6 } else { 14 };
+        std::thread::sleep(Duration::from_millis(sleep_ms));
     }
 
     running.store(false, Ordering::Release);
