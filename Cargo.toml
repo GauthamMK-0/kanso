@@ -4,7 +4,9 @@ members = [
     "crates/lappy-core",
     "crates/lappy-win32",
     "crates/lappy-taskbar",
-    "apps/lappy-taskbar",
+]
+exclude = [
+    "legacy/lappy-taskbar",
 ]
 
 [workspace.package]
@@ -15,10 +17,6 @@ license = "MIT"
 [workspace.dependencies]
 lappy-core = { path = "crates/lappy-core" }
 lappy-win32 = { path = "crates/lappy-win32" }
-lappy-taskbar = { path = "crates/lappy-taskbar" }
-rune = { git = "https://github.com/anomalyco/rune", rev = "3d037b49e459cd45d9438a46d50be3b20d53542a" }
-rune-fx = { git = "https://github.com/anomalyco/rune", rev = "3d037b49e459cd45d9438a46d50be3b20d53542a" }
-wgpu = { version = "30", default-features = false, features = ["dx12"] }
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
@@ -36,25 +34,10 @@ windows-sys = { version = "0.59", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
-# Rune requires downstream workspaces to apply its vendor patches for wgpu-hal,
-# winit, parley_engine, and accesskit.
-[patch.crates-io]
-wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "3d037b49e459cd45d9438a46d50be3b20d53542a" }
-winit = { git = "https://github.com/anomalyco/rune", rev = "3d037b49e459cd45d9438a46d50be3b20d53542a" }
-parley_engine = { git = "https://github.com/anomalyco/rune", rev = "3d037b49e459cd45d9438a46d50be3b20d53542a" }
-accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "3d037b49e459cd45d9438a46d50be3b20d53542a" }
-accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "3d037b49e459cd45d9438a46d50be3b20d53542a" }
-
-# Memory-efficient debug profile recommended by Rune (line-tables-only avoids 18+ GB linker debug info).
-[profile.dev]
-debug = "line-tables-only"
-
-[profile.dev.package."*"]
-debug = false
-
 [profile.release]
 codegen-units = 16
 incremental = true
+strip = "symbols"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
