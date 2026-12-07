@@ -4,8 +4,10 @@
 use std::cell::RefCell;
 
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM,
+    CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT,
+    WPARAM,
 };
+use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{CreateBitmap, DeleteObject, ScreenToClient};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{CreateMutexW, INFINITE};
@@ -16,18 +18,19 @@ use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
-    DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetWindowLongPtrW,
-    GWLP_USERDATA, HICON, HMENU, HTCLIENT, HTTRANSPARENT, ICONINFO, IDC_ARROW, LoadCursorW,
-    MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, MWMO_INPUTAVAILABLE,
-    MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW, PostMessageW, PostQuitMessage,
-    QS_ALLINPUT, RegisterClassExW, RegisterWindowMessageW, SW_HIDE, SW_SHOWNOACTIVATE,
-    SWP_NOACTIVATE, SWP_SHOWWINDOW, SetForegroundWindow, SetWindowDisplayAffinity,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD,
-    TrackPopupMenuEx, TranslateMessage, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_APP, WM_CANCELMODE,
-    WM_CAPTURECHANGED, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST, WM_QUIT, WM_RBUTTONUP, WM_USER, WNDCLASSEXW,
-    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    AppendMenuW, CW_USEDEFAULT, CreateIconIndirect, CreatePopupMenu, CreateWindowExW,
+    DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetClientRect,
+    GetCursorPos, GetWindowLongPtrW, GWLP_USERDATA, HICON, HMENU, HTCLIENT, HTTRANSPARENT,
+    ICONINFO, IDC_ARROW, LoadCursorW, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED,
+    MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW, PostMessageW,
+    PostQuitMessage, QS_ALLINPUT, RegisterClassExW, RegisterWindowMessageW, SW_HIDE, SW_SHOW,
+    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetForegroundWindow,
+    SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow, TPM_BOTTOMALIGN,
+    TPM_LEFTALIGN, TPM_RETURNCMD, TrackPopupMenuEx, TranslateMessage, WDA_EXCLUDEFROMCAPTURE,
+    WDA_NONE, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE,
+    WM_DPICHANGED, WM_ENDSESSION, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST,
+    WM_QUIT, WM_RBUTTONUP, WM_SIZE, WM_USER, WNDCLASSEXW, WS_EX_NOACTIVATE,
+    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_POPUP,
 };
 use windows::core::{PCWSTR, Result as WinResult};
 
@@ -613,6 +616,240 @@ unsafe extern "system" fn wnd_proc(
             }
             WM_DESTROY => {
                 PostQuitMessage(0);
+                LRESULT(0)
+            }
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        }
+    }
+}
+
+/// High-level events emitted by a standard desktop [`AppWindow`] (such as Kanso Studio).
+#[derive(Clone, Debug)]
+pub enum AppWindowEvent {
+    MouseMove { x_pt: f32, y_pt: f32 },
+    MouseLeave,
+    LeftDown { x_pt: f32, y_pt: f32 },
+    LeftUp { x_pt: f32, y_pt: f32 },
+    CaptureLost,
+    Resized { width_px: u32, height_px: u32 },
+    CloseRequested,
+}
+
+struct AppWindowShared {
+    scale: f32,
+    tracking_leave: bool,
+    events: Vec<AppWindowEvent>,
+}
+
+/// Standard resizable DirectComposition desktop window used for on-demand **Kanso Studio**.
+///
+/// Dropping `AppWindow` destroys its HWND without quitting the host daemon, allowing Studio
+/// to consume 0 MB of RAM when closed.
+pub struct AppWindow {
+    hwnd: HWND,
+    shared: Box<RefCell<AppWindowShared>>,
+}
+
+impl AppWindow {
+    /// Opens a centered-or-default resizable desktop window sized to `(width_pt, height_pt)`.
+    pub fn new(
+        title: &str,
+        width_pt: f32,
+        height_pt: f32,
+        scale: f32,
+        dark_titlebar: bool,
+    ) -> WinResult<Self> {
+        let class_name: Vec<u16> = "KansoStudioWindowClass\0".encode_utf16().collect();
+        let title_w: Vec<u16> = format!("{title}\0").encode_utf16().collect();
+        let scale = scale.max(1.0);
+        let width_px = (width_pt * scale).round() as i32;
+        let height_px = (height_pt * scale).round() as i32;
+
+        // SAFETY: Registering our Studio window class and creating a DirectComposition window.
+        unsafe {
+            let hinstance = GetModuleHandleW(None)?;
+            let wc = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                lpfnWndProc: Some(app_wnd_proc),
+                hInstance: hinstance.into(),
+                hCursor: LoadCursorW(None, IDC_ARROW)?,
+                lpszClassName: PCWSTR(class_name.as_ptr()),
+                ..Default::default()
+            };
+            let _ = RegisterClassExW(&wc);
+
+            let hwnd = CreateWindowExW(
+                WS_EX_NOREDIRECTIONBITMAP,
+                PCWSTR(class_name.as_ptr()),
+                PCWSTR(title_w.as_ptr()),
+                WS_OVERLAPPEDWINDOW,
+                CW_USEDEFAULT,
+                CW_USEDEFAULT,
+                width_px.max(640),
+                height_px.max(480),
+                None,
+                None,
+                Some(hinstance.into()),
+                None,
+            )?;
+
+            let shared = Box::new(RefCell::new(AppWindowShared {
+                scale,
+                tracking_leave: false,
+                events: Vec::new(),
+            }));
+            let shared_ptr: *const RefCell<AppWindowShared> = &*shared;
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, shared_ptr as isize);
+
+            let win = Self { hwnd, shared };
+            win.set_dark_titlebar(dark_titlebar);
+            let _ = ShowWindow(hwnd, SW_SHOW);
+            let _ = SetForegroundWindow(hwnd);
+            Ok(win)
+        }
+    }
+
+    #[must_use]
+    pub fn hwnd(&self) -> HWND {
+        self.hwnd
+    }
+
+    /// Brings the Studio window to the foreground.
+    pub fn focus(&self) {
+        // SAFETY: Showing and focusing our own Studio HWND.
+        unsafe {
+            let _ = ShowWindow(self.hwnd, SW_SHOW);
+            let _ = SetForegroundWindow(self.hwnd);
+        }
+    }
+
+    /// Toggles Windows 11 dark/light immersive titlebar chrome on the Studio window.
+    pub fn set_dark_titlebar(&self, dark: bool) {
+        let val: i32 = i32::from(dark);
+        // SAFETY: Setting `DWMWA_USE_IMMERSIVE_DARK_MODE` on our own HWND.
+        unsafe {
+            let _ = DwmSetWindowAttribute(
+                self.hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
+                (&raw const val).cast(),
+                std::mem::size_of::<i32>() as u32,
+            );
+        }
+    }
+
+    /// Returns the current client area `(width_px, height_px)` in physical pixels.
+    #[must_use]
+    pub fn client_size_px(&self) -> (u32, u32) {
+        let mut rc = RECT::default();
+        // SAFETY: Querying client rect of our own HWND.
+        unsafe {
+            let _ = GetClientRect(self.hwnd, &mut rc);
+        }
+        (
+            (rc.right - rc.left).max(1) as u32,
+            (rc.bottom - rc.top).max(1) as u32,
+        )
+    }
+
+    /// Drains queued [`AppWindowEvent`]s collected by the thread's Win32 message pump.
+    pub fn take_events(&self) -> Vec<AppWindowEvent> {
+        std::mem::take(&mut self.shared.borrow_mut().events)
+    }
+}
+
+impl Drop for AppWindow {
+    fn drop(&mut self) {
+        // SAFETY: Clearing userdata pointer and destroying Studio HWND without posting `WM_QUIT`.
+        unsafe {
+            SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
+            let _ = DestroyWindow(self.hwnd);
+        }
+    }
+}
+
+unsafe extern "system" fn app_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    // SAFETY: Never hold a `RefCell` borrow across Win32 calls that can synchronously re-enter.
+    unsafe {
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<AppWindowShared>;
+        if ptr.is_null() {
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        }
+        let shared = &*ptr;
+
+        match msg {
+            WM_MOUSEMOVE => {
+                let (cx, cy) = lparam_xy(lparam);
+                let need_track = {
+                    let mut st = shared.borrow_mut();
+                    let x_pt = cx as f32 / st.scale;
+                    let y_pt = cy as f32 / st.scale;
+                    st.events.push(AppWindowEvent::MouseMove { x_pt, y_pt });
+                    if !st.tracking_leave {
+                        st.tracking_leave = true;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if need_track {
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    let _ = TrackMouseEvent(&mut tme);
+                }
+                LRESULT(0)
+            }
+            WM_MOUSELEAVE => {
+                let mut st = shared.borrow_mut();
+                st.tracking_leave = false;
+                st.events.push(AppWindowEvent::MouseLeave);
+                LRESULT(0)
+            }
+            WM_LBUTTONDOWN => {
+                let (cx, cy) = lparam_xy(lparam);
+                SetCapture(hwnd);
+                let mut st = shared.borrow_mut();
+                let x_pt = cx as f32 / st.scale;
+                let y_pt = cy as f32 / st.scale;
+                st.events.push(AppWindowEvent::LeftDown { x_pt, y_pt });
+                LRESULT(0)
+            }
+            WM_LBUTTONUP => {
+                let (cx, cy) = lparam_xy(lparam);
+                let _ = ReleaseCapture();
+                let mut st = shared.borrow_mut();
+                let x_pt = cx as f32 / st.scale;
+                let y_pt = cy as f32 / st.scale;
+                st.events.push(AppWindowEvent::LeftUp { x_pt, y_pt });
+                LRESULT(0)
+            }
+            WM_CAPTURECHANGED | WM_CANCELMODE => {
+                shared.borrow_mut().events.push(AppWindowEvent::CaptureLost);
+                LRESULT(0)
+            }
+            WM_SIZE => {
+                let (w, h) = lparam_xy(lparam);
+                if w > 0 && h > 0 {
+                    shared.borrow_mut().events.push(AppWindowEvent::Resized {
+                        width_px: w as u32,
+                        height_px: h as u32,
+                    });
+                }
+                LRESULT(0)
+            }
+            WM_CLOSE => {
+                shared
+                    .borrow_mut()
+                    .events
+                    .push(AppWindowEvent::CloseRequested);
                 LRESULT(0)
             }
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),
