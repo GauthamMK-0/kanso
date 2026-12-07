@@ -1,0 +1,54 @@
+#!/usr/bin/env sh
+set -eu
+
+MSG_FILE="${1:-}"
+if [ -z "$MSG_FILE" ] || [ ! -f "$MSG_FILE" ]; then
+  echo "commit-msg hook: missing commit message file argument" >&2
+  exit 1
+fi
+
+SUBJECT=""
+while IFS= read -r line || [ -n "$line" ]; do
+  case "$line" in
+    \#*|"") continue ;;
+    *)
+      SUBJECT="$(printf '%s' "$line" | tr -d '\r')"
+      break
+      ;;
+  esac
+done < "$MSG_FILE"
+
+if [ -z "$SUBJECT" ]; then
+  echo "COMMIT REJECTED: Empty commit subject." >&2
+  exit 1
+fi
+
+case "$SUBJECT" in
+  "Merge "*)
+    exit 0
+    ;;
+esac
+
+if [ "${#SUBJECT}" -gt 72 ]; then
+  echo "COMMIT REJECTED: Subject exceeds 72 characters (${#SUBJECT}):" >&2
+  echo "  $SUBJECT" >&2
+  exit 1
+fi
+
+case "$SUBJECT" in
+  *.)
+    echo "COMMIT REJECTED: Subject must not end with a trailing period:" >&2
+    echo "  $SUBJECT" >&2
+    exit 1
+    ;;
+esac
+
+if ! printf '%s\n' "$SUBJECT" | grep -Eq '^(feat|fix|perf|refactor|test|docs|ci|chore|build|style|revert|merge)(\([a-z0-9._/-]+\))?!?: [a-z].*'; then
+  echo "COMMIT REJECTED: Subject must follow Conventional Commits:" >&2
+  echo "  <type>(<scope>): <lowercase imperative summary>" >&2
+  echo "  Allowed types: feat, fix, perf, refactor, test, docs, ci, chore, build, style, revert, merge" >&2
+  echo "  Got: $SUBJECT" >&2
+  exit 1
+fi
+
+exit 0

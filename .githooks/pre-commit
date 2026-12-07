@@ -1,0 +1,23 @@
+#!/usr/bin/env sh
+set -eu
+
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+cd "$REPO_ROOT"
+
+if [ -d "$HOME/.cargo/bin" ]; then
+  PATH="$HOME/.cargo/bin:$PATH"
+fi
+if [ -d "/c/msys64/ucrt64/bin" ]; then
+  PATH="/c/msys64/ucrt64/bin:$PATH"
+fi
+export PATH
+
+PS_EXE="powershell.exe"
+if ! command -v "$PS_EXE" >/dev/null 2>&1; then
+  PS_EXE="pwsh"
+fi
+
+"$PS_EXE" -NoProfile -ExecutionPolicy Bypass -File "scripts/check-registry-guard.ps1"
+"$PS_EXE" -NoProfile -ExecutionPolicy Bypass -File "scripts/check-architecture-guard.ps1"
+
+RUSTFLAGS="-D warnings" cargo check --workspace --all-targets

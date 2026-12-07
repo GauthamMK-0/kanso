@@ -35,6 +35,10 @@ jobs:
         shell: pwsh
         run: ./scripts/check-registry-guard.ps1
 
+      - name: Architecture & Invariant Guard
+        shell: pwsh
+        run: ./scripts/check-architecture-guard.ps1
+
       - name: Workspace Check (deny warnings)
         env:
           RUSTFLAGS: "-D warnings"
@@ -48,3 +52,9 @@ jobs:
 
       - name: Build Workspace
         run: cargo build --workspace
+
+      - name: Resource & Performance Benchmark Budget Check (Release)
+        shell: pwsh
+        run: |
+          cargo build --release --bin kanso-daemon --bin kanso-bench
+          .\target\release\kanso-bench.exe --quick --release-dir target\release --check-budgets --json target\benchmarks\ci-report.json
