@@ -1,14 +1,16 @@
 //! Lightweight Win32 DirectComposition overlay window (`WS_EX_NOREDIRECTIONBITMAP`),
 //! native Win32 popup menus, named-mutex single-instance guard, and system tray host.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT,
     WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
-use windows::Win32::Graphics::Gdi::{CreateBitmap, DeleteObject, ScreenToClient};
+use windows::Win32::Graphics::Gdi::{
+    CombineRgn, CreateBitmap, CreateRectRgn, DeleteObject, RGN_OR, ScreenToClient, SetWindowRgn,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{CreateMutexW, INFINITE};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -20,17 +22,18 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CW_USEDEFAULT, CreateIconIndirect, CreatePopupMenu, CreateWindowExW,
     DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetClientRect,
-    GetCursorPos, GetWindowLongPtrW, GWLP_USERDATA, HICON, HMENU, HTCLIENT, HTTRANSPARENT,
-    ICONINFO, IDC_ARROW, LoadCursorW, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED,
-    MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW, PostMessageW,
-    PostQuitMessage, QS_ALLINPUT, RegisterClassExW, RegisterWindowMessageW, SW_HIDE, SW_SHOW,
-    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetForegroundWindow,
-    SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow, TPM_BOTTOMALIGN,
-    TPM_LEFTALIGN, TPM_RETURNCMD, TrackPopupMenuEx, TranslateMessage, WDA_EXCLUDEFROMCAPTURE,
-    WDA_NONE, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE,
-    WM_DPICHANGED, WM_ENDSESSION, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST,
-    WM_QUIT, WM_RBUTTONUP, WM_SIZE, WM_USER, WNDCLASSEXW, WS_EX_NOACTIVATE,
-    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_POPUP,
+    GetCursorPos, GetWindowLongPtrW, GWL_EXSTYLE, GWLP_USERDATA, HICON, HMENU, HTCLIENT,
+    HTTRANSPARENT, ICONINFO, IDC_ARROW, LoadCursorW, MF_CHECKED, MF_POPUP, MF_SEPARATOR,
+    MF_STRING, MF_UNCHECKED, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE,
+    PeekMessageW, PostMessageW, PostQuitMessage, QS_ALLINPUT, RegisterClassExW,
+    RegisterWindowMessageW, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
+    SetForegroundWindow, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TrackPopupMenuEx, TranslateMessage,
+    WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CLOSE,
+    WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_NCHITTEST, WM_QUIT, WM_RBUTTONUP, WM_SIZE, WM_USER, WNDCLASSEXW,
+    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_OVERLAPPEDWINDOW, WS_POPUP,
 };
 use windows::core::{PCWSTR, Result as WinResult};
 
@@ -123,12 +126,17 @@ struct WindowShared {
     events: Vec<OverlayEvent>,
 }
 
-/// Borderless, per-pixel transparent DirectComposition overlay window with region click-through.
+type PxRect = (i32, i32, i32, i32);
+
+/// Borderless, per-pixel transparent DirectComposition overlay window with cross-process region click-through.
 pub struct OverlayWindow {
     hwnd: HWND,
     shared: Box<RefCell<WindowShared>>,
     tray_icon: Option<HICON>,
     tray_tooltip: String,
+    visible: Cell<bool>,
+    click_through: Cell<bool>,
+    last_region_px: RefCell<Option<Vec<PxRect>>>,
 }
 
 impl OverlayWindow {
@@ -204,6 +212,9 @@ impl OverlayWindow {
                 shared,
                 tray_icon: None,
                 tray_tooltip: tooltip,
+                visible: Cell::new(true),
+                click_through: Cell::new(false),
+                last_region_px: RefCell::new(None),
             };
             win.install_tray_icon();
             Ok(win)
@@ -236,13 +247,125 @@ impl OverlayWindow {
         }
     }
 
-    /// Updates clickable logical rectangles so transparent gaps between islands remain click-through.
+    /// Updates clickable logical rectangles so transparent gaps between islands remain
+    /// click-through across all Windows processes.
     pub fn set_interactive_rects(&self, rects: Vec<Rect>) {
-        self.shared.borrow_mut().interactive_rects = rects;
+        let allow_input = !rects.is_empty();
+        let visual = rects.clone();
+        self.set_interactive_regions(rects, &visual, allow_input);
     }
 
-    /// Shows or hides the overlay window without activating it (used for clean edge recapture).
+    /// Updates both exact hit-test rects (for `WM_NCHITTEST`) and the cross-process Win32
+    /// window region (`SetWindowRgn`) / `WS_EX_TRANSPARENT` state.
+    ///
+    /// - When `allow_input` is `false` (or `region_rects` is empty, e.g. during spring slide
+    ///   animation or collapse), enables `WS_EX_TRANSPARENT` and clears `SetWindowRgn` so the
+    ///   overlay never blocks clicks to other apps and never visually clips slide transitions.
+    /// - When `allow_input` is `true`, clears `WS_EX_TRANSPARENT` and clips the HWND region to
+    ///   the union of `region_rects` (in physical pixels) so transparent headroom above the bar
+    ///   and gaps between Split Islands / Floating Dock pass clicks cleanly to other processes.
+    pub fn set_interactive_regions(
+        &self,
+        interactive_rects: Vec<Rect>,
+        region_rects: &[Rect],
+        allow_input: bool,
+    ) {
+        let scale = {
+            let mut st = self.shared.borrow_mut();
+            st.interactive_rects = interactive_rects;
+            st.scale
+        };
+
+        if !allow_input || region_rects.is_empty() {
+            self.apply_click_through_style(true);
+            self.apply_window_region(None);
+            return;
+        }
+
+        self.apply_click_through_style(false);
+        let px_rects: Vec<PxRect> = region_rects
+            .iter()
+            .filter_map(|r| {
+                let x1 = (r.x * scale).floor() as i32;
+                let y1 = (r.y * scale).floor() as i32;
+                let x2 = ((r.x + r.w) * scale).ceil() as i32;
+                let y2 = ((r.y + r.h) * scale).ceil() as i32;
+                if x2 > x1 && y2 > y1 {
+                    Some((x1.max(0), y1.max(0), x2.max(1), y2.max(1)))
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        if px_rects.is_empty() {
+            self.apply_click_through_style(true);
+            self.apply_window_region(None);
+        } else {
+            self.apply_window_region(Some(px_rects));
+        }
+    }
+
+    fn apply_click_through_style(&self, transparent: bool) {
+        if self.click_through.get() == transparent {
+            return;
+        }
+        // SAFETY: Toggling `WS_EX_TRANSPARENT` on our own overlay HWND for cross-process click-through.
+        unsafe {
+            let cur = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE);
+            let flag = WS_EX_TRANSPARENT.0 as isize;
+            let next = if transparent { cur | flag } else { cur & !flag };
+            if next != cur {
+                SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, next);
+            }
+        }
+        self.click_through.set(transparent);
+    }
+
+    fn apply_window_region(&self, px_rects: Option<Vec<PxRect>>) {
+        if *self.last_region_px.borrow() == px_rects {
+            return;
+        }
+        // SAFETY: Building a GDI HRGN union of physical rectangles and handing ownership to
+        // `SetWindowRgn` (which owns the HRGN on non-zero return).
+        unsafe {
+            match px_rects {
+                None => {
+                    let _ = SetWindowRgn(self.hwnd, None, false);
+                }
+                Some(ref rects) => {
+                    let Some(&(x1, y1, x2, y2)) = rects.first() else {
+                        let _ = SetWindowRgn(self.hwnd, None, false);
+                        *self.last_region_px.borrow_mut() = None;
+                        return;
+                    };
+                    let combined = CreateRectRgn(x1, y1, x2, y2);
+                    if combined.is_invalid() {
+                        return;
+                    }
+                    for &(rx1, ry1, rx2, ry2) in &rects[1..] {
+                        let part = CreateRectRgn(rx1, ry1, rx2, ry2);
+                        if !part.is_invalid() {
+                            let _ = CombineRgn(Some(combined), Some(combined), Some(part), RGN_OR);
+                            let _ = DeleteObject(part.into());
+                        }
+                    }
+                    if SetWindowRgn(self.hwnd, Some(combined), false) == 0 {
+                        let _ = DeleteObject(combined.into());
+                        return;
+                    }
+                }
+            }
+        }
+        *self.last_region_px.borrow_mut() = px_rects;
+    }
+
+    /// Shows or hides the overlay window without activating it (used for auto-hide collapse
+    /// and clean edge recapture).
     pub fn set_visible(&self, visible: bool) {
+        if self.visible.get() == visible {
+            return;
+        }
         // SAFETY: Updating visibility of our own popup HWND without stealing focus.
         unsafe {
             let _ = ShowWindow(
@@ -250,12 +373,13 @@ impl OverlayWindow {
                 if visible { SW_SHOWNOACTIVATE } else { SW_HIDE },
             );
         }
+        self.visible.set(visible);
     }
 
     /// Repositions and resizes the overlay window in physical screen pixels without stealing focus.
     pub fn set_bounds(&self, x_px: i32, y_px: i32, width_px: i32, height_px: i32, scale: f32) {
         self.shared.borrow_mut().scale = scale.max(1.0);
-        // SAFETY: Updating our own popup HWND position with `SWP_NOACTIVATE`.
+        // SAFETY: Updating our own popup HWND position with `SWP_NOACTIVATE` (preserving visibility).
         unsafe {
             let _ = SetWindowPos(
                 self.hwnd,
@@ -264,7 +388,7 @@ impl OverlayWindow {
                 y_px,
                 width_px.max(1),
                 height_px.max(1),
-                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                SWP_NOACTIVATE,
             );
         }
     }
