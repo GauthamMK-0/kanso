@@ -1,8 +1,11 @@
 //! Lightweight native Windows overlay UI engine for **Kanso**.
 //!
+//! - [`anim`]: Pure Rust damped spring physics for smooth pop-out and auto-hide transitions.
 //! - [`layout`]: Pure Rust declarative flexbox tree (`taffy`), hit-testing, and flattened draw commands.
+//! - [`liquid_glass`]: D3D11 HLSL Liquid Glass optical refraction pass (Snell bevel bending,
+//!   RGB chromatic dispersion, backdrop vibrancy boost, and 360° Fresnel caustics).
 //! - [`renderer`]: Native D3D11 + Direct2D + DirectWrite + DirectComposition GPU compositor
-//!   with hardware Gaussian-blur glass islands and cached `64×64` app icons (`~15–35 MB` RAM).
+//!   combining the HLSL Liquid Glass pass with crisp foreground UI and cached `64×64` icons.
 //! - [`window`]: Click-through DirectComposition overlay window (`WS_EX_NOREDIRECTIONBITMAP`),
 //!   native Win32 popup menus, and system tray controller.
 

@@ -1,6 +1,6 @@
 # Kanso Architecture
 
-**Kanso** (`v0.3`) is an ultra-lightweight, zero-registry **Windows 10/11 desktop customization framework** written in Rust using native **Direct3D 11 + Direct2D + DirectWrite + DirectComposition** (`~23 MB` resident Private Working Set, `1.74 MB` release binary).
+**Kanso** (`v0.3`) is an ultra-lightweight, zero-registry **Windows 10/11 desktop customization framework** written in Rust using native **Direct3D 11 + Direct2D + DirectWrite + DirectComposition** (`~23–37 MB` resident Private Working Set, `1.79 MB` release binary).
 
 ---
 
@@ -9,18 +9,20 @@
 ```mermaid
 flowchart LR
     subgraph Daemon["apps/kanso-daemon (bin: kanso-daemon)"]
-        MAIN["main.rs (Event Loop, Tray, Poller, Auto-Hide, Backdrop & Hotkeys)"]
-        VIEW["bar_view.rs (Declarative UiNode Taskbar Tree)"]
+        MAIN["main.rs (Event Loop, Spring Pop-Out, Tray, Poller, Auto-Hide, Backdrop & Hotkeys)"]
+        VIEW["bar_view.rs (Declarative UiNode Taskbar Tree, Tooltips & GlassParams Mapping)"]
     end
 
     subgraph UI["crates/kanso-ui"]
+        ANIM["anim.rs (Damped Spring Physics)"]
         LAY["layout.rs (Taffy Flexbox, Hit-Testing, Flattened DrawCmd)"]
-        REN["renderer.rs (D3D11 + D2D1 + DirectWrite + DirectComposition + GaussianBlur Glass)"]
+        LG["liquid_glass.rs (D3D11 HLSL Snell Refraction, RGB Dispersion & Fresnel Caustics)"]
+        REN["renderer.rs (D3D11 + Direct2D + DirectWrite + DirectComposition Swapchain)"]
         WIN["window.rs (WS_EX_NOREDIRECTIONBITMAP Click-Through HWND, Win32 Menus, Tray)"]
     end
 
     subgraph Domain["crates/kanso-taskbar"]
-        TB["lib.rs (BarLayout, BarTheme, GlassStyle, AutoHideController, BackdropPacer, Order Store)"]
+        TB["lib.rs (BarLayout, BarTheme, GlassStyle, AutoHideController, BackdropPacer, Order Migration)"]
     end
 
     subgraph Win32["crates/kanso-win32 (Zero Registry)"]
@@ -40,12 +42,14 @@ flowchart LR
     MAIN --> Win32
     VIEW --> UI
     VIEW --> TB
+    REN --> LG
+    REN --> LAY
     UI --> CORE
     TB --> CORE
     TB --> Win32
 ```
 
-- **Strict Acyclic DAG**: `kanso-core`, `kanso-taskbar`, and `kanso-ui::layout` remain free of raw Win32 FFI so domain logic, layout geometry, hit-testing, and safety invariants run headlessly in unit tests.
-- **Native Low-RAM Composition**: `kanso-ui` allocates exact-sized `DXGI_ALPHA_MODE_PREMULTIPLIED` swapchains bound to `IDCompositionVisual` (`~10.6 MB` GPU commit vs. `~231 MB` with `wgpu` DX12) and uses DirectWrite system fonts directly.
+- **Strict Acyclic DAG**: `kanso-core`, `kanso-taskbar`, `kanso-ui::anim`, and `kanso-ui::layout` remain free of raw Win32 FFI so domain logic, layout geometry, hit-testing, and spring invariants run headlessly in unit tests.
+- **Native Low-RAM Composition**: `kanso-ui` allocates an exact-sized `DXGI_ALPHA_MODE_PREMULTIPLIED` swapchain bound to `IDCompositionVisual`, runs the D3D11 HLSL `LiquidGlassPass` directly on the backbuffer, and composites Direct2D + DirectWrite foreground UI on top (`~10–16 MB` GPU commit vs. `~231 MB` with `wgpu` DX12).
 - **Zero-Registry Safety**: `kanso-win32` performs all shell visibility and work-area mutations strictly in memory (`ShowWindow` + `SPI_SETWORKAREA` with `SPIF_SENDCHANGE` only), enforced by `scripts/check-registry-guard.ps1`.
-- **Legacy Archive (`legacy/`)**: The earlier Rune + `wgpu` DX12 prototype is preserved outside the active workspace for reference.
+- **Legacy Archive (`legacy/`)**: The earlier Rune + `wgpu` DX12 prototype (`legacy/lappy-taskbar/`, `legacy/run-studio.bat`, `legacy/restore-taskbar.bat`) is preserved as a standalone buildable package outside the active workspace.
