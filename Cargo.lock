@@ -7,6 +7,17 @@ name = "kanso-core"
 version = "0.3.0"
 
 [[package]]
+name = "kanso-daemon"
+version = "0.3.0"
+dependencies = [
+ "kanso-core",
+ "kanso-taskbar",
+ "kanso-ui",
+ "kanso-win32",
+ "windows-sys",
+]
+
+[[package]]
 name = "kanso-taskbar"
 version = "0.3.0"
 dependencies = [

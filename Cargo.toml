@@ -5,6 +5,7 @@ members = [
     "crates/kanso-win32",
     "crates/kanso-taskbar",
     "crates/kanso-ui",
+    "apps/kanso-daemon",
 ]
 exclude = [
     "legacy/lappy-taskbar",
@@ -18,6 +19,8 @@ license = "MIT"
 [workspace.dependencies]
 kanso-core = { path = "crates/kanso-core" }
 kanso-win32 = { path = "crates/kanso-win32" }
+kanso-taskbar = { path = "crates/kanso-taskbar" }
+kanso-ui = { path = "crates/kanso-ui" }
 taffy = "0.15"
 windows-numerics = "0.3"
 windows = { version = "0.62", features = [
