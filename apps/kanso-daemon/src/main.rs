@@ -49,6 +49,7 @@ struct StudioHost {
     renderer: D2dOverlayRenderer,
     active_tab: StudioTab,
     hovered_id: Option<String>,
+    pressed_id: Option<String>,
     dragging_slider: Option<(String, kanso_ui::Rect)>,
     status_line: String,
     width_pt: f32,
@@ -70,6 +71,7 @@ impl StudioHost {
             renderer,
             active_tab: StudioTab::Appearance,
             hovered_id: None,
+            pressed_id: None,
             dragging_slider: None,
             status_line: "Ready · Zero Registry / In-Memory".to_owned(),
             width_pt: (w_px as f32 / scale).max(640.0),
@@ -855,6 +857,7 @@ fn main() {
                         &mut renderer,
                         &shared_backdrop,
                         &backdrop_gen,
+                        &mut uploaded_backdrop_gen,
                         &mut canvas_w_pt,
                         &mut canvas_h_pt,
                         &mut last_overlay_bounds,
@@ -1067,6 +1070,14 @@ fn main() {
                         let _ = st.renderer.resize(width_px, height_px, st.scale);
                         st.dirty = true;
                     }
+                    AppWindowEvent::DpiChanged { scale } => {
+                        st.scale = scale;
+                        let (w_px, h_px) = st.window.client_size_px();
+                        st.width_pt = (w_px as f32 / scale).max(640.0);
+                        st.height_pt = (h_px as f32 / scale).max(480.0);
+                        let _ = st.renderer.resize(w_px, h_px, scale);
+                        st.dirty = true;
+                    }
                     AppWindowEvent::MouseLeave => {
                         if st.hovered_id.take().is_some() {
                             st.dirty = true;
@@ -1074,6 +1085,7 @@ fn main() {
                     }
                     AppWindowEvent::CaptureLost => {
                         st.dragging_slider = None;
+                        st.pressed_id = None;
                     }
                     AppWindowEvent::MouseMove { x_pt, y_pt } => {
                         if let Some((ref slider_id, rect)) = st.dragging_slider.clone() {
@@ -1094,6 +1106,7 @@ fn main() {
                                 &shared_order,
                                 &shared_backdrop,
                                 &backdrop_gen,
+                                &mut uploaded_backdrop_gen,
                                 &hotkeys_enabled,
                                 &auto_hide_revealed,
                                 &mut bar_visible,
@@ -1114,71 +1127,85 @@ fn main() {
                         }
                     }
                     AppWindowEvent::LeftDown { x_pt, y_pt } => {
-                        if let Some(hit) = st.last_layout.hit_test(x_pt, y_pt).cloned()
-                            && hit.id.starts_with("slider-")
-                        {
-                            let frac = ((x_pt - hit.rect.x) / hit.rect.w.max(1.0)).clamp(0.0, 1.0);
-                            st.dragging_slider = Some((hit.id.clone(), hit.rect));
-                            let act = apply_studio_interaction(
-                                &hit.id,
-                                Some(frac),
-                                &mut cfg,
-                                &mut st.active_tab,
-                            );
-                            apply_studio_side_effects(
-                                &act,
-                                &cfg,
-                                &window,
-                                &mut renderer,
-                                &shell_sync,
-                                &shared_config,
-                                &shared_order,
-                                &shared_backdrop,
-                                &backdrop_gen,
-                                &hotkeys_enabled,
-                                &auto_hide_revealed,
-                                &mut bar_visible,
-                                &mut canvas_w_pt,
-                                &mut canvas_h_pt,
-                                &mut last_overlay_bounds,
-                                st,
-                                &mut dirty,
-                                &mut close_studio_now,
-                                &mut quit_from_studio,
-                            );
+                        let hit = st.last_layout.hit_test(x_pt, y_pt).cloned();
+                        if let Some(hit) = hit {
+                            if hit.id.starts_with("slider-") {
+                                st.pressed_id = None;
+                                let frac = ((x_pt - hit.rect.x) / hit.rect.w.max(1.0)).clamp(0.0, 1.0);
+                                st.dragging_slider = Some((hit.id.clone(), hit.rect));
+                                let act = apply_studio_interaction(
+                                    &hit.id,
+                                    Some(frac),
+                                    &mut cfg,
+                                    &mut st.active_tab,
+                                );
+                                apply_studio_side_effects(
+                                    &act,
+                                    &cfg,
+                                    &window,
+                                    &mut renderer,
+                                    &shell_sync,
+                                    &shared_config,
+                                    &shared_order,
+                                    &shared_backdrop,
+                                    &backdrop_gen,
+                                    &mut uploaded_backdrop_gen,
+                                    &hotkeys_enabled,
+                                    &auto_hide_revealed,
+                                    &mut bar_visible,
+                                    &mut canvas_w_pt,
+                                    &mut canvas_h_pt,
+                                    &mut last_overlay_bounds,
+                                    st,
+                                    &mut dirty,
+                                    &mut close_studio_now,
+                                    &mut quit_from_studio,
+                                );
+                            } else {
+                                st.pressed_id = Some(hit.id);
+                            }
+                        } else {
+                            st.pressed_id = None;
                         }
                     }
                     AppWindowEvent::LeftUp { x_pt, y_pt } => {
                         if st.dragging_slider.take().is_some() {
+                            st.pressed_id = None;
                             st.dirty = true;
-                        } else if let Some(hit) = st.last_layout.hit_test(x_pt, y_pt).cloned() {
-                            let act = apply_studio_interaction(
-                                &hit.id,
-                                None,
-                                &mut cfg,
-                                &mut st.active_tab,
-                            );
-                            apply_studio_side_effects(
-                                &act,
-                                &cfg,
-                                &window,
-                                &mut renderer,
-                                &shell_sync,
-                                &shared_config,
-                                &shared_order,
-                                &shared_backdrop,
-                                &backdrop_gen,
-                                &hotkeys_enabled,
-                                &auto_hide_revealed,
-                                &mut bar_visible,
-                                &mut canvas_w_pt,
-                                &mut canvas_h_pt,
-                                &mut last_overlay_bounds,
-                                st,
-                                &mut dirty,
-                                &mut close_studio_now,
-                                &mut quit_from_studio,
-                            );
+                        } else {
+                            let pressed = st.pressed_id.take();
+                            if let Some(hit) = st.last_layout.hit_test(x_pt, y_pt).cloned()
+                                && pressed.as_deref() == Some(hit.id.as_str())
+                            {
+                                let act = apply_studio_interaction(
+                                    &hit.id,
+                                    None,
+                                    &mut cfg,
+                                    &mut st.active_tab,
+                                );
+                                apply_studio_side_effects(
+                                    &act,
+                                    &cfg,
+                                    &window,
+                                    &mut renderer,
+                                    &shell_sync,
+                                    &shared_config,
+                                    &shared_order,
+                                    &shared_backdrop,
+                                    &backdrop_gen,
+                                    &mut uploaded_backdrop_gen,
+                                    &hotkeys_enabled,
+                                    &auto_hide_revealed,
+                                    &mut bar_visible,
+                                    &mut canvas_w_pt,
+                                    &mut canvas_h_pt,
+                                    &mut last_overlay_bounds,
+                                    st,
+                                    &mut dirty,
+                                    &mut close_studio_now,
+                                    &mut quit_from_studio,
+                                );
+                            }
                         }
                     }
                 }
@@ -1236,20 +1263,12 @@ fn main() {
             };
 
             if progress >= 0.85 {
-                // Pad glass island rects for drop shadows so SetWindowRgn never clips shadows
-                // while keeping transparent headroom and Split-Island gaps 100% click-through.
-                const SHADOW_PAD_PT: f32 = 10.0;
-                let region_rects: Vec<kanso_ui::Rect> = last_layout
-                    .interactive_rects
-                    .iter()
-                    .map(|r| {
-                        let x1 = (r.x - SHADOW_PAD_PT).max(0.0);
-                        let y1 = (r.y + y_offset_pt - SHADOW_PAD_PT).max(0.0);
-                        let x2 = (r.x + r.w + SHADOW_PAD_PT).min(canvas_w_pt);
-                        let y2 = (r.y + y_offset_pt + r.h + SHADOW_PAD_PT).min(canvas_h_pt);
-                        kanso_ui::Rect::new(x1, y1, (x2 - x1).max(0.0), (y2 - y1).max(0.0))
-                    })
-                    .collect();
+                let region_rects = bar_view::compute_window_region_rects(
+                    &last_layout,
+                    y_offset_pt,
+                    canvas_w_pt,
+                    canvas_h_pt,
+                );
                 window.set_interactive_regions(
                     last_layout.interactive_rects.clone(),
                     &region_rects,
@@ -1286,6 +1305,7 @@ fn reposition_overlay_and_recapture(
     renderer: &mut D2dOverlayRenderer,
     shared_backdrop: &Arc<Mutex<BackdropFrame>>,
     backdrop_gen: &AtomicU64,
+    uploaded_backdrop_gen: &mut u64,
     canvas_w_pt: &mut f32,
     canvas_h_pt: &mut f32,
     last_overlay_bounds: &mut (i32, i32, i32, i32, i32),
@@ -1310,7 +1330,14 @@ fn reposition_overlay_and_recapture(
         std::thread::sleep(Duration::from_millis(25));
         let mut cap = DesktopStripCapturer::new();
         let mut scratch = Vec::new();
-        let _ = capture_strip_into(&mut cap, cfg, monitor, shared_backdrop, &mut scratch, backdrop_gen);
+        if capture_strip_into(&mut cap, cfg, monitor, shared_backdrop, &mut scratch, backdrop_gen)
+            && let Ok(bd) = shared_backdrop.lock()
+            && bd.width > 0
+            && bd.height > 0
+        {
+            renderer.upload_backdrop_bgra(bd.width, bd.height, &bd.bgra);
+            *uploaded_backdrop_gen = bd.generation;
+        }
         window.set_visible(bar_visible);
     }
 
@@ -1331,6 +1358,7 @@ fn apply_studio_side_effects(
     shared_order: &Arc<Mutex<Vec<String>>>,
     shared_backdrop: &Arc<Mutex<BackdropFrame>>,
     backdrop_gen: &AtomicU64,
+    uploaded_backdrop_gen: &mut u64,
     hotkeys_enabled: &Arc<AtomicBool>,
     auto_hide_revealed: &Arc<AtomicBool>,
     bar_visible: &mut bool,
@@ -1394,6 +1422,7 @@ fn apply_studio_side_effects(
             renderer,
             shared_backdrop,
             backdrop_gen,
+            uploaded_backdrop_gen,
             canvas_w_pt,
             canvas_h_pt,
             last_overlay_bounds,

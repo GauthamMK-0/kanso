@@ -26,7 +26,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     HTTRANSPARENT, ICONINFO, IDC_ARROW, LoadCursorW, MF_CHECKED, MF_POPUP, MF_SEPARATOR,
     MF_STRING, MF_UNCHECKED, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE,
     PeekMessageW, PostMessageW, PostQuitMessage, QS_ALLINPUT, RegisterClassExW,
-    RegisterWindowMessageW, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
+    RegisterWindowMessageW, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER,
     SetForegroundWindow, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TrackPopupMenuEx, TranslateMessage,
     WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CLOSE,
@@ -755,6 +755,7 @@ pub enum AppWindowEvent {
     LeftDown { x_pt: f32, y_pt: f32 },
     LeftUp { x_pt: f32, y_pt: f32 },
     CaptureLost,
+    DpiChanged { scale: f32 },
     Resized { width_px: u32, height_px: u32 },
     CloseRequested,
 }
@@ -966,6 +967,28 @@ unsafe extern "system" fn app_wnd_proc(
                         width_px: w as u32,
                         height_px: h as u32,
                     });
+                }
+                LRESULT(0)
+            }
+            WM_DPICHANGED => {
+                let new_dpi = (wparam.0 & 0xFFFF) as f32;
+                let scale = (new_dpi / 96.0).max(1.0);
+                {
+                    let mut st = shared.borrow_mut();
+                    st.scale = scale;
+                    st.events.push(AppWindowEvent::DpiChanged { scale });
+                }
+                if lparam.0 != 0 {
+                    let suggested = *(lparam.0 as *const RECT);
+                    let _ = SetWindowPos(
+                        hwnd,
+                        None,
+                        suggested.left,
+                        suggested.top,
+                        (suggested.right - suggested.left).max(1),
+                        (suggested.bottom - suggested.top).max(1),
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
                 }
                 LRESULT(0)
             }

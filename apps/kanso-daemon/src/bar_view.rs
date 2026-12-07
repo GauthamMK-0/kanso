@@ -571,6 +571,40 @@ pub fn build_taskbar_tree(
     }
 }
 
+/// Computes `SetWindowRgn` bounding boxes covering both interactive islands and non-interactive
+/// visual glass pills (such as active hover tooltips) with `10 pt` shadow padding.
+#[must_use]
+pub fn compute_window_region_rects(
+    layout: &kanso_ui::LayoutResult,
+    y_offset_pt: f32,
+    canvas_w_pt: f32,
+    canvas_h_pt: f32,
+) -> Vec<kanso_ui::Rect> {
+    const SHADOW_PAD_PT: f32 = 10.0;
+    let push_padded = |r: kanso_ui::Rect, out: &mut Vec<kanso_ui::Rect>| {
+        let x1 = (r.x - SHADOW_PAD_PT).max(0.0);
+        let y1 = (r.y + y_offset_pt - SHADOW_PAD_PT).max(0.0);
+        let x2 = (r.x + r.w + SHADOW_PAD_PT).min(canvas_w_pt);
+        let y2 = (r.y + y_offset_pt + r.h + SHADOW_PAD_PT).min(canvas_h_pt);
+        let w = (x2 - x1).max(0.0);
+        let h = (y2 - y1).max(0.0);
+        if w > 0.0 && h > 0.0 {
+            out.push(kanso_ui::Rect::new(x1, y1, w, h));
+        }
+    };
+
+    let mut out = Vec::with_capacity(layout.interactive_rects.len() + 2);
+    for &r in &layout.interactive_rects {
+        push_padded(r, &mut out);
+    }
+    for cmd in &layout.commands {
+        if let kanso_ui::DrawCmd::GlassPill { rect, .. } = cmd {
+            push_padded(*rect, &mut out);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -727,5 +761,56 @@ mod tests {
         let light_g = glass_for_config(&cfg, cfg.theme.palette());
         assert!(!light_g.is_dark);
         assert_ne!(dark_g.tint, light_g.tint);
+    }
+
+    #[test]
+    fn hover_tooltip_is_included_in_window_region_while_remaining_click_through() {
+        let entries = sample_taskbar_entries();
+        let telemetry = sample_telemetry();
+        let cfg = ReplacementTaskbarConfig::default();
+        let h = cfg.canvas_height_pt();
+
+        let hovered_tree = build_taskbar_tree(
+            &cfg,
+            &entries,
+            &telemetry,
+            Some("entry:sample-zen"),
+            None,
+            true,
+            1707.0,
+            h,
+        );
+        let hovered_res = compute_layout(&hovered_tree, 1707.0, h);
+        let tip_rect = hovered_res
+            .commands
+            .iter()
+            .filter_map(|c| match c {
+                DrawCmd::GlassPill { rect, .. } if rect.h <= 30.0 => Some(*rect),
+                _ => None,
+            })
+            .next()
+            .expect("hover tooltip GlassPill");
+
+        // Tooltip itself stays click-through (excluded from interactive_rects).
+        assert!(!hovered_res.is_interactive_point(
+            tip_rect.x + tip_rect.w * 0.5,
+            tip_rect.y + tip_rect.h * 0.5
+        ));
+
+        // Yet SetWindowRgn encloses the full tooltip pill so Windows does not clip it.
+        let regions = compute_window_region_rects(&hovered_res, 0.0, 1707.0, h);
+        assert!(regions.iter().any(|r| {
+            r.x <= tip_rect.x
+                && r.y <= tip_rect.y
+                && r.x + r.w >= tip_rect.x + tip_rect.w
+                && r.y + r.h >= tip_rect.y + tip_rect.h
+        }));
+
+        // When not hovered, the tooltip headroom stays outside the window region.
+        let idle_tree =
+            build_taskbar_tree(&cfg, &entries, &telemetry, None, None, true, 1707.0, h);
+        let idle_res = compute_layout(&idle_tree, 1707.0, h);
+        let idle_regions = compute_window_region_rects(&idle_res, 0.0, 1707.0, h);
+        assert!(!idle_regions.iter().any(|r| r.contains(1707.0 * 0.5, 6.0)));
     }
 }
