@@ -685,7 +685,13 @@ pub fn merge_taskbar_entries(
         let primary = &wins[0];
         let is_focused = wins.iter().any(|w| w.is_focused);
         let is_minimized = wins.iter().all(|w| w.is_minimized);
-        let label = if !primary.exe_stem.is_empty() {
+        let label = if primary.exe_stem == "kanso-daemon" {
+            if !primary.title.is_empty() {
+                primary.title.clone()
+            } else {
+                "Kanso Studio".to_owned()
+            }
+        } else if !primary.exe_stem.is_empty() {
             let mut chars = primary.exe_stem.chars();
             match chars.next() {
                 Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
@@ -700,7 +706,9 @@ pub fn merge_taskbar_entries(
             .unwrap_or(primary)
             .title
             .clone();
-        let icon_key = if !primary.exe_path.is_empty() {
+        let icon_key = if primary.exe_stem == "kanso-daemon" {
+            "kanso-studio".to_owned()
+        } else if !primary.exe_path.is_empty() {
             primary.exe_path.clone()
         } else {
             format!("hwnd:{}", primary.hwnd)
@@ -1318,5 +1326,30 @@ mod tests {
         assert_eq!(reloaded, vec!["exe:terminal".to_owned()]);
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn merges_kanso_studio_window_with_clean_label_and_focus_action() {
+        let studio_hwnd = 0x1234_isize;
+        let windows = vec![DesktopWindow {
+            hwnd: studio_hwnd,
+            pid: 4242,
+            title: "Kanso Studio".into(),
+            exe_path: "C:\\Program Files\\Kanso\\kanso-daemon.exe".into(),
+            exe_stem: "kanso-daemon".into(),
+            is_focused: false,
+            is_minimized: false,
+        }];
+
+        let merged = merge_taskbar_entries(&[], &windows, false);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].id, "exe:kanso-daemon");
+        assert_eq!(merged[0].label, "Kanso Studio");
+        assert_eq!(merged[0].tooltip, "Kanso Studio");
+        assert_eq!(merged[0].icon_key, "kanso-studio");
+        assert_eq!(
+            resolve_entry_activation(&merged[0], false),
+            EntryAction::FocusOrToggle(studio_hwnd)
+        );
     }
 }

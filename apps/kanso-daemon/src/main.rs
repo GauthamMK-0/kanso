@@ -5,6 +5,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod bar_view;
+mod interaction;
 mod studio_view;
 
 use std::collections::HashSet;
@@ -12,6 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
+use interaction::{StudioInteractionState, TaskbarCommand, TaskbarInteractionState};
 use kanso_taskbar::{
     AutoHideController, AutoHideTransition, BackdropPacer, BarLayout, BarPosition, BarTheme,
     EntryAction, GlassStyle, ReplacementTaskbarConfig, TaskbarEntry, apply_custom_order,
@@ -26,10 +28,10 @@ use kanso_ui::window::{
 };
 use kanso_win32::{
     DesktopStripCapturer, ICON_EXPORT_SIZE, MonitorGeometry, SystemMetricsSnapshot,
-    SystemTelemetrySampler, actions, discover_pinned_shortcuts, enumerate_taskbar_windows,
+    SystemTelemetrySampler, actions, discover_pinned_shortcuts, enumerate_taskbar_windows_excluding,
     extract_file_icon_rgba, extract_window_icon_rgba, hotkeys, init_com_apartment, shell,
 };
-use studio_view::{StudioTab, apply_studio_interaction, build_studio_tree};
+use studio_view::build_studio_tree;
 
 // Minimal tray escape menu command IDs (full settings live in Kanso Studio)
 const CMD_TRAY_OPEN_STUDIO: u32 = 1001;
@@ -47,11 +49,7 @@ const CMD_ENTRY_MOVE_RIGHT: u32 = 2006;
 struct StudioHost {
     window: AppWindow,
     renderer: D2dOverlayRenderer,
-    active_tab: StudioTab,
-    hovered_id: Option<String>,
-    pressed_id: Option<String>,
-    dragging_slider: Option<(String, kanso_ui::Rect)>,
-    status_line: String,
+    state: StudioInteractionState,
     width_pt: f32,
     height_pt: f32,
     scale: f32,
@@ -61,19 +59,16 @@ struct StudioHost {
 
 impl StudioHost {
     fn open(cfg: &ReplacementTaskbarConfig, monitor: MonitorGeometry) -> Option<Self> {
-        let scale = monitor.scale.max(1.0);
+        let initial_scale = monitor.scale.max(1.0);
         let dark = cfg.theme != BarTheme::DaylightGlass;
-        let window = AppWindow::new("Kanso Studio", 940.0, 640.0, scale, dark).ok()?;
+        let window = AppWindow::new("Kanso Studio", 940.0, 640.0, initial_scale, dark).ok()?;
+        let scale = window.scale();
         let (w_px, h_px) = window.client_size_px();
         let renderer = D2dOverlayRenderer::new(window.hwnd(), w_px, h_px, scale).ok()?;
         Some(Self {
             window,
             renderer,
-            active_tab: StudioTab::Appearance,
-            hovered_id: None,
-            pressed_id: None,
-            dragging_slider: None,
-            status_line: "Ready · Zero Registry / In-Memory".to_owned(),
+            state: StudioInteractionState::default(),
             width_pt: (w_px as f32 / scale).max(640.0),
             height_pt: (h_px as f32 / scale).max(480.0),
             scale,
@@ -87,10 +82,10 @@ impl StudioHost {
             return;
         }
         let tree = build_studio_tree(
-            self.active_tab,
+            self.state.active_tab,
             cfg,
-            self.hovered_id.as_deref(),
-            &self.status_line,
+            self.state.hovered_id.as_deref(),
+            &self.state.status_line,
             monitor_info,
             self.width_pt,
             self.height_pt,
@@ -120,14 +115,6 @@ enum WorkerMsg {
     IconReady { key: String, rgba: Vec<u8> },
     TelemetryUpdated(SystemMetricsSnapshot),
     AutoHideChanged(bool),
-}
-
-struct DragState {
-    entry_id: String,
-    start_x: f32,
-    original_idx: usize,
-    current_idx: usize,
-    moved: bool,
 }
 
 fn execute_resolved_action(action: EntryAction) {
@@ -298,7 +285,6 @@ fn spawn_desktop_poller(
         .name("kanso-desktop-poller".to_owned())
         .spawn(move || {
             init_com_apartment();
-            let self_pid = std::process::id();
             let mut sampler = SystemTelemetrySampler::new();
             let mut pinned = discover_pinned_shortcuts();
             let mut extracted_icons: HashSet<String> = HashSet::new();
@@ -315,7 +301,7 @@ fn spawn_desktop_poller(
                     pinned = discover_pinned_shortcuts();
                 }
 
-                let windows = enumerate_taskbar_windows(self_pid);
+                let windows = enumerate_taskbar_windows_excluding(&[hwnd_raw]);
                 let mut entries = merge_taskbar_entries(&pinned, &windows, cfg.show_pinned_apps);
                 if let Ok(order) = shared_order.lock() {
                     apply_custom_order(&mut entries, &order);
@@ -751,8 +737,7 @@ fn main() {
 
     let mut entries: Vec<TaskbarEntry> = Vec::new();
     let mut telemetry = SystemMetricsSnapshot::deterministic_default();
-    let mut hovered_id: Option<String> = None;
-    let mut dragging: Option<DragState> = None;
+    let mut bar_input = TaskbarInteractionState::default();
     let mut bar_visible = !cfg.auto_hide;
     // Start at 0.0 so the taskbar smoothly springs out from the screen edge on startup & auto-hide.
     let mut reveal_spring = Spring::snappy(0.0);
@@ -782,8 +767,10 @@ fn main() {
     'main_loop: loop {
         // Block in the OS kernel at 0% idle CPU when settled; wake immediately on any input,
         // shell event, or worker `WM_KANSO_WAKE`. Use 6 ms pacing only while spring-animating.
-        let studio_dirty = studio.as_ref().is_some_and(|s| s.dirty);
-        let events = if dirty || studio_dirty {
+        let studio_needs_pump = studio
+            .as_ref()
+            .is_some_and(|s| s.dirty || s.window.has_events());
+        let events = if dirty || studio_needs_pump {
             window.poll_events()
         } else {
             window.wait_for_events(if animating { Some(6) } else { None })
@@ -796,7 +783,7 @@ fn main() {
         while let Ok(msg) = rx.try_recv() {
             match msg {
                 WorkerMsg::EntriesUpdated(next) => {
-                    if dragging.is_none() {
+                    if !bar_input.is_dragging() {
                         entries = next;
                         dirty = true;
                     }
@@ -816,7 +803,7 @@ fn main() {
                         bar_visible = revealed;
                         reveal_spring.set_target(if bar_visible { 1.0 } else { 0.0 });
                         if !bar_visible {
-                            hovered_id = None;
+                            bar_input.hovered_id = None;
                         }
                         dirty = true;
                     }
@@ -840,15 +827,17 @@ fn main() {
                 OverlayEvent::Quit => break 'main_loop,
                 OverlayEvent::Wake => {}
                 OverlayEvent::CaptureLost => {
-                    if let Some(drag) = dragging.take() {
-                        hold_open_count.fetch_sub(1, Ordering::AcqRel);
-                        if drag.moved
-                            && let Ok(order) = shared_order.lock()
-                        {
-                            save_custom_order(&order);
-                        }
-                        dirty = true;
-                    }
+                    let cmds = bar_input.handle_capture_lost();
+                    apply_bar_commands(
+                        &cmds,
+                        &cfg,
+                        &entries,
+                        &shared_order,
+                        &shared_entries,
+                        &hold_open_count,
+                        &mut studio,
+                        &mut dirty,
+                    );
                 }
                 OverlayEvent::DisplayChanged => {
                     reposition_overlay_and_recapture(
@@ -877,88 +866,67 @@ fn main() {
                     dirty = true;
                 }
                 OverlayEvent::MouseLeave => {
-                    if hovered_id.is_some() {
-                        hovered_id = None;
-                        dirty = true;
-                    }
+                    let cmds = bar_input.handle_mouse_leave();
+                    apply_bar_commands(
+                        &cmds,
+                        &cfg,
+                        &entries,
+                        &shared_order,
+                        &shared_entries,
+                        &hold_open_count,
+                        &mut studio,
+                        &mut dirty,
+                    );
                 }
                 OverlayEvent::MouseMove { x_pt, y_pt } => {
-                    if let Some(ref mut drag) = dragging {
-                        let dx = x_pt - drag.start_x;
-                        if dx.abs() >= 6.0 {
-                            drag.moved = true;
-                        }
-                        if drag.moved {
-                            let tile_stride = (cfg.bar_height.clamp(42.0, 64.0) - 10.0).clamp(36.0, 46.0) + 6.0;
-                            let max_idx = entries.len().min(15).saturating_sub(1);
-                            let delta_slots = (dx / tile_stride).round() as isize;
-                            let target = (drag.original_idx as isize + delta_slots)
-                                .clamp(0, max_idx as isize)
-                                as usize;
-                            if target != drag.current_idx
-                                && let Ok(mut order) = shared_order.lock()
-                                && reorder_entry(&mut entries, &mut order, drag.current_idx, target)
-                            {
-                                drag.current_idx = target;
-                                if let Ok(mut guard) = shared_entries.lock() {
-                                    *guard = entries.clone();
-                                }
-                                dirty = true;
-                            }
-                        }
+                    let cmds = if let Ok(mut order) = shared_order.lock() {
+                        bar_input.handle_mouse_move(
+                            x_pt,
+                            y_pt,
+                            &cfg,
+                            &last_layout,
+                            &mut entries,
+                            &mut order,
+                        )
                     } else {
-                        let next_hover = last_layout.hit_test(x_pt, y_pt).map(|h| h.id.clone());
-                        if next_hover != hovered_id {
-                            hovered_id = next_hover;
-                            dirty = true;
-                        }
-                    }
+                        Vec::new()
+                    };
+                    apply_bar_commands(
+                        &cmds,
+                        &cfg,
+                        &entries,
+                        &shared_order,
+                        &shared_entries,
+                        &hold_open_count,
+                        &mut studio,
+                        &mut dirty,
+                    );
                 }
                 OverlayEvent::LeftDown { x_pt, y_pt } => {
-                    if let Some(hit) = last_layout.hit_test(x_pt, y_pt)
-                        && let Some(entry_id) = hit.id.strip_prefix("entry:")
-                        && let Some(orig_idx) = entries.iter().position(|e| e.id == entry_id)
-                    {
-                        hold_open_count.fetch_add(1, Ordering::AcqRel);
-                        dragging = Some(DragState {
-                            entry_id: entry_id.to_owned(),
-                            start_x: x_pt,
-                            original_idx: orig_idx,
-                            current_idx: orig_idx,
-                            moved: false,
-                        });
-                        dirty = true;
-                    }
+                    let cmds = bar_input.handle_left_down(x_pt, y_pt, &last_layout, &entries);
+                    apply_bar_commands(
+                        &cmds,
+                        &cfg,
+                        &entries,
+                        &shared_order,
+                        &shared_entries,
+                        &hold_open_count,
+                        &mut studio,
+                        &mut dirty,
+                    );
                 }
                 OverlayEvent::LeftUp { x_pt, y_pt } => {
-                    if let Some(drag) = dragging.take() {
-                        hold_open_count.fetch_sub(1, Ordering::AcqRel);
-                        if drag.moved {
-                            if let Ok(order) = shared_order.lock() {
-                                save_custom_order(&order);
-                            }
-                        } else if let Some(entry) = entries.iter().find(|e| e.id == drag.entry_id) {
-                            execute_resolved_action(resolve_entry_activation(entry, false));
-                        }
-                        dirty = true;
-                    } else if let Some(hit) = last_layout.hit_test(x_pt, y_pt) {
-                        match hit.id.as_str() {
-                            "btn-win-start" => actions::open_start_menu(),
-                            "btn-win-search" => actions::open_search(),
-                            "btn-win-taskview" => actions::open_task_view(),
-                            "btn-quick-settings" => actions::open_quick_settings(),
-                            "btn-clock-notify" => actions::open_notifications(),
-                            "btn-open-settings" => {
-                                if let Some(ref st) = studio {
-                                    st.window.focus();
-                                } else {
-                                    studio = StudioHost::open(&cfg, shell::primary_monitor_geometry());
-                                }
-                            }
-                            "btn-show-desktop" => actions::show_desktop(),
-                            _ => {}
-                        }
-                    }
+                    let cmds = bar_input.handle_left_up(x_pt, y_pt, &last_layout, &entries);
+                    apply_bar_commands(
+                        &cmds,
+                        &cfg,
+                        &entries,
+                        &shared_order,
+                        &shared_entries,
+                        &hold_open_count,
+                        &mut studio,
+                        &mut dirty,
+                    );
                 }
                 OverlayEvent::RightClick {
                     x_pt,
@@ -1079,23 +1047,21 @@ fn main() {
                         st.dirty = true;
                     }
                     AppWindowEvent::MouseLeave => {
-                        if st.hovered_id.take().is_some() {
+                        if st.state.handle_mouse_leave() {
                             st.dirty = true;
                         }
                     }
                     AppWindowEvent::CaptureLost => {
-                        st.dragging_slider = None;
-                        st.pressed_id = None;
+                        let _ = st.state.handle_capture_lost();
                     }
                     AppWindowEvent::MouseMove { x_pt, y_pt } => {
-                        if let Some((ref slider_id, rect)) = st.dragging_slider.clone() {
-                            let frac = ((x_pt - rect.x) / rect.w.max(1.0)).clamp(0.0, 1.0);
-                            let act = apply_studio_interaction(
-                                slider_id,
-                                Some(frac),
-                                &mut cfg,
-                                &mut st.active_tab,
-                            );
+                        let (act_opt, st_dirty) =
+                            st.state
+                                .handle_mouse_move(x_pt, y_pt, &mut cfg, &st.last_layout);
+                        if st_dirty {
+                            st.dirty = true;
+                        }
+                        if let Some(act) = act_opt {
                             apply_studio_side_effects(
                                 &act,
                                 &cfg,
@@ -1118,94 +1084,70 @@ fn main() {
                                 &mut close_studio_now,
                                 &mut quit_from_studio,
                             );
-                        } else {
-                            let next_hover = st.last_layout.hit_test(x_pt, y_pt).map(|h| h.id.clone());
-                            if next_hover != st.hovered_id {
-                                st.hovered_id = next_hover;
-                                st.dirty = true;
-                            }
                         }
                     }
                     AppWindowEvent::LeftDown { x_pt, y_pt } => {
-                        let hit = st.last_layout.hit_test(x_pt, y_pt).cloned();
-                        if let Some(hit) = hit {
-                            if hit.id.starts_with("slider-") {
-                                st.pressed_id = None;
-                                let frac = ((x_pt - hit.rect.x) / hit.rect.w.max(1.0)).clamp(0.0, 1.0);
-                                st.dragging_slider = Some((hit.id.clone(), hit.rect));
-                                let act = apply_studio_interaction(
-                                    &hit.id,
-                                    Some(frac),
-                                    &mut cfg,
-                                    &mut st.active_tab,
-                                );
-                                apply_studio_side_effects(
-                                    &act,
-                                    &cfg,
-                                    &window,
-                                    &mut renderer,
-                                    &shell_sync,
-                                    &shared_config,
-                                    &shared_order,
-                                    &shared_backdrop,
-                                    &backdrop_gen,
-                                    &mut uploaded_backdrop_gen,
-                                    &hotkeys_enabled,
-                                    &auto_hide_revealed,
-                                    &mut bar_visible,
-                                    &mut canvas_w_pt,
-                                    &mut canvas_h_pt,
-                                    &mut last_overlay_bounds,
-                                    st,
-                                    &mut dirty,
-                                    &mut close_studio_now,
-                                    &mut quit_from_studio,
-                                );
-                            } else {
-                                st.pressed_id = Some(hit.id);
-                            }
-                        } else {
-                            st.pressed_id = None;
+                        let (act_opt, st_dirty) =
+                            st.state
+                                .handle_left_down(x_pt, y_pt, &mut cfg, &st.last_layout);
+                        if st_dirty {
+                            st.dirty = true;
+                        }
+                        if let Some(act) = act_opt {
+                            apply_studio_side_effects(
+                                &act,
+                                &cfg,
+                                &window,
+                                &mut renderer,
+                                &shell_sync,
+                                &shared_config,
+                                &shared_order,
+                                &shared_backdrop,
+                                &backdrop_gen,
+                                &mut uploaded_backdrop_gen,
+                                &hotkeys_enabled,
+                                &auto_hide_revealed,
+                                &mut bar_visible,
+                                &mut canvas_w_pt,
+                                &mut canvas_h_pt,
+                                &mut last_overlay_bounds,
+                                st,
+                                &mut dirty,
+                                &mut close_studio_now,
+                                &mut quit_from_studio,
+                            );
                         }
                     }
                     AppWindowEvent::LeftUp { x_pt, y_pt } => {
-                        if st.dragging_slider.take().is_some() {
-                            st.pressed_id = None;
+                        let (act_opt, st_dirty) =
+                            st.state
+                                .handle_left_up(x_pt, y_pt, &mut cfg, &st.last_layout);
+                        if st_dirty {
                             st.dirty = true;
-                        } else {
-                            let pressed = st.pressed_id.take();
-                            if let Some(hit) = st.last_layout.hit_test(x_pt, y_pt).cloned()
-                                && pressed.as_deref() == Some(hit.id.as_str())
-                            {
-                                let act = apply_studio_interaction(
-                                    &hit.id,
-                                    None,
-                                    &mut cfg,
-                                    &mut st.active_tab,
-                                );
-                                apply_studio_side_effects(
-                                    &act,
-                                    &cfg,
-                                    &window,
-                                    &mut renderer,
-                                    &shell_sync,
-                                    &shared_config,
-                                    &shared_order,
-                                    &shared_backdrop,
-                                    &backdrop_gen,
-                                    &mut uploaded_backdrop_gen,
-                                    &hotkeys_enabled,
-                                    &auto_hide_revealed,
-                                    &mut bar_visible,
-                                    &mut canvas_w_pt,
-                                    &mut canvas_h_pt,
-                                    &mut last_overlay_bounds,
-                                    st,
-                                    &mut dirty,
-                                    &mut close_studio_now,
-                                    &mut quit_from_studio,
-                                );
-                            }
+                        }
+                        if let Some(act) = act_opt {
+                            apply_studio_side_effects(
+                                &act,
+                                &cfg,
+                                &window,
+                                &mut renderer,
+                                &shell_sync,
+                                &shared_config,
+                                &shared_order,
+                                &shared_backdrop,
+                                &backdrop_gen,
+                                &mut uploaded_backdrop_gen,
+                                &hotkeys_enabled,
+                                &auto_hide_revealed,
+                                &mut bar_visible,
+                                &mut canvas_w_pt,
+                                &mut canvas_h_pt,
+                                &mut last_overlay_bounds,
+                                st,
+                                &mut dirty,
+                                &mut close_studio_now,
+                                &mut quit_from_studio,
+                            );
                         }
                     }
                 }
@@ -1238,12 +1180,12 @@ fn main() {
             }
             window.set_visible(true);
 
-            let drag_id = dragging.as_ref().filter(|d| d.moved).map(|d| d.entry_id.as_str());
+            let drag_id = bar_input.active_drag_entry_id();
             let tree = bar_view::build_taskbar_tree(
                 &cfg,
                 &entries,
                 &telemetry,
-                hovered_id.as_deref(),
+                bar_input.hovered_id.as_deref(),
                 drag_id,
                 visible_for_draw,
                 canvas_w_pt,
@@ -1296,6 +1238,58 @@ fn main() {
     // Invariant #4: unhook keyboard hook strictly on process exit, then restore native taskbar.
     hotkeys::stop_win_number_hook();
     shell::restore_native_taskbar_now();
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_bar_commands(
+    cmds: &[TaskbarCommand],
+    cfg: &ReplacementTaskbarConfig,
+    entries: &[TaskbarEntry],
+    shared_order: &Arc<Mutex<Vec<String>>>,
+    shared_entries: &Arc<Mutex<Vec<TaskbarEntry>>>,
+    hold_open_count: &Arc<AtomicUsize>,
+    studio: &mut Option<StudioHost>,
+    dirty: &mut bool,
+) {
+    for cmd in cmds {
+        match cmd {
+            TaskbarCommand::HoldOpenInc => {
+                hold_open_count.fetch_add(1, Ordering::AcqRel);
+            }
+            TaskbarCommand::HoldOpenDec => {
+                hold_open_count.fetch_sub(1, Ordering::AcqRel);
+            }
+            TaskbarCommand::MarkDirty => {
+                *dirty = true;
+            }
+            TaskbarCommand::SyncSharedEntries => {
+                if let Ok(mut guard) = shared_entries.lock() {
+                    *guard = entries.to_vec();
+                }
+            }
+            TaskbarCommand::SaveCustomOrder => {
+                if let Ok(order) = shared_order.lock() {
+                    save_custom_order(&order);
+                }
+            }
+            TaskbarCommand::ActivateEntry(action) => {
+                execute_resolved_action(action.clone());
+            }
+            TaskbarCommand::OpenStartMenu => actions::open_start_menu(),
+            TaskbarCommand::OpenSearch => actions::open_search(),
+            TaskbarCommand::OpenTaskView => actions::open_task_view(),
+            TaskbarCommand::OpenQuickSettings => actions::open_quick_settings(),
+            TaskbarCommand::OpenNotifications => actions::open_notifications(),
+            TaskbarCommand::OpenOrFocusStudio => {
+                if let Some(st) = studio.as_ref() {
+                    st.window.focus();
+                } else {
+                    *studio = StudioHost::open(cfg, shell::primary_monitor_geometry());
+                }
+            }
+            TaskbarCommand::ShowDesktop => actions::show_desktop(),
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1371,7 +1365,7 @@ fn apply_studio_side_effects(
     quit_from_studio: &mut bool,
 ) {
     if let Some(ref msg) = act.status_message {
-        studio.status_line = msg.clone();
+        studio.state.status_line = msg.clone();
     }
     if act.restore_and_quit {
         *quit_from_studio = true;
