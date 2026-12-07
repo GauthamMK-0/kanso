@@ -1,21 +1,43 @@
+[workspace]
+resolver = "3"
+
 [package]
 name = "lappy-taskbar-app"
-version.workspace = true
-edition.workspace = true
-license.workspace = true
-description = "Seelen-UI-inspired Windows 11 replacement taskbar powered by Rune GPU UI and in-memory Win32 shell APIs"
+version = "0.3.0"
+edition = "2024"
+license = "MIT"
+description = "Archived Rune + wgpu DX12 Windows 11 replacement taskbar and Studio prototype (standalone legacy package)"
 
 [[bin]]
 name = "lappy-taskbar"
 path = "src/main.rs"
 
 [dependencies]
-lappy-core.workspace = true
-lappy-win32.workspace = true
-lappy-taskbar.workspace = true
-rune.workspace = true
-rune-fx.workspace = true
-wgpu.workspace = true
+lappy-core = { package = "kanso-core", path = "../../crates/kanso-core" }
+lappy-win32 = { package = "kanso-win32", path = "../../crates/kanso-win32" }
+lappy-taskbar = { package = "kanso-taskbar", path = "../../crates/kanso-taskbar" }
+rune = { git = "https://github.com/anomalyco/rune", rev = "3d037b49e459cd45d9438a46d50be3b20d53542a" }
+rune-fx = { git = "https://github.com/anomalyco/rune", rev = "3d037b49e459cd45d9438a46d50be3b20d53542a" }
+wgpu = { version = "30", default-features = false, features = ["dx12"] }
 
-[lints]
-workspace = true
+# Rune requires downstream packages to apply its vendor patches.
+[patch.crates-io]
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "3d037b49e459cd45d9438a46d50be3b20d53542a" }
+winit = { git = "https://github.com/anomalyco/rune", rev = "3d037b49e459cd45d9438a46d50be3b20d53542a" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "3d037b49e459cd45d9438a46d50be3b20d53542a" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "3d037b49e459cd45d9438a46d50be3b20d53542a" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "3d037b49e459cd45d9438a46d50be3b20d53542a" }
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.release]
+codegen-units = 16
+incremental = true
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
