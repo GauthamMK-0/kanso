@@ -23,17 +23,18 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CW_USEDEFAULT, CreateIconIndirect, CreatePopupMenu, CreateWindowExW,
     DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetClientRect,
     GetCursorPos, GetWindowLongPtrW, GWL_EXSTYLE, GWLP_USERDATA, HICON, HMENU, HTCLIENT,
-    HTTRANSPARENT, ICONINFO, IDC_ARROW, LoadCursorW, MF_CHECKED, MF_POPUP, MF_SEPARATOR,
-    MF_STRING, MF_UNCHECKED, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE,
-    PeekMessageW, PostMessageW, PostQuitMessage, QS_ALLINPUT, RegisterClassExW,
-    RegisterWindowMessageW, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER,
-    SetForegroundWindow, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TrackPopupMenuEx, TranslateMessage,
-    WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CLOSE,
-    WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_NCHITTEST, WM_QUIT, WM_RBUTTONUP, WM_SIZE, WM_USER, WNDCLASSEXW,
-    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT, WS_OVERLAPPEDWINDOW, WS_POPUP,
+    HTTRANSPARENT, ICON_BIG, ICON_SMALL, ICONINFO, IDC_ARROW, IsIconic, LoadCursorW, MF_CHECKED,
+    MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, MWMO_INPUTAVAILABLE,
+    MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW, PostMessageW, PostQuitMessage,
+    QS_ALLINPUT, RegisterClassExW, RegisterWindowMessageW, SW_HIDE, SW_RESTORE, SW_SHOW,
+    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetForegroundWindow,
+    SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow, TPM_BOTTOMALIGN,
+    TPM_LEFTALIGN, TPM_RETURNCMD, TrackPopupMenuEx, TranslateMessage, WDA_EXCLUDEFROMCAPTURE,
+    WDA_NONE, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE,
+    WM_DPICHANGED, WM_ENDSESSION, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST,
+    WM_QUIT, WM_RBUTTONUP, WM_SETICON, WM_SIZE, WM_USER, WNDCLASSEXW, WS_EX_NOACTIVATE,
+    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+    WS_OVERLAPPEDWINDOW, WS_POPUP,
 };
 use windows::core::{PCWSTR, Result as WinResult};
 
@@ -123,6 +124,7 @@ struct WindowShared {
     taskbar_created_msg: u32,
     interactive_rects: Vec<Rect>,
     tracking_leave: bool,
+    releasing_capture: bool,
     events: Vec<OverlayEvent>,
 }
 
@@ -193,6 +195,7 @@ impl OverlayWindow {
                 taskbar_created_msg,
                 interactive_rects: Vec::new(),
                 tracking_leave: false,
+                releasing_capture: false,
                 events: Vec::new(),
             }));
             let shared_ptr: *const RefCell<WindowShared> = &*shared;
@@ -416,9 +419,13 @@ impl OverlayWindow {
 
     /// Blocks efficiently via `MsgWaitForMultipleObjectsEx` until a Win32 message arrives
     /// (or `timeout_ms` elapses when `Some`), then drains all queued [`OverlayEvent`]s.
+    ///
+    /// Returns immediately if `PeekMessageW` dispatched any Win32 messages (including messages
+    /// belonging to sibling windows on this thread such as Kanso Studio's [`AppWindow`]),
+    /// preventing Studio input starvation when `OverlayWindow` itself has no pending events.
     pub fn wait_for_events(&self, timeout_ms: Option<u32>) -> Vec<OverlayEvent> {
-        let initial = self.poll_events();
-        if !initial.is_empty() {
+        let (initial, dispatched) = self.poll_events_with_dispatched();
+        if !initial.is_empty() || dispatched {
             return initial;
         }
         // SAFETY: Sleeping the UI thread in the OS kernel until any message arrives (0% idle CPU).
@@ -435,10 +442,16 @@ impl OverlayWindow {
 
     /// Drains all pending Win32 messages without blocking and returns high-level [`OverlayEvent`]s.
     pub fn poll_events(&self) -> Vec<OverlayEvent> {
+        self.poll_events_with_dispatched().0
+    }
+
+    fn poll_events_with_dispatched(&self) -> (Vec<OverlayEvent>, bool) {
+        let mut dispatched = false;
         // SAFETY: Standard Win32 non-blocking message pump on the UI thread.
         unsafe {
             let mut msg: MSG = std::mem::zeroed();
             while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                dispatched = true;
                 if msg.message == WM_QUIT {
                     self.shared.borrow_mut().events.push(OverlayEvent::Quit);
                     break;
@@ -447,7 +460,10 @@ impl OverlayWindow {
                 DispatchMessageW(&msg);
             }
         }
-        std::mem::take(&mut self.shared.borrow_mut().events)
+        (
+            std::mem::take(&mut self.shared.borrow_mut().events),
+            dispatched,
+        )
     }
 
     /// Displays a native Win32 popup context menu at `(screen_x, screen_y)` and returns the picked item ID.
@@ -474,7 +490,7 @@ impl OverlayWindow {
     fn install_tray_icon(&mut self) {
         // SAFETY: Creating a small 16×16 cyan/white Kanso grid tray icon via `Shell_NotifyIconW`.
         unsafe {
-            let Some(hicon) = create_kanso_tray_hicon() else {
+            let Some(hicon) = create_kanso_hicon(16) else {
                 return;
             };
             let mut nid = NOTIFYICONDATAW {
@@ -555,15 +571,19 @@ unsafe fn populate_menu(hmenu: HMENU, items: &[MenuItem]) {
     }
 }
 
-unsafe fn create_kanso_tray_hicon() -> Option<HICON> {
-    // SAFETY: Creates a 16×16 BGRA color bitmap + monochrome mask and converts to an `HICON`.
+unsafe fn create_kanso_hicon(size: i32) -> Option<HICON> {
+    // SAFETY: Creates a `size × size` BGRA color bitmap + monochrome mask and converts to an `HICON`.
     unsafe {
-        let mut bgra = Vec::with_capacity(16 * 16 * 4);
-        for y in 0..16 {
-            for x in 0..16 {
-                let in_box = (2..=13).contains(&x) && (2..=13).contains(&y);
-                let in_grid = ((4..=7).contains(&x) || (9..=12).contains(&x))
-                    && ((4..=7).contains(&y) || (9..=12).contains(&y));
+        let s = size.max(16);
+        let sf = s as f32;
+        let mut bgra = Vec::with_capacity((s * s * 4) as usize);
+        for y in 0..s {
+            let ny = (y as f32 + 0.5) / sf;
+            for x in 0..s {
+                let nx = (x as f32 + 0.5) / sf;
+                let in_box = (0.10..=0.90).contains(&nx) && (0.10..=0.90).contains(&ny);
+                let in_grid = ((0.25..=0.47).contains(&nx) || (0.53..=0.75).contains(&nx))
+                    && ((0.25..=0.47).contains(&ny) || (0.53..=0.75).contains(&ny));
                 if in_grid {
                     bgra.extend_from_slice(&[255, 250, 245, 255]);
                 } else if in_box {
@@ -573,12 +593,13 @@ unsafe fn create_kanso_tray_hicon() -> Option<HICON> {
                 }
             }
         }
-        let color_bm = CreateBitmap(16, 16, 1, 32, Some(bgra.as_ptr().cast()));
+        let color_bm = CreateBitmap(s, s, 1, 32, Some(bgra.as_ptr().cast()));
         if color_bm.is_invalid() {
             return None;
         }
-        let mask_bits = [0u8; 32];
-        let mask_bm = CreateBitmap(16, 16, 1, 1, Some(mask_bits.as_ptr().cast()));
+        let stride_bytes = ((s + 15) / 16) * 2;
+        let mask_bits = vec![0u8; (stride_bytes * s) as usize];
+        let mask_bm = CreateBitmap(s, s, 1, 1, Some(mask_bits.as_ptr().cast()));
         if mask_bm.is_invalid() {
             let _ = DeleteObject(color_bm.into());
             return None;
@@ -684,14 +705,25 @@ unsafe extern "system" fn wnd_proc(
             }
             WM_LBUTTONUP => {
                 let (cx, cy) = lparam_xy(lparam);
+                // Suppress the synchronous `WM_CAPTURECHANGED` triggered by our own `ReleaseCapture()`
+                // so normal clicks never inject a spurious `CaptureLost` ahead of `LeftUp`.
+                shared.borrow_mut().releasing_capture = true;
                 let _ = ReleaseCapture();
                 let mut st = shared.borrow_mut();
+                st.releasing_capture = false;
                 let x_pt = cx as f32 / st.scale;
                 let y_pt = cy as f32 / st.scale;
                 st.events.push(OverlayEvent::LeftUp { x_pt, y_pt });
                 LRESULT(0)
             }
-            WM_CAPTURECHANGED | WM_CANCELMODE => {
+            WM_CAPTURECHANGED => {
+                let mut st = shared.borrow_mut();
+                if !st.releasing_capture {
+                    st.events.push(OverlayEvent::CaptureLost);
+                }
+                LRESULT(0)
+            }
+            WM_CANCELMODE => {
                 shared.borrow_mut().events.push(OverlayEvent::CaptureLost);
                 LRESULT(0)
             }
@@ -763,6 +795,7 @@ pub enum AppWindowEvent {
 struct AppWindowShared {
     scale: f32,
     tracking_leave: bool,
+    releasing_capture: bool,
     events: Vec<AppWindowEvent>,
 }
 
@@ -773,6 +806,8 @@ struct AppWindowShared {
 pub struct AppWindow {
     hwnd: HWND,
     shared: Box<RefCell<AppWindowShared>>,
+    icon_big: Option<HICON>,
+    icon_small: Option<HICON>,
 }
 
 impl AppWindow {
@@ -821,12 +856,37 @@ impl AppWindow {
             let shared = Box::new(RefCell::new(AppWindowShared {
                 scale,
                 tracking_leave: false,
+                releasing_capture: false,
                 events: Vec::new(),
             }));
             let shared_ptr: *const RefCell<AppWindowShared> = &*shared;
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, shared_ptr as isize);
 
-            let win = Self { hwnd, shared };
+            let icon_big = create_kanso_hicon(64);
+            let icon_small = create_kanso_hicon(16);
+            if let Some(h) = icon_big {
+                let _ = SendMessageW(
+                    hwnd,
+                    WM_SETICON,
+                    Some(WPARAM(ICON_BIG as usize)),
+                    Some(LPARAM(h.0 as isize)),
+                );
+            }
+            if let Some(h) = icon_small {
+                let _ = SendMessageW(
+                    hwnd,
+                    WM_SETICON,
+                    Some(WPARAM(ICON_SMALL as usize)),
+                    Some(LPARAM(h.0 as isize)),
+                );
+            }
+
+            let win = Self {
+                hwnd,
+                shared,
+                icon_big,
+                icon_small,
+            };
             win.set_dark_titlebar(dark_titlebar);
             let _ = ShowWindow(hwnd, SW_SHOW);
             let _ = SetForegroundWindow(hwnd);
@@ -839,11 +899,31 @@ impl AppWindow {
         self.hwnd
     }
 
-    /// Brings the Studio window to the foreground.
+    #[must_use]
+    pub fn hwnd_raw(&self) -> isize {
+        self.hwnd.0 as isize
+    }
+
+    #[must_use]
+    pub fn has_events(&self) -> bool {
+        !self.shared.borrow().events.is_empty()
+    }
+
+    #[must_use]
+    pub fn scale(&self) -> f32 {
+        self.shared.borrow().scale
+    }
+
+    /// Brings the Studio window to the foreground, restoring it if minimized.
     pub fn focus(&self) {
-        // SAFETY: Showing and focusing our own Studio HWND.
+        // SAFETY: Restoring if minimized, showing, and focusing our own Studio HWND.
         unsafe {
-            let _ = ShowWindow(self.hwnd, SW_SHOW);
+            let cmd = if IsIconic(self.hwnd).as_bool() {
+                SW_RESTORE
+            } else {
+                SW_SHOW
+            };
+            let _ = ShowWindow(self.hwnd, cmd);
             let _ = SetForegroundWindow(self.hwnd);
         }
     }
@@ -884,10 +964,17 @@ impl AppWindow {
 
 impl Drop for AppWindow {
     fn drop(&mut self) {
-        // SAFETY: Clearing userdata pointer and destroying Studio HWND without posting `WM_QUIT`.
+        // SAFETY: Clearing userdata pointer, destroying Studio HWND without posting `WM_QUIT`,
+        // and releasing owned custom HICONs.
         unsafe {
             SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
             let _ = DestroyWindow(self.hwnd);
+            if let Some(h) = self.icon_big.take() {
+                let _ = DestroyIcon(h);
+            }
+            if let Some(h) = self.icon_small.take() {
+                let _ = DestroyIcon(h);
+            }
         }
     }
 }
@@ -949,14 +1036,25 @@ unsafe extern "system" fn app_wnd_proc(
             }
             WM_LBUTTONUP => {
                 let (cx, cy) = lparam_xy(lparam);
+                // Suppress the synchronous `WM_CAPTURECHANGED` triggered by our own `ReleaseCapture()`
+                // so normal Studio clicks never wipe `pressed_id` before `LeftUp` arrives.
+                shared.borrow_mut().releasing_capture = true;
                 let _ = ReleaseCapture();
                 let mut st = shared.borrow_mut();
+                st.releasing_capture = false;
                 let x_pt = cx as f32 / st.scale;
                 let y_pt = cy as f32 / st.scale;
                 st.events.push(AppWindowEvent::LeftUp { x_pt, y_pt });
                 LRESULT(0)
             }
-            WM_CAPTURECHANGED | WM_CANCELMODE => {
+            WM_CAPTURECHANGED => {
+                let mut st = shared.borrow_mut();
+                if !st.releasing_capture {
+                    st.events.push(AppWindowEvent::CaptureLost);
+                }
+                LRESULT(0)
+            }
+            WM_CANCELMODE => {
                 shared.borrow_mut().events.push(AppWindowEvent::CaptureLost);
                 LRESULT(0)
             }
@@ -1000,6 +1098,216 @@ unsafe extern "system" fn app_wnd_proc(
                 LRESULT(0)
             }
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+    use std::time::Instant;
+    use windows::Win32::UI::WindowsAndMessaging::{SW_MINIMIZE, WM_GETICON};
+
+    static WIN32_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[inline]
+    fn make_lparam(x_px: i32, y_px: i32) -> LPARAM {
+        LPARAM((((y_px as u16) as isize) << 16) | ((x_px as u16) as isize))
+    }
+
+    #[test]
+    fn app_window_click_emits_left_down_and_left_up_without_spurious_capture_lost() {
+        let _guard = WIN32_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let app = AppWindow::new("Kanso Studio Test", 700.0, 500.0, 1.0, true)
+            .expect("create AppWindow");
+        let _ = app.take_events();
+
+        // SAFETY: Sending synthetic pointer click messages to our own test HWND.
+        unsafe {
+            let lp = make_lparam(120, 80);
+            let _ = SendMessageW(app.hwnd(), WM_LBUTTONDOWN, Some(WPARAM(1)), Some(lp));
+            let _ = SendMessageW(app.hwnd(), WM_LBUTTONUP, Some(WPARAM(0)), Some(lp));
+        }
+
+        let events = app.take_events();
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, AppWindowEvent::CaptureLost)),
+            "normal click must never emit CaptureLost, got {events:?}"
+        );
+        assert!(
+            matches!(
+                events.as_slice(),
+                [
+                    AppWindowEvent::LeftDown { .. },
+                    AppWindowEvent::LeftUp { .. }
+                ]
+            ),
+            "expected [LeftDown, LeftUp], got {events:?}"
+        );
+    }
+
+    #[test]
+    fn overlay_window_click_emits_left_down_and_left_up_without_spurious_capture_lost() {
+        let _guard = WIN32_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let overlay = OverlayWindow::new("Kanso Overlay Test", 0, 0, 400, 80, 1.0, true)
+            .expect("create OverlayWindow");
+        let _ = overlay.poll_events();
+
+        // SAFETY: Sending synthetic pointer click messages to our own test overlay HWND.
+        unsafe {
+            let lp = make_lparam(48, 32);
+            let _ = SendMessageW(overlay.hwnd(), WM_LBUTTONDOWN, Some(WPARAM(1)), Some(lp));
+            let _ = SendMessageW(overlay.hwnd(), WM_LBUTTONUP, Some(WPARAM(0)), Some(lp));
+        }
+
+        let events = overlay.poll_events();
+        assert!(
+            !events.iter().any(|e| matches!(e, OverlayEvent::CaptureLost)),
+            "normal overlay click must never emit CaptureLost, got {events:?}"
+        );
+        assert!(
+            matches!(
+                events.as_slice(),
+                [OverlayEvent::LeftDown { .. }, OverlayEvent::LeftUp { .. }]
+            ),
+            "expected [LeftDown, LeftUp], got {events:?}"
+        );
+    }
+
+    #[test]
+    fn external_capture_changed_and_cancel_mode_still_emit_capture_lost() {
+        let _guard = WIN32_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let app = AppWindow::new("Kanso Capture Test", 700.0, 500.0, 1.0, true)
+            .expect("create AppWindow");
+        let overlay = OverlayWindow::new("Kanso Overlay Capture Test", 0, 0, 300, 60, 1.0, true)
+            .expect("create OverlayWindow");
+        let _ = app.take_events();
+        let _ = overlay.poll_events();
+
+        // SAFETY: Testing genuine external capture loss (`WM_CAPTURECHANGED` / `WM_CANCELMODE`)
+        // and confirming re-entrant `WM_CAPTURECHANGED` during `releasing_capture` is suppressed.
+        unsafe {
+            let _ = SendMessageW(app.hwnd(), WM_CAPTURECHANGED, Some(WPARAM(0)), Some(LPARAM(0)));
+            let _ = SendMessageW(app.hwnd(), WM_CANCELMODE, Some(WPARAM(0)), Some(LPARAM(0)));
+
+            app.shared.borrow_mut().releasing_capture = true;
+            let _ = SendMessageW(app.hwnd(), WM_CAPTURECHANGED, Some(WPARAM(0)), Some(LPARAM(0)));
+            app.shared.borrow_mut().releasing_capture = false;
+
+            let _ = SendMessageW(overlay.hwnd(), WM_CAPTURECHANGED, Some(WPARAM(0)), Some(LPARAM(0)));
+            let _ = SendMessageW(overlay.hwnd(), WM_CANCELMODE, Some(WPARAM(0)), Some(LPARAM(0)));
+
+            overlay.shared.borrow_mut().releasing_capture = true;
+            let _ = SendMessageW(overlay.hwnd(), WM_CAPTURECHANGED, Some(WPARAM(0)), Some(LPARAM(0)));
+            overlay.shared.borrow_mut().releasing_capture = false;
+        }
+
+        let app_events = app.take_events();
+        assert_eq!(
+            app_events
+                .iter()
+                .filter(|e| matches!(e, AppWindowEvent::CaptureLost))
+                .count(),
+            2,
+            "expected exactly 2 external CaptureLost events on AppWindow, got {app_events:?}"
+        );
+
+        let ov_events = overlay.poll_events();
+        assert_eq!(
+            ov_events
+                .iter()
+                .filter(|e| matches!(e, OverlayEvent::CaptureLost))
+                .count(),
+            2,
+            "expected exactly 2 external CaptureLost events on OverlayWindow, got {ov_events:?}"
+        );
+    }
+
+    #[test]
+    fn wait_for_events_does_not_starve_app_window_events() {
+        let _guard = WIN32_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let overlay = OverlayWindow::new("Kanso Wait Test", 0, 0, 300, 60, 1.0, true)
+            .expect("create OverlayWindow");
+        let app = AppWindow::new("Kanso Studio Wait Test", 700.0, 500.0, 1.0, true)
+            .expect("create AppWindow");
+        let _ = overlay.poll_events();
+        let _ = app.take_events();
+
+        // SAFETY: Queueing messages directly to the sibling `AppWindow` while `OverlayWindow`
+        // receives none, verifying `wait_for_events` wakes immediately instead of timing out.
+        unsafe {
+            let lp = make_lparam(60, 60);
+            let _ = PostMessageW(Some(app.hwnd()), WM_LBUTTONDOWN, WPARAM(1), lp);
+            let _ = PostMessageW(Some(app.hwnd()), WM_LBUTTONUP, WPARAM(0), lp);
+            let _ = PostMessageW(Some(app.hwnd()), WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+
+        let started = Instant::now();
+        let ov_events = overlay.wait_for_events(Some(500));
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed.as_millis() < 200,
+            "wait_for_events blocked for {elapsed:?} despite sibling AppWindow messages"
+        );
+        assert!(ov_events.is_empty(), "expected no overlay events, got {ov_events:?}");
+        assert!(app.has_events(), "expected AppWindow to have queued events");
+
+        let app_events = app.take_events();
+        assert!(
+            matches!(
+                app_events.as_slice(),
+                [
+                    AppWindowEvent::LeftDown { .. },
+                    AppWindowEvent::LeftUp { .. },
+                    AppWindowEvent::CloseRequested
+                ]
+            ),
+            "expected [LeftDown, LeftUp, CloseRequested], got {app_events:?}"
+        );
+    }
+
+    #[test]
+    fn app_window_focus_restores_minimized_window() {
+        let _guard = WIN32_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let app = AppWindow::new("Kanso Restore Test", 700.0, 500.0, 1.0, true)
+            .expect("create AppWindow");
+        // SAFETY: Minimizing our own test window and verifying `AppWindow::focus` restores it.
+        unsafe {
+            let _ = ShowWindow(app.hwnd(), SW_MINIMIZE);
+            assert!(IsIconic(app.hwnd()).as_bool());
+        }
+        app.focus();
+        // SAFETY: Checking `IsIconic` after restore.
+        unsafe {
+            assert!(!IsIconic(app.hwnd()).as_bool());
+        }
+    }
+
+    #[test]
+    fn app_window_installs_custom_kanso_icons() {
+        let _guard = WIN32_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let app = AppWindow::new("Kanso Icon Test", 700.0, 500.0, 1.0, true)
+            .expect("create AppWindow");
+        // SAFETY: Querying `WM_GETICON` on our own `AppWindow`.
+        unsafe {
+            let big = SendMessageW(
+                app.hwnd(),
+                WM_GETICON,
+                Some(WPARAM(ICON_BIG as usize)),
+                Some(LPARAM(0)),
+            );
+            let small = SendMessageW(
+                app.hwnd(),
+                WM_GETICON,
+                Some(WPARAM(ICON_SMALL as usize)),
+                Some(LPARAM(0)),
+            );
+            assert_ne!(big.0, 0, "expected non-null ICON_BIG on AppWindow");
+            assert_ne!(small.0, 0, "expected non-null ICON_SMALL on AppWindow");
         }
     }
 }
