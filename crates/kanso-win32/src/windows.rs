@@ -114,6 +114,9 @@ pub fn extract_exe_stem_from_lnk_bytes(bytes: &[u8]) -> Option<String> {
 
     // 2. Scan UTF-16LE sequences (both 2-byte alignments)
     for offset in [0usize, 1usize] {
+        if offset >= bytes.len() {
+            continue;
+        }
         let mut units: Vec<u16> = Vec::new();
         for chunk in bytes[offset..].chunks_exact(2) {
             let u = u16::from_le_bytes([chunk[0], chunk[1]]);
