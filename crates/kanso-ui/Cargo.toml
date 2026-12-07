@@ -1,0 +1,17 @@
+[package]
+name = "kanso-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Lightweight native Windows D3D11 + Direct2D + DirectWrite + DirectComposition + Taffy overlay UI engine for Kanso"
+
+[dependencies]
+kanso-core.workspace = true
+taffy.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows.workspace = true
+windows-numerics.workspace = true
+
+[lints]
+workspace = true
