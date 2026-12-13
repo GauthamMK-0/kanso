@@ -173,8 +173,9 @@ impl NotchConfig {
 }
 
 /// Returns `true` when the physical cursor `(cx, cy)` is resting on the top-center screen bezel
-/// (`y <= monitor_top + 3 px`, horizontally within `±92 pt` of center) — high enough that
-/// normal Chrome tab switching and window controls never accidentally trigger the notch.
+/// (`y <= monitor_top + round(3 pt * scale)`, horizontally within `±92 pt` of center) — high
+/// enough that normal Chrome tab switching and window controls never accidentally trigger the notch
+/// while remaining consistent across 100%–250% HiDPI displays.
 #[must_use]
 pub fn cursor_in_notch_trigger_zone(
     cursor_px: Option<(i32, i32)>,
@@ -189,8 +190,9 @@ pub fn cursor_in_notch_trigger_zone(
     };
     let s = scale.max(1.0);
     let half_w_px = (92.0 * width_scale.clamp(0.85, 1.25) * s).round() as i32;
+    let trigger_h_px = (3.0 * s).round().clamp(3.0, 12.0) as i32;
     let center_x = monitor_left_px + monitor_width_px / 2;
-    let in_top_bezel = cy >= monitor_top_px && cy <= monitor_top_px + 3;
+    let in_top_bezel = cy >= monitor_top_px && cy <= monitor_top_px + trigger_h_px;
     let in_center_band = cx >= center_x - half_w_px && cx <= center_x + half_w_px;
     in_top_bezel && in_center_band
 }
@@ -227,6 +229,8 @@ pub fn cursor_in_expanded_notch(
 pub struct NotchController {
     mode: NotchMode,
     pinned_expanded: bool,
+    dismiss_requested: bool,
+    dismissed_while_hovered: bool,
     hover_since_ms: Option<u64>,
     leave_since_ms: Option<u64>,
 }
@@ -246,6 +250,8 @@ impl NotchController {
         Self {
             mode: NotchMode::MinimalIndicator,
             pinned_expanded: false,
+            dismiss_requested: false,
+            dismissed_while_hovered: false,
             hover_since_ms: None,
             leave_since_ms: None,
         }
@@ -261,16 +267,31 @@ impl NotchController {
         self.pinned_expanded
     }
 
-    /// Toggles click-pinned expansion (or `Win + A` summon/dismiss).
+    /// Toggles expansion (click on notch surface or `Win + A` summon/dismiss).
+    ///
+    /// If the notch is currently expanded (whether pinned OR hover-expanded), dismisses it
+    /// immediately and suppresses hover re-expansion until the pointer leaves the notch zone.
+    /// Otherwise pins it open immediately.
     pub fn toggle_pinned(&mut self) {
-        self.pinned_expanded = !self.pinned_expanded;
+        if self.mode == NotchMode::Expanded || self.pinned_expanded {
+            self.pinned_expanded = false;
+            self.dismiss_requested = true;
+            self.dismissed_while_hovered = true;
+        } else {
+            self.pinned_expanded = true;
+            self.dismiss_requested = false;
+            self.dismissed_while_hovered = false;
+        }
         self.hover_since_ms = None;
         self.leave_since_ms = None;
     }
 
-    /// Collapses any pinned expansion (e.g., when disabling notch or switching taskbar to Top).
+    /// Collapses any active or pinned expansion immediately and suppresses hover re-expansion
+    /// until the pointer leaves the notch zone.
     pub fn collapse(&mut self) {
         self.pinned_expanded = false;
+        self.dismiss_requested = true;
+        self.dismissed_while_hovered = true;
         self.hover_since_ms = None;
         self.leave_since_ms = None;
     }
@@ -291,9 +312,15 @@ impl NotchController {
     ) -> bool {
         let prev = self.mode;
 
+        if !hovered {
+            self.dismissed_while_hovered = false;
+        }
+
         if !cfg.enabled || top_edge_occupied {
             self.mode = NotchMode::Hidden;
             self.pinned_expanded = false;
+            self.dismiss_requested = false;
+            self.dismissed_while_hovered = false;
             self.hover_since_ms = None;
             self.leave_since_ms = None;
             return self.mode != prev;
@@ -301,6 +328,7 @@ impl NotchController {
 
         if self.pinned_expanded {
             self.mode = NotchMode::Expanded;
+            self.dismiss_requested = false;
             self.hover_since_ms = None;
             self.leave_since_ms = None;
             return self.mode != prev;
@@ -308,6 +336,7 @@ impl NotchController {
 
         if cfg.auto_hide_fullscreen && fullscreen_active {
             self.mode = NotchMode::Hidden;
+            self.dismiss_requested = false;
             self.hover_since_ms = None;
             self.leave_since_ms = None;
             return self.mode != prev;
@@ -321,16 +350,29 @@ impl NotchController {
             NotchMode::CompactIdle
         };
 
+        if self.dismiss_requested {
+            self.dismiss_requested = false;
+            self.dismissed_while_hovered = hovered;
+            self.mode = resting_mode;
+            self.hover_since_ms = None;
+            self.leave_since_ms = None;
+            return self.mode != prev;
+        }
+
         if cfg.expand_on_hover {
             if hovered {
                 self.leave_since_ms = None;
-                let since = *self.hover_since_ms.get_or_insert(now_ms);
-                if self.mode == NotchMode::Expanded
-                    || now_ms.saturating_sub(since) >= Self::HOVER_EXPAND_DELAY_MS
-                {
-                    self.mode = NotchMode::Expanded;
-                } else {
+                if self.dismissed_while_hovered {
                     self.mode = resting_mode;
+                } else {
+                    let since = *self.hover_since_ms.get_or_insert(now_ms);
+                    if self.mode == NotchMode::Expanded
+                        || now_ms.saturating_sub(since) >= Self::HOVER_EXPAND_DELAY_MS
+                    {
+                        self.mode = NotchMode::Expanded;
+                    } else {
+                        self.mode = resting_mode;
+                    }
                 }
             } else {
                 self.hover_since_ms = None;
@@ -386,11 +428,66 @@ mod tests {
     }
 
     #[test]
-    fn trigger_zone_ignores_chrome_tab_strip_and_side_edges() {
-        assert!(cursor_in_notch_trigger_zone(Some((960, 1)), 0, 0, 1920, 1.0, 1.0));
+    fn trigger_zone_scales_with_dpi_and_ignores_chrome_tab_strip_and_side_edges() {
+        // 100% DPI: trigger height = 3 px
+        assert!(cursor_in_notch_trigger_zone(Some((960, 3)), 0, 0, 1920, 1.0, 1.0));
+        assert!(!cursor_in_notch_trigger_zone(Some((960, 4)), 0, 0, 1920, 1.0, 1.0));
         assert!(!cursor_in_notch_trigger_zone(Some((960, 14)), 0, 0, 1920, 1.0, 1.0));
         assert!(!cursor_in_notch_trigger_zone(Some((250, 0)), 0, 0, 1920, 1.0, 1.0));
         assert!(!cursor_in_notch_trigger_zone(Some((1900, 0)), 0, 0, 1920, 1.0, 1.0));
+
+        // 200% HiDPI: 3 pt * 2.0 = 6 px trigger height (still well above Chrome's ~64 px tab strip)
+        assert!(cursor_in_notch_trigger_zone(Some((1920, 6)), 0, 0, 3840, 2.0, 1.0));
+        assert!(!cursor_in_notch_trigger_zone(Some((1920, 7)), 0, 0, 3840, 2.0, 1.0));
+
+        // 250% HiDPI: 3 pt * 2.5 = 8 px trigger height
+        assert!(cursor_in_notch_trigger_zone(Some((1920, 8)), 0, 0, 3840, 2.5, 1.0));
+        assert!(!cursor_in_notch_trigger_zone(Some((1920, 9)), 0, 0, 3840, 2.5, 1.0));
+    }
+
+    #[test]
+    fn toggle_pinned_and_collapse_dismiss_immediately_while_hovered_and_unhovered() {
+        let cfg = NotchConfig::default();
+        let mut ctrl = NotchController::new();
+
+        // 1. Hover-expand, then toggle_pinned() -> MUST dismiss immediately (not pin!),
+        //    and MUST stay dismissed while still hovered until pointer leaves.
+        assert!(!ctrl.step(&cfg, true, false, false, false, 0));
+        assert!(ctrl.step(&cfg, true, false, false, false, 150));
+        assert_eq!(ctrl.mode(), NotchMode::Expanded);
+        assert!(!ctrl.is_pinned_expanded());
+
+        ctrl.toggle_pinned();
+        assert!(ctrl.step(&cfg, true, false, false, false, 160));
+        assert_eq!(ctrl.mode(), NotchMode::MinimalIndicator);
+        // Still hovered even after 500 ms -> stays dismissed until pointer leaves
+        assert!(!ctrl.step(&cfg, true, false, false, false, 660));
+        assert_eq!(ctrl.mode(), NotchMode::MinimalIndicator);
+        // Pointer leaves -> clears suppression; next hover expands again cleanly
+        assert!(!ctrl.step(&cfg, false, false, false, false, 700));
+        assert!(!ctrl.step(&cfg, true, false, false, false, 720));
+        assert!(ctrl.step(&cfg, true, false, false, false, 850));
+        assert_eq!(ctrl.mode(), NotchMode::Expanded);
+
+        // 2. Collapse while hovered dismisses immediately and suppresses re-expand until leave.
+        ctrl.collapse();
+        assert!(ctrl.step(&cfg, true, false, false, false, 860));
+        assert_eq!(ctrl.mode(), NotchMode::MinimalIndicator);
+        assert!(!ctrl.step(&cfg, true, false, false, false, 1200));
+        assert_eq!(ctrl.mode(), NotchMode::MinimalIndicator);
+
+        // 3. Summon via Win+A while unhovered, then dismiss via Win+A while unhovered ->
+        //    MUST collapse immediately on the very next step (zero 260 ms stall).
+        assert!(!ctrl.step(&cfg, false, false, false, false, 1250));
+        ctrl.toggle_pinned();
+        assert!(ctrl.step(&cfg, false, false, false, false, 1260));
+        assert_eq!(ctrl.mode(), NotchMode::Expanded);
+        assert!(ctrl.is_pinned_expanded());
+
+        ctrl.toggle_pinned();
+        assert!(ctrl.step(&cfg, false, false, false, false, 1265));
+        assert_eq!(ctrl.mode(), NotchMode::MinimalIndicator);
+        assert!(!ctrl.is_pinned_expanded());
     }
 
     #[test]
