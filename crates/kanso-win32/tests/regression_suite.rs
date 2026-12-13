@@ -249,7 +249,7 @@ fn telemetry_hotkeys_icons_backdrop_and_metrics() {
     let extreme = compute_reserved_work_area([0, i32::MIN, 1920, i32::MAX], true, 64);
     assert_eq!(extreme[0], 0);
     assert_eq!(extreme[1], i32::MIN);
-    assert!(extreme[3] <= i32::MAX);
+    assert_eq!(extreme[3], i32::MAX - 64);
 
     // .lnk stem extraction
     assert_eq!(extract_exe_stem_from_lnk_bytes(b""), None);

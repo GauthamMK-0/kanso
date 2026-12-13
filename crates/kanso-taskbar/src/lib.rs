@@ -678,7 +678,8 @@ pub fn merge_taskbar_entries(
         }
     }
 
-    let mut group_order: Vec<String> = Vec::new();
+    let mut group_index: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::with_capacity(windows.len());
     let mut groups: Vec<(String, Vec<DesktopWindow>)> = Vec::new();
 
     for (wi, win) in windows.iter().enumerate() {
@@ -690,10 +691,11 @@ pub fn merge_taskbar_entries(
         } else {
             format!("hwnd:{}", win.hwnd)
         };
-        if let Some(pos) = group_order.iter().position(|k| k == &group_key) {
+        if let Some(&pos) = group_index.get(&group_key) {
             groups[pos].1.push(win.clone());
         } else {
-            group_order.push(group_key.clone());
+            let pos = groups.len();
+            group_index.insert(group_key.clone(), pos);
             groups.push((group_key, vec![win.clone()]));
         }
     }
@@ -751,31 +753,20 @@ pub fn merge_taskbar_entries(
 ///
 /// Entries present in `custom_order` appear first in that order; any newly opened
 /// or previously unseen entries keep their relative natural order afterward.
-pub fn apply_custom_order(entries: &mut Vec<TaskbarEntry>, custom_order: &[String]) {
+pub fn apply_custom_order(entries: &mut [TaskbarEntry], custom_order: &[String]) {
     if custom_order.is_empty() || entries.len() < 2 {
         return;
     }
 
-    let original = std::mem::take(entries);
-    let mut consumed = vec![false; original.len()];
-    entries.reserve(original.len());
-
-    for id in custom_order {
-        if let Some(pos) = original
-            .iter()
-            .enumerate()
-            .position(|(idx, e)| !consumed[idx] && &e.id == id)
-        {
-            consumed[pos] = true;
-            entries.push(original[pos].clone());
-        }
+    let mut rank: std::collections::HashMap<&str, usize> =
+        std::collections::HashMap::with_capacity(custom_order.len());
+    for (idx, id) in custom_order.iter().enumerate() {
+        rank.entry(id.as_str()).or_insert(idx);
     }
 
-    for (idx, item) in original.into_iter().enumerate() {
-        if !consumed[idx] {
-            entries.push(item);
-        }
-    }
+    // Stable sort in-place: ordered entries come first by rank; unseen entries keep natural order.
+    // Zero `TaskbarEntry` clones and O(C + E log E) instead of O(C * E).
+    entries.sort_by_key(|e| rank.get(e.id.as_str()).copied().unwrap_or(usize::MAX));
 }
 
 /// Moves an entry from `from_idx` to `to_idx` and snapshots the resulting full ID sequence into `custom_order`.
@@ -794,9 +785,16 @@ pub fn reorder_entry(
     let item = entries.remove(from_idx);
     entries.insert(to_idx, item);
 
-    let mut next_order: Vec<String> = entries.iter().map(|e| e.id.clone()).collect();
+    let mut seen: std::collections::HashSet<String> =
+        std::collections::HashSet::with_capacity(entries.len() + custom_order.len());
+    let mut next_order: Vec<String> = Vec::with_capacity(entries.len() + custom_order.len());
+    for e in entries.iter() {
+        if seen.insert(e.id.clone()) {
+            next_order.push(e.id.clone());
+        }
+    }
     for id in custom_order.iter() {
-        if !next_order.iter().any(|existing| existing == id) {
+        if seen.insert(id.clone()) {
             next_order.push(id.clone());
         }
     }

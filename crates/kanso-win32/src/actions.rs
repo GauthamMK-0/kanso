@@ -303,20 +303,23 @@ mod win_imp {
     }
 
     pub fn send_win_chord(key: Option<u16>) {
-        let mut inputs = Vec::with_capacity(4);
-        inputs.push(key_input(VK_LWIN, 0));
-        if let Some(vk) = key {
-            inputs.push(key_input(vk, 0));
-            inputs.push(key_input(vk, KEYEVENTF_KEYUP));
-        }
-        inputs.push(key_input(VK_LWIN, KEYEVENTF_KEYUP));
-        // SAFETY: Contiguous array of initialized `INPUT` structs.
+        let mut inputs = [
+            key_input(VK_LWIN, 0),
+            key_input(VK_LWIN, KEYEVENTF_KEYUP),
+            key_input(0, 0),
+            key_input(0, 0),
+        ];
+        let count = if let Some(vk) = key {
+            inputs[1] = key_input(vk, 0);
+            inputs[2] = key_input(vk, KEYEVENTF_KEYUP);
+            inputs[3] = key_input(VK_LWIN, KEYEVENTF_KEYUP);
+            4u32
+        } else {
+            2u32
+        };
+        // SAFETY: First `count` elements of stack-allocated `inputs` are initialized `INPUT` structs.
         unsafe {
-            SendInput(
-                inputs.len() as u32,
-                inputs.as_ptr(),
-                size_of::<INPUT>() as i32,
-            );
+            SendInput(count, inputs.as_ptr(), size_of::<INPUT>() as i32);
         }
     }
 }

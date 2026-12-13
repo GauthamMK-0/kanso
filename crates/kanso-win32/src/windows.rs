@@ -144,14 +144,17 @@ pub fn extract_exe_stem_from_lnk_bytes(bytes: &[u8]) -> Option<String> {
             if u >= 0x20 && u != 0x7F && u != 0xFFFE && u != 0xFFFF {
                 units.push(u);
             } else if !units.is_empty() {
-                let s = String::from_utf16_lossy(&units);
-                if let Some(stem) = take_exe_stem(&s) {
-                    candidates.push(stem);
+                // Shortest valid `*.exe` path is 5 characters (e.g. `a.exe`).
+                if units.len() >= 5 {
+                    let s = String::from_utf16_lossy(&units);
+                    if let Some(stem) = take_exe_stem(&s) {
+                        candidates.push(stem);
+                    }
                 }
                 units.clear();
             }
         }
-        if !units.is_empty() {
+        if units.len() >= 5 {
             let s = String::from_utf16_lossy(&units);
             if let Some(stem) = take_exe_stem(&s) {
                 candidates.push(stem);
@@ -288,7 +291,7 @@ pub fn discover_pinned_shortcuts() -> Vec<PinnedShortcut> {
         })
         .collect();
 
-    shortcuts.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    shortcuts.sort_by_cached_key(|a| a.name.to_lowercase());
     shortcuts
 }
 
