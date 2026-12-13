@@ -356,6 +356,8 @@ pub struct SearchReport {
     /// Number of candidate entries skipped from metadata-dependent filters (`size:`/`dm:`)
     /// because their metadata was marked [`FLAG_METADATA_STALE`].
     pub stale_metadata_encountered: usize,
+    /// `true` when the parallel worker pool reported a worker panic during execution.
+    pub pool_failed: bool,
 }
 
 /// Stateful search session retaining a persistent [`SearchPool`] and incremental prefix cache.
@@ -363,6 +365,7 @@ pub struct SearchSession {
     pool: SearchPool,
     last_query: String,
     last_mode: SearchMode,
+    last_index_id: u64,
     last_index_version: u64,
     last_matches: Vec<u32>,
     has_cache: bool,
@@ -381,6 +384,7 @@ impl SearchSession {
             pool: SearchPool::default(),
             last_query: String::new(),
             last_mode: SearchMode::Auto,
+            last_index_id: 0,
             last_index_version: 0,
             last_matches: Vec::new(),
             has_cache: false,
@@ -398,6 +402,8 @@ impl SearchSession {
     /// Clears the incremental prefix result cache.
     pub fn invalidate_cache(&mut self) {
         self.has_cache = false;
+        self.last_index_id = 0;
+        self.last_index_version = 0;
         self.last_query.clear();
         self.last_matches.clear();
     }
@@ -475,8 +481,12 @@ impl SearchSession {
         };
 
         // Check incremental prefix cache hit (e.g. `c` -> `co` -> `con` -> `conf`).
+        // Keyed by BOTH globally unique `index.id()` and `index.version()` so reusing a
+        // `SearchSession` across reloaded/reconciled/distinct `FileIndex` instances can never
+        // dereference stale slot indices from another index.
         let can_use_cache = self.has_cache
-            && self.last_index_version == index.version
+            && self.last_index_id == index.id()
+            && self.last_index_version == index.version()
             && self.last_mode == effective_mode
             && effective_mode == SearchMode::Substring
             && parsed.is_prefix_cacheable()
@@ -495,10 +505,21 @@ impl SearchSession {
             let mut next_matches = Vec::with_capacity(self.last_matches.len() / 2 + 16);
             let mut scored = Vec::with_capacity(self.last_matches.len() / 2 + 16);
             let sig_mask = query_substring_mask(primary_bytes);
+            let mut cancelled = false;
+            let mut scanned = 0usize;
 
-            for &slot in &self.last_matches {
+            for (iter_idx, &slot) in self.last_matches.iter().enumerate() {
+                if (iter_idx & 1023) == 0 {
+                    if let Some((gen_atom, expected)) = generation {
+                        if gen_atom.load(Ordering::Relaxed) != expected {
+                            cancelled = true;
+                            break;
+                        }
+                    }
+                }
+                scanned += 1;
                 let idx = slot as usize;
-                if (index.flags[idx] & FLAG_TOMBSTONE) != 0 {
+                if idx >= index.flags.len() || (index.flags[idx] & FLAG_TOMBSTONE) != 0 {
                     continue;
                 }
                 if (index.sig_masks[idx] & sig_mask) != sig_mask {
@@ -525,11 +546,23 @@ impl SearchSession {
                 }
             }
 
-            let scanned = self.last_matches.len();
-            self.last_query = parsed.terms_lower[0].clone();
-            self.last_matches = next_matches;
+            if !cancelled {
+                self.last_query = parsed.terms_lower[0].clone();
+                self.last_matches = next_matches;
+            }
 
-            return finalize_report(index, scored, scanned, scanned, true, false, 0, sort, limit, start);
+            return finalize_report(
+                index,
+                scored,
+                scanned,
+                scanned,
+                true,
+                cancelled,
+                0,
+                sort,
+                limit,
+                start,
+            );
         }
 
         // Build directory-first ancestor bitset if any `path:` filter is present.
@@ -551,7 +584,9 @@ impl SearchSession {
             stale_skipped: usize,
         }
 
-        let chunks = self.pool.execute_chunks(index.len(), 32_768, |start_idx, end_idx| {
+        let chunks = match self
+            .pool
+            .try_execute_chunks(index.len(), 32_768, |start_idx, end_idx| {
             let chunk_len = end_idx - start_idx;
             let mut candidates = Vec::with_capacity((chunk_len / 16).max(64));
 
@@ -703,7 +738,17 @@ impl SearchSession {
                 cancelled,
                 stale_skipped,
             }
-        });
+        }) {
+            Ok(chunks) => chunks,
+            Err(_) => {
+                self.invalidate_cache();
+                return SearchReport {
+                    elapsed_us: start.elapsed().as_micros() as u64,
+                    pool_failed: true,
+                    ..SearchReport::default()
+                };
+            }
+        };
 
         let mut total_sig_passed = 0usize;
         let mut total_stale_skipped = 0usize;
@@ -723,7 +768,8 @@ impl SearchSession {
             self.has_cache = true;
             self.last_query = parsed.terms_lower[0].clone();
             self.last_mode = effective_mode;
-            self.last_index_version = index.version;
+            self.last_index_id = index.id();
+            self.last_index_version = index.version();
             self.last_matches = merged.iter().map(|&(slot, _)| slot).collect();
         } else {
             self.invalidate_cache();
@@ -824,6 +870,7 @@ fn finalize_report(
         cancelled,
         elapsed_us: start.elapsed().as_micros() as u64,
         stale_metadata_encountered,
+        pool_failed: false,
     }
 }
 
@@ -965,5 +1012,76 @@ mod tests {
             Some((&generation, 1)),
         );
         assert!(r.cancelled);
+    }
+
+    #[test]
+    fn prefix_cache_does_not_collide_across_distinct_or_smaller_indexes() {
+        let big_idx = FileIndex::generate_synthetic(2_000);
+        let mut small_idx = FileIndex::new();
+        let root = small_idx
+            .try_push_entry(ROOT_PARENT, "C:", 0, 0, FLAG_IS_DIR)
+            .expect("push root");
+        let _ = small_idx
+            .try_push_entry(root, "config_fresh.toml", 42, 100, 0)
+            .expect("push config");
+        let _ = small_idx
+            .try_push_entry(root, "console.log", 12, 100, 0)
+            .expect("push console");
+        // Both indexes start at version 1, or small_idx was mutated; also test equal version=1.
+        let hydrated_small = FileIndex::generate_synthetic(10);
+        assert_eq!(big_idx.version(), hydrated_small.version());
+        assert_ne!(big_idx.id(), hydrated_small.id());
+
+        let mut session = SearchSession::with_workers(2);
+        let r1 = session.search(&big_idx, "co", SearchMode::Substring, SortOrder::Relevance, 50, None);
+        assert!(r1.total_matches > 0);
+        assert!(!r1.used_prefix_cache);
+
+        // Reusing session on a much smaller FileIndex with the SAME version=1 must NOT hit
+        // the prefix cache (previously caused OOB panic indexing `index.flags[slot]`).
+        let r2 = session.search(&hydrated_small, "con", SearchMode::Substring, SortOrder::Relevance, 50, None);
+        assert!(!r2.used_prefix_cache);
+
+        let mut fresh = SearchSession::with_workers(2);
+        let expected = fresh.search(&hydrated_small, "con", SearchMode::Substring, SortOrder::Relevance, 50, None);
+        assert_eq!(r2.total_matches, expected.total_matches);
+        assert_eq!(r2.results, expected.results);
+
+        // Cloned indexes also receive distinct IDs so diverging mutations never collide.
+        let cloned = big_idx.clone();
+        assert_ne!(big_idx.id(), cloned.id());
+        let r3 = session.search(&small_idx, "conf", SearchMode::Substring, SortOrder::Relevance, 20, None);
+        assert_eq!(r3.total_matches, 1);
+        assert_eq!(r3.results[0].name, "config_fresh.toml");
+    }
+
+    #[test]
+    fn prefix_cache_honors_cooperative_cancellation_without_corrupting_cache() {
+        let idx = FileIndex::generate_synthetic(10_000);
+        let mut session = SearchSession::with_workers(2);
+
+        let r1 = session.search(&idx, "c", SearchMode::Substring, SortOrder::Relevance, 50, None);
+        assert!(r1.total_matches > 0);
+
+        let generation = AtomicU64::new(9);
+        let cancelled = session.search(
+            &idx,
+            "co",
+            SearchMode::Substring,
+            SortOrder::Relevance,
+            50,
+            Some((&generation, 1)),
+        );
+        assert!(cancelled.used_prefix_cache);
+        assert!(cancelled.cancelled);
+
+        // Subsequent uncancelled search for "co" must still return the complete match set
+        // (cancelled run must not have overwritten `last_query`/`last_matches`).
+        let complete = session.search(&idx, "co", SearchMode::Substring, SortOrder::Relevance, 50, None);
+        let mut fresh = SearchSession::with_workers(2);
+        let expected = fresh.search(&idx, "co", SearchMode::Substring, SortOrder::Relevance, 50, None);
+        assert!(!complete.cancelled);
+        assert_eq!(complete.total_matches, expected.total_matches);
+        assert_eq!(complete.results, expected.results);
     }
 }

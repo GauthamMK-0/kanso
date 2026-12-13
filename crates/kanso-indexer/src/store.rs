@@ -16,7 +16,14 @@ use kanso_win32::{
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::mem::size_of;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::UNIX_EPOCH;
+
+static NEXT_INDEX_ID: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) fn next_index_id() -> u64 {
+    NEXT_INDEX_ID.fetch_add(1, Ordering::Relaxed)
+}
 
 /// Sentinel parent slot for a volume or directory root entry.
 pub const ROOT_PARENT: u32 = u32::MAX;
@@ -320,7 +327,7 @@ pub fn extract_extension_lower(lower_name: &str, is_dir: bool) -> &str {
 }
 
 /// Cache-friendly Structure-of-Arrays (SoA) file index with encapsulated invariants.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct FileIndex {
     // Hot search arrays (36 B + variable name bytes per file)
     pub(crate) name_lower_slab: Vec<u8>,
@@ -342,9 +349,35 @@ pub struct FileIndex {
     pub(crate) mft_to_slot: Vec<FxHashMap<u64, u32>>,
     pub(crate) pending_renames: Vec<FxHashMap<u64, PendingRename>>,
     pub(crate) pending_orphans: Vec<Vec<UsnChangeEvent>>,
+    pub(crate) index_id: u64,
     pub(crate) version: u64,
     pub(crate) tombstone_count: usize,
     pub(crate) stale_metadata_count: usize,
+}
+
+impl Clone for FileIndex {
+    fn clone(&self) -> Self {
+        Self {
+            name_lower_slab: self.name_lower_slab.clone(),
+            name_spans: self.name_spans.clone(),
+            sig_masks: self.sig_masks.clone(),
+            parents: self.parents.clone(),
+            sizes: self.sizes.clone(),
+            mtimes: self.mtimes.clone(),
+            flags: self.flags.clone(),
+            orig_refs: self.orig_refs.clone(),
+            name_orig_slab: self.name_orig_slab.clone(),
+            ext_table: self.ext_table.clone(),
+            volumes: self.volumes.clone(),
+            mft_to_slot: self.mft_to_slot.clone(),
+            pending_renames: self.pending_renames.clone(),
+            pending_orphans: self.pending_orphans.clone(),
+            index_id: next_index_id(),
+            version: self.version,
+            tombstone_count: self.tombstone_count,
+            stale_metadata_count: self.stale_metadata_count,
+        }
+    }
 }
 
 impl Default for FileIndex {
@@ -371,6 +404,7 @@ impl FileIndex {
             mft_to_slot: Vec::new(),
             pending_renames: Vec::new(),
             pending_orphans: Vec::new(),
+            index_id: next_index_id(),
             version: 1,
             tombstone_count: 0,
             stale_metadata_count: 0,
@@ -394,6 +428,7 @@ impl FileIndex {
             mft_to_slot: Vec::new(),
             pending_renames: Vec::new(),
             pending_orphans: Vec::new(),
+            index_id: next_index_id(),
             version: 1,
             tombstone_count: 0,
             stale_metadata_count: 0,
@@ -410,6 +445,12 @@ impl FileIndex {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.name_spans.is_empty()
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn id(&self) -> u64 {
+        self.index_id
     }
 
     #[inline]
