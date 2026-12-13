@@ -14,10 +14,9 @@ use crate::store::{
     ALL_KNOWN_FLAGS, ExtensionInterner, FLAG_METADATA_STALE, FLAG_TOMBSTONE, FileIndex,
     IndexedVolumeMeta, NameSpan, OrigNameRef, ROOT_PARENT, VolumeSyncState,
 };
-use memmap2::Mmap;
 use rustc_hash::FxHashMap;
-use std::fs::{self, File};
-use std::io::{self, BufWriter, Write};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufWriter, Read, Write};
 use std::mem::size_of;
 use std::path::Path;
 use tempfile::Builder;
@@ -30,15 +29,33 @@ const TEMP_PREFIX: &str = ".kanso_snap_";
 const TEMP_SUFFIX: &str = ".tmp";
 
 // Hard allocation ceilings defending against hostile or corrupted local snapshot files.
+pub const MAX_SNAPSHOT_FILE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 pub const MAX_SNAPSHOT_ENTRIES: u64 = 50_000_000;
 pub const MAX_SNAPSHOT_SLAB_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 pub const MAX_SNAPSHOT_EXT_COUNT: u64 = u16::MAX as u64;
 pub const MAX_SNAPSHOT_VOLUMES: u64 = 64;
 pub const MAX_SNAPSHOT_MFT_MAPPINGS: u64 = 50_000_000;
 
-/// Read-only zero-copy `memmap2` view over a persisted `file_index.bin` snapshot.
+/// Opens a snapshot file strictly for reading while denying concurrent writers and deleters
+/// on Windows (`FILE_SHARE_READ` only), preventing TOCTOU or concurrent-modification races.
+fn open_snapshot_readonly(path: &Path) -> io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_SHARE_READ (0x1) only: deny FILE_SHARE_WRITE and FILE_SHARE_DELETE while open.
+        opts.share_mode(1);
+    }
+    opts.open(path)
+}
+
+/// Verified metadata view over a persisted `file_index.bin` snapshot.
+///
+/// Streams header and full 256-bit `blake3` verification without retaining an OS file mapping,
+/// so holding a view never blocks subsequent atomic `save_snapshot` replacements on Windows.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MmapSnapshotView {
-    _mmap: Mmap,
     pub entry_count: usize,
     pub hot_slab_len: usize,
     pub volume_count: usize,
@@ -46,15 +63,55 @@ pub struct MmapSnapshotView {
 }
 
 impl MmapSnapshotView {
-    /// Maps a snapshot file directly into virtual memory after verifying magic, version, and bounds.
+    /// Opens, streams full 256-bit `blake3` integrity verification, validates header bounds, and
+    /// immediately releases the underlying OS file handle.
     pub fn open(path: &Path) -> io::Result<Self> {
-        let file = File::open(path)?;
-        // SAFETY: Snapshot files are written via `tempfile` + `sync_all` + atomic `persist`,
-        // and header + digest are validated before trusting fields.
-        let mmap = unsafe { Mmap::map(&file)? };
-        let hdr = parse_and_verify_header(&mmap).map_err(PersistenceError::into_io_error)?;
+        let mut file = open_snapshot_readonly(path)?;
+        let file_len = file.metadata()?.len();
+        if file_len > MAX_SNAPSHOT_FILE_BYTES {
+            return Err(PersistenceError::AllocationLimitExceeded {
+                field: "file_bytes",
+                count: file_len,
+                limit: MAX_SNAPSHOT_FILE_BYTES,
+            }
+            .into_io_error());
+        }
+        if (file_len as usize) < HEADER_SIZE {
+            return Err(PersistenceError::InvalidData(
+                "snapshot shorter than 96-byte KIDX v2 header".to_owned(),
+            )
+            .into_io_error());
+        }
+
+        let mut header = [0u8; HEADER_SIZE];
+        file.read_exact(&mut header)?;
+
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(&header[0..HEADER_PREFIX_SIZE]);
+        let mut chunk = [0u8; 64 * 1024];
+        let mut payload_bytes = 0u64;
+        loop {
+            let read = file.read(&mut chunk)?;
+            if read == 0 {
+                break;
+            }
+            payload_bytes = payload_bytes.saturating_add(read as u64);
+            if payload_bytes + HEADER_SIZE as u64 > MAX_SNAPSHOT_FILE_BYTES {
+                return Err(PersistenceError::AllocationLimitExceeded {
+                    field: "file_bytes",
+                    count: payload_bytes + HEADER_SIZE as u64,
+                    limit: MAX_SNAPSHOT_FILE_BYTES,
+                }
+                .into_io_error());
+            }
+            hasher.update(&chunk[..read]);
+        }
+        drop(file);
+
+        let computed = *hasher.finalize().as_bytes();
+        let hdr = parse_and_verify_header_with_digest(&header, computed)
+            .map_err(PersistenceError::into_io_error)?;
         Ok(Self {
-            _mmap: mmap,
             entry_count: hdr.entry_count as usize,
             hot_slab_len: hdr.lower_slab_len as usize,
             volume_count: hdr.volume_count as usize,
@@ -96,41 +153,34 @@ fn check_limit(field: &'static str, count: u64, limit: u64) -> Result<usize, Per
     })
 }
 
-fn parse_and_verify_header(data: &[u8]) -> Result<SnapshotHeader, PersistenceError> {
-    if data.len() < HEADER_SIZE {
-        return Err(PersistenceError::InvalidData(
-            "snapshot shorter than 96-byte KIDX v2 header".to_owned(),
-        ));
-    }
-    if &data[0..4] != MAGIC {
+fn parse_and_verify_header_with_digest(
+    header: &[u8; HEADER_SIZE],
+    computed_digest: [u8; 32],
+) -> Result<SnapshotHeader, PersistenceError> {
+    if &header[0..4] != MAGIC {
         return Err(PersistenceError::InvalidData(
             "invalid KIDX magic".to_owned(),
         ));
     }
-    let ver = u32::from_le_bytes(data[4..8].try_into().unwrap());
+    let ver = u32::from_le_bytes(header[4..8].try_into().unwrap());
     if ver != FORMAT_VERSION {
         return Err(PersistenceError::UnsupportedVersion(ver));
     }
 
-    let mut prefix = [0u8; HEADER_PREFIX_SIZE];
-    prefix.copy_from_slice(&data[0..HEADER_PREFIX_SIZE]);
     let mut stored_digest = [0u8; 32];
-    stored_digest.copy_from_slice(&data[HEADER_PREFIX_SIZE..HEADER_SIZE]);
-
-    let payload = &data[HEADER_SIZE..];
-    let computed = compute_snapshot_digest(&prefix, payload);
-    if computed != stored_digest {
+    stored_digest.copy_from_slice(&header[HEADER_PREFIX_SIZE..HEADER_SIZE]);
+    if computed_digest != stored_digest {
         return Err(PersistenceError::ChecksumMismatch);
     }
 
     let hdr = SnapshotHeader {
-        entry_count: u64::from_le_bytes(data[8..16].try_into().unwrap()),
-        lower_slab_len: u64::from_le_bytes(data[16..24].try_into().unwrap()),
-        orig_refs_count: u64::from_le_bytes(data[24..32].try_into().unwrap()),
-        orig_slab_len: u64::from_le_bytes(data[32..40].try_into().unwrap()),
-        ext_count: u64::from_le_bytes(data[40..48].try_into().unwrap()),
-        volume_count: u64::from_le_bytes(data[48..56].try_into().unwrap()),
-        total_mft_mappings: u64::from_le_bytes(data[56..64].try_into().unwrap()),
+        entry_count: u64::from_le_bytes(header[8..16].try_into().unwrap()),
+        lower_slab_len: u64::from_le_bytes(header[16..24].try_into().unwrap()),
+        orig_refs_count: u64::from_le_bytes(header[24..32].try_into().unwrap()),
+        orig_slab_len: u64::from_le_bytes(header[32..40].try_into().unwrap()),
+        ext_count: u64::from_le_bytes(header[40..48].try_into().unwrap()),
+        volume_count: u64::from_le_bytes(header[48..56].try_into().unwrap()),
+        total_mft_mappings: u64::from_le_bytes(header[56..64].try_into().unwrap()),
         digest: stored_digest,
     };
 
@@ -149,6 +199,20 @@ fn parse_and_verify_header(data: &[u8]) -> Result<SnapshotHeader, PersistenceErr
 
     let _ = hdr.digest;
     Ok(hdr)
+}
+
+fn parse_and_verify_header(data: &[u8]) -> Result<SnapshotHeader, PersistenceError> {
+    if data.len() < HEADER_SIZE {
+        return Err(PersistenceError::InvalidData(
+            "snapshot shorter than 96-byte KIDX v2 header".to_owned(),
+        ));
+    }
+    let mut header = [0u8; HEADER_SIZE];
+    header.copy_from_slice(&data[0..HEADER_SIZE]);
+    let mut prefix = [0u8; HEADER_PREFIX_SIZE];
+    prefix.copy_from_slice(&header[0..HEADER_PREFIX_SIZE]);
+    let computed = compute_snapshot_digest(&prefix, &data[HEADER_SIZE..]);
+    parse_and_verify_header_with_digest(&header, computed)
 }
 
 fn slice_as_bytes<T>(slice: &[T]) -> &[u8] {
@@ -340,14 +404,38 @@ pub fn save_snapshot(index: &FileIndex, path: &Path) -> io::Result<u64> {
     save_snapshot_checked(index, path).map_err(PersistenceError::into_io_error)
 }
 
-/// Memory-maps `path` via `memmap2`, verifies full 256-bit `blake3` digest and all structural
-/// invariants, restores `mft_to_slot` lookup maps, and returns a validated [`FileIndex`].
+/// Reads `path` into a bounded owned buffer (denying concurrent writers on Windows),
+/// verifies full 256-bit `blake3` digest and all structural invariants without TOCTOU or
+/// shared-write mmap UB, restores `mft_to_slot` lookup maps, and returns a validated [`FileIndex`].
 pub fn load_snapshot_checked(path: &Path) -> Result<FileIndex, PersistenceError> {
-    let file = File::open(path)?;
-    // SAFETY: Snapshot is verified via header magic, version, full 256-bit blake3 digest,
-    // allocation bounds, and complete cross-field structural validation before returning.
-    let mmap = unsafe { Mmap::map(&file)? };
-    hydrate_snapshot_bytes(&mmap)
+    let file = open_snapshot_readonly(path)?;
+    let file_len = file.metadata()?.len();
+    if file_len > MAX_SNAPSHOT_FILE_BYTES {
+        return Err(PersistenceError::AllocationLimitExceeded {
+            field: "file_bytes",
+            count: file_len,
+            limit: MAX_SNAPSHOT_FILE_BYTES,
+        });
+    }
+    let mut raw = Vec::new();
+    let cap = usize::try_from(file_len).map_err(|_| PersistenceError::AllocationLimitExceeded {
+        field: "file_bytes",
+        count: file_len,
+        limit: MAX_SNAPSHOT_FILE_BYTES,
+    })?;
+    raw.try_reserve_exact(cap).map_err(|_| {
+        PersistenceError::InvalidData("insufficient memory to buffer snapshot".to_owned())
+    })?;
+    file.take(MAX_SNAPSHOT_FILE_BYTES.saturating_add(1))
+        .read_to_end(&mut raw)?;
+    if (raw.len() as u64) > MAX_SNAPSHOT_FILE_BYTES {
+        return Err(PersistenceError::AllocationLimitExceeded {
+            field: "file_bytes",
+            count: raw.len() as u64,
+            limit: MAX_SNAPSHOT_FILE_BYTES,
+        });
+    }
+    hydrate_snapshot_bytes(&raw)
 }
 
 /// Hydrates and strictly validates a raw `KIDX` v2 byte slice (factored for fuzz/property tests).
@@ -405,8 +493,20 @@ pub fn hydrate_snapshot_bytes(data: &[u8]) -> Result<FileIndex, PersistenceError
             "ext_count must be >= 1 (sentinel 0 required)".to_owned(),
         ));
     }
+    let min_ext_bytes = ext_count
+        .checked_mul(2)
+        .ok_or_else(|| PersistenceError::InvalidData("ext_count byte length overflow".to_owned()))?;
+    if payload.len().saturating_sub(off) < min_ext_bytes {
+        return Err(PersistenceError::InvalidData(
+            "truncated snapshot extension table".to_owned(),
+        ));
+    }
+    let mut ext_names = Vec::new();
+    ext_names.try_reserve_exact(ext_count).map_err(|_| {
+        PersistenceError::InvalidData("extension table allocation failed".to_owned())
+    })?;
     let mut ext_table = ExtensionInterner {
-        names: Vec::with_capacity(ext_count),
+        names: ext_names,
         map: FxHashMap::default(),
     };
     for i in 0..ext_count {
@@ -427,6 +527,14 @@ pub fn hydrate_snapshot_bytes(data: &[u8]) -> Result<FileIndex, PersistenceError
         ext_table.names.push(s);
     }
 
+    let min_vol_bytes = volume_count
+        .checked_mul(40)
+        .ok_or_else(|| PersistenceError::InvalidData("volume_count byte length overflow".to_owned()))?;
+    if payload.len().saturating_sub(off) < min_vol_bytes {
+        return Err(PersistenceError::InvalidData(
+            "truncated snapshot volume table".to_owned(),
+        ));
+    }
     let mut volumes = Vec::with_capacity(volume_count);
     let mut expected_map_lens = Vec::with_capacity(volume_count);
     let mut sum_map_lens = 0usize;
@@ -471,10 +579,29 @@ pub fn hydrate_snapshot_bytes(data: &[u8]) -> Result<FileIndex, PersistenceError
         )));
     }
 
+    let min_map_bytes = total_mft_mappings
+        .checked_mul(12)
+        .ok_or_else(|| PersistenceError::InvalidData("mft mapping byte length overflow".to_owned()))?;
+    if payload.len().saturating_sub(off) < min_map_bytes {
+        return Err(PersistenceError::InvalidData(
+            "truncated snapshot mft_to_slot table".to_owned(),
+        ));
+    }
+
     let mut mft_to_slot = Vec::with_capacity(volume_count);
     for (vi, map_len) in expected_map_lens.into_iter().enumerate() {
+        let vol_map_bytes = map_len
+            .checked_mul(12)
+            .ok_or_else(|| PersistenceError::InvalidData("mft map byte length overflow".to_owned()))?;
+        if payload.len().saturating_sub(off) < vol_map_bytes {
+            return Err(PersistenceError::InvalidData(
+                "truncated snapshot volume mft_to_slot entries".to_owned(),
+            ));
+        }
         let mut map = FxHashMap::default();
-        map.reserve(map_len);
+        map.try_reserve(map_len).map_err(|_| {
+            PersistenceError::InvalidData("mft_to_slot map allocation failed".to_owned())
+        })?;
         for _ in 0..map_len {
             let pair = read_exact_slice(payload, &mut off, 12)?;
             let fid = u64::from_le_bytes(pair[0..8].try_into().unwrap());
@@ -857,5 +984,67 @@ mod tests {
             hydrate_snapshot_bytes(&bad_flag),
             Err(PersistenceError::InvariantViolation(_))
         ));
+    }
+
+    #[test]
+    fn rejects_tiny_crafted_snapshots_with_huge_ext_count_or_mft_map_len_without_oom() {
+        // Case 1: Tiny valid-checksum snapshot claiming ext_count = 65_535 with only 2 payload bytes.
+        let mut ext_bomb = vec![0u8; HEADER_SIZE + 2];
+        ext_bomb[0..4].copy_from_slice(MAGIC);
+        ext_bomb[4..8].copy_from_slice(&FORMAT_VERSION.to_le_bytes());
+        ext_bomb[40..48].copy_from_slice(&(u16::MAX as u64).to_le_bytes()); // ext_count = 65_535
+        let ext_bomb = resign_snapshot(ext_bomb);
+        assert!(matches!(
+            hydrate_snapshot_bytes(&ext_bomb),
+            Err(PersistenceError::InvalidData(_))
+        ));
+
+        // Case 2: ~138-byte valid-checksum snapshot claiming map_len = 50_000_000 (>1.2 GiB if reserved).
+        let mut map_bomb = vec![0u8; HEADER_SIZE + 2 + 40];
+        map_bomb[0..4].copy_from_slice(MAGIC);
+        map_bomb[4..8].copy_from_slice(&FORMAT_VERSION.to_le_bytes());
+        map_bomb[40..48].copy_from_slice(&1u64.to_le_bytes()); // ext_count = 1
+        map_bomb[48..56].copy_from_slice(&1u64.to_le_bytes()); // volume_count = 1
+        map_bomb[56..64].copy_from_slice(&MAX_SNAPSHOT_MFT_MAPPINGS.to_le_bytes());
+        // Payload: 2-byte empty sentinel extension (0u16) + 40-byte volume record
+        let vol_off = HEADER_SIZE + 2;
+        map_bomb[vol_off..vol_off + 4].copy_from_slice(&(b'C' as u32).to_le_bytes());
+        map_bomb[vol_off + 36..vol_off + 40]
+            .copy_from_slice(&(MAX_SNAPSHOT_MFT_MAPPINGS as u32).to_le_bytes());
+        let map_bomb = resign_snapshot(map_bomb);
+        assert!(matches!(
+            hydrate_snapshot_bytes(&map_bomb),
+            Err(PersistenceError::InvalidData(_))
+        ));
+    }
+
+    #[test]
+    fn mmap_snapshot_view_does_not_lock_file_against_subsequent_save() {
+        let dir = unique_test_dir("view_no_lock");
+        let path = dir.join("live_snap.bin");
+        let idx1 = FileIndex::generate_synthetic(40);
+        let idx2 = FileIndex::generate_synthetic(80);
+        save_snapshot(&idx1, &path).expect("initial save");
+
+        // Keep `view` alive across a subsequent atomic save_snapshot overwrite.
+        let view = MmapSnapshotView::open(&path).expect("open view");
+        assert_eq!(view.entry_count, 40);
+        save_snapshot(&idx2, &path).expect("overwrite while MmapSnapshotView is live must succeed");
+        assert_eq!(view.entry_count, 40);
+        drop(view);
+
+        let loaded = load_snapshot_checked(&path).expect("load updated snapshot");
+        assert_eq!(loaded.len(), 80);
+
+        // On Windows, opening a snapshot while another handle holds write access must be rejected
+        // by FILE_SHARE_READ-only sharing rather than racing with an active writer.
+        #[cfg(target_os = "windows")]
+        {
+            let _writer = OpenOptions::new().write(true).open(&path).expect("open writer");
+            assert!(load_snapshot_checked(&path).is_err());
+            assert!(MmapSnapshotView::open(&path).is_err());
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
