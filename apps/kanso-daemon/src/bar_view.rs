@@ -571,8 +571,10 @@ pub fn build_taskbar_tree(
     }
 }
 
-/// Computes `SetWindowRgn` bounding boxes covering both interactive islands and non-interactive
-/// visual glass pills (such as active hover tooltips) with `10 pt` shadow padding.
+/// Computes minimal `SetWindowRgn` bounding boxes covering both interactive islands and
+/// non-interactive visual glass pills (such as active hover tooltips) with `10 pt` shadow padding,
+/// collapsing any rectangle completely contained inside a larger rectangle so GDI only combines
+/// ~3–4 regions instead of ~28 overlapping child buttons.
 #[must_use]
 pub fn compute_window_region_rects(
     layout: &kanso_ui::LayoutResult,
@@ -593,16 +595,50 @@ pub fn compute_window_region_rects(
         }
     };
 
-    let mut out = Vec::with_capacity(layout.interactive_rects.len() + 2);
+    let mut raw = Vec::with_capacity(layout.interactive_rects.len() + 2);
     for &r in &layout.interactive_rects {
-        push_padded(r, &mut out);
+        push_padded(r, &mut raw);
     }
     for cmd in &layout.commands {
         if let kanso_ui::DrawCmd::GlassPill { rect, .. } = cmd {
-            push_padded(*rect, &mut out);
+            push_padded(*rect, &mut raw);
         }
     }
-    out
+
+    collapse_contained_rects(raw)
+}
+
+/// Drops any rectangle strictly contained within (or duplicate of) another rectangle so
+/// `CreateRectRgn` / `CombineRgn` only processes minimal outer island/tooltip hulls.
+#[must_use]
+pub fn collapse_contained_rects(rects: Vec<kanso_ui::Rect>) -> Vec<kanso_ui::Rect> {
+    let mut kept: Vec<kanso_ui::Rect> = Vec::with_capacity(rects.len().min(6));
+    'outer: for (i, &a) in rects.iter().enumerate() {
+        let a_r = a.x + a.w;
+        let a_b = a.y + a.h;
+        for (j, &b) in rects.iter().enumerate() {
+            if i == j {
+                continue;
+            }
+            let b_r = b.x + b.w;
+            let b_b = b.y + b.h;
+            let contained = a.x >= b.x - 0.01
+                && a.y >= b.y - 0.01
+                && a_r <= b_r + 0.01
+                && a_b <= b_b + 0.01;
+            if contained {
+                let identical = (a.x - b.x).abs() <= 0.01
+                    && (a.y - b.y).abs() <= 0.01
+                    && (a.w - b.w).abs() <= 0.01
+                    && (a.h - b.h).abs() <= 0.01;
+                if !identical || j < i {
+                    continue 'outer;
+                }
+            }
+        }
+        kept.push(a);
+    }
+    kept
 }
 
 #[cfg(test)]
@@ -862,6 +898,12 @@ mod tests {
 
                         let regions = compute_window_region_rects(&res, 0.0, 1707.0, h);
                         assert!(!regions.is_empty());
+        // Contained child buttons must collapse into minimal outer island + tooltip hulls (<= 5).
+        assert!(
+            regions.len() <= 5,
+            "expected <= 5 collapsed region rects (3 islands + tooltip), got {}",
+            regions.len()
+        );
 
                         for id in core_ids {
                             let hr = res

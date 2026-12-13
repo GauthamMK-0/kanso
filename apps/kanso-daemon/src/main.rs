@@ -9,7 +9,8 @@ mod interaction;
 mod notch_view;
 mod studio_view;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::{Duration, Instant};
@@ -140,6 +141,7 @@ struct NotchHost {
     last_bounds: (i32, i32, i32, i32, i32),
     last_layout: LayoutResult,
     dirty: bool,
+    repaint_dirty: bool,
 }
 
 impl NotchHost {
@@ -197,6 +199,7 @@ impl NotchHost {
             last_bounds: (x, y, w, h, scale_i),
             last_layout: LayoutResult::default(),
             dirty: true,
+            repaint_dirty: false,
         };
         if init_mode == NotchMode::Hidden {
             host.window.set_visible(false);
@@ -234,7 +237,7 @@ impl NotchHost {
         let mut scratch = Vec::new();
         if cap.capture_bgra_into(x, y, w, h, dst_w, dst_h, &mut scratch) {
             self.renderer.upload_backdrop_bgra(dst_w, dst_h, &scratch);
-            self.dirty = true;
+            self.repaint_dirty = true;
         }
         if need_hide && self.controller.mode() != NotchMode::Hidden {
             self.window.set_visible(true);
@@ -370,6 +373,7 @@ impl NotchHost {
                 self.window.set_interactive_regions(Vec::new(), &[], false);
                 self.window.set_visible(false);
                 self.dirty = false;
+                self.repaint_dirty = false;
                 return false;
             }
             self.window.set_visible(true);
@@ -398,18 +402,19 @@ impl NotchHost {
             // WS_EX_TRANSPARENT so Chrome tabs and window titlebars are never blocked.
             if allow_input {
                 const PAD: f32 = 10.0;
-                let region_rects: Vec<kanso_ui::Rect> = self
-                    .last_layout
-                    .interactive_rects
-                    .iter()
-                    .map(|r| {
-                        let x1 = (r.x - PAD).max(0.0);
-                        let y1 = (r.y - PAD).max(0.0);
-                        let x2 = (r.x + r.w + PAD).min(self.canvas_w_pt);
-                        let y2 = (r.y + r.h + PAD).min(self.canvas_h_pt);
-                        kanso_ui::Rect::new(x1, y1, (x2 - x1).max(0.0), (y2 - y1).max(0.0))
-                    })
-                    .collect();
+                let region_rects: Vec<kanso_ui::Rect> = bar_view::collapse_contained_rects(
+                    self.last_layout
+                        .interactive_rects
+                        .iter()
+                        .map(|r| {
+                            let x1 = (r.x - PAD).max(0.0);
+                            let y1 = (r.y - PAD).max(0.0);
+                            let x2 = (r.x + r.w + PAD).min(self.canvas_w_pt);
+                            let y2 = (r.y + r.h + PAD).min(self.canvas_h_pt);
+                            kanso_ui::Rect::new(x1, y1, (x2 - x1).max(0.0), (y2 - y1).max(0.0))
+                        })
+                        .collect(),
+                );
                 self.window.set_interactive_regions(
                     self.last_layout.interactive_rects.clone(),
                     &region_rects,
@@ -423,6 +428,16 @@ impl NotchHost {
                 .renderer
                 .render(&self.last_layout.commands, self.canvas_w_pt, self.canvas_h_pt);
             self.dirty = false;
+            self.repaint_dirty = false;
+        } else if self.repaint_dirty {
+            if visible {
+                let _ = self.renderer.render(
+                    &self.last_layout.commands,
+                    self.canvas_w_pt,
+                    self.canvas_h_pt,
+                );
+            }
+            self.repaint_dirty = false;
         }
 
         animating
@@ -730,6 +745,31 @@ fn capture_strip_into(
     false
 }
 
+/// Zero-allocation fingerprint of visible taskbar entries for 250 ms change detection.
+fn entry_signature_hash(entries: &[TaskbarEntry]) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    entries.len().hash(&mut hasher);
+    for e in entries {
+        e.id.hash(&mut hasher);
+        e.tooltip.hash(&mut hasher);
+        e.is_focused.hash(&mut hasher);
+        e.is_minimized.hash(&mut hasher);
+        e.windows.len().hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+/// Returns `true` when any user-visible telemetry readout changed between two snapshots.
+fn telemetry_visibly_changed(prev: &SystemMetricsSnapshot, next: &SystemMetricsSnapshot) -> bool {
+    (prev.cpu_usage_pct.round() as i32) != (next.cpu_usage_pct.round() as i32)
+        || prev.memory_load_pct != next.memory_load_pct
+        || prev.clock_hm != next.clock_hm
+        || prev.date_short != next.date_short
+        || prev.battery_pct != next.battery_pct
+        || prev.battery_charging != next.battery_charging
+}
+
+#[cfg(test)]
 fn entry_signature(entries: &[TaskbarEntry]) -> Vec<(String, String, bool, bool, usize)> {
     entries
         .iter()
@@ -763,7 +803,11 @@ fn spawn_desktop_poller(
             let mut sampler = SystemTelemetrySampler::new();
             let mut pinned = discover_pinned_shortcuts();
             let mut extracted_icons: HashSet<String> = HashSet::new();
-            let mut last_sig = Vec::new();
+            // Negatively cache failed icon lookups (key -> tick of failure) so broken/iconless
+            // shortcuts don't hammer SendMessageTimeoutW/SHGetFileInfoW 4x/sec forever.
+            let mut failed_icons: HashMap<String, u32> = HashMap::new();
+            let mut last_sig_hash: Option<u64> = None;
+            let mut last_telemetry: Option<SystemMetricsSnapshot> = None;
             let mut last_fullscreen = false;
             let mut tick: u32 = 0;
 
@@ -783,9 +827,21 @@ fn spawn_desktop_poller(
                     apply_custom_order(&mut entries, &order);
                 }
 
+                let sig_hash = entry_signature_hash(&entries);
+                let entries_changed = last_sig_hash != Some(sig_hash);
+                if entries_changed {
+                    // Window/process set changed: allow previously failed icons to retry.
+                    failed_icons.clear();
+                }
+
                 let mut woke = false;
                 for entry in &entries {
                     if entry.icon_key.is_empty() || extracted_icons.contains(&entry.icon_key) {
+                        continue;
+                    }
+                    if let Some(&failed_tick) = failed_icons.get(&entry.icon_key)
+                        && tick.wrapping_sub(failed_tick) < 120
+                    {
                         continue;
                     }
                     let rgba_opt = if let Some(win) = entry.windows.first() {
@@ -796,18 +852,20 @@ fn spawn_desktop_poller(
                         extract_file_icon_rgba(&entry.icon_key)
                     };
                     if let Some(rgba) = rgba_opt {
+                        failed_icons.remove(&entry.icon_key);
                         extracted_icons.insert(entry.icon_key.clone());
                         let _ = tx.send(WorkerMsg::IconReady {
                             key: entry.icon_key.clone(),
                             rgba,
                         });
                         woke = true;
+                    } else {
+                        failed_icons.insert(entry.icon_key.clone(), tick);
                     }
                 }
 
-                let sig = entry_signature(&entries);
-                if sig != last_sig {
-                    last_sig = sig;
+                if entries_changed {
+                    last_sig_hash = Some(sig_hash);
                     if let Ok(mut guard) = shared_entries.lock() {
                         *guard = entries.clone();
                     }
@@ -817,8 +875,14 @@ fn spawn_desktop_poller(
 
                 if tick.is_multiple_of(4) {
                     let snap = sampler.sample_live();
-                    let _ = tx.send(WorkerMsg::TelemetryUpdated(snap));
-                    woke = true;
+                    let changed = last_telemetry
+                        .as_ref()
+                        .is_none_or(|prev| telemetry_visibly_changed(prev, &snap));
+                    if changed {
+                        last_telemetry = Some(snap.clone());
+                        let _ = tx.send(WorkerMsg::TelemetryUpdated(snap));
+                        woke = true;
+                    }
                 }
 
                 if tick.is_multiple_of(2) {
@@ -1005,7 +1069,7 @@ fn spawn_backdrop_capturer(
                     OverlayWindow::post_wake(hwnd_raw);
                 }
 
-                let sleep_ms = pacer.next_sleep_ms(started.elapsed().as_millis() as u64).max(16);
+                let sleep_ms = pacer.next_sleep_ms(started.elapsed().as_millis() as u64).max(8);
                 let mut slept = 0u64;
                 while slept < sleep_ms && running.load(Ordering::Acquire) {
                     let step = (sleep_ms - slept).min(24);
@@ -1059,6 +1123,27 @@ fn spawn_auto_hide_monitor(
                     && notch_cfg.expand_on_hover
                     && cfg.position != BarPosition::Top;
 
+                if !cfg.auto_hide && !notch_watch {
+                    notch_in_trigger = false;
+                    let _ = ctrl.step(
+                        false,
+                        cfg.position,
+                        None,
+                        MonitorGeometry::default(),
+                        cfg.reserved_height_pt(),
+                        false,
+                        started.elapsed().as_millis() as u64,
+                    );
+                    if !auto_hide_revealed.swap(true, Ordering::AcqRel) {
+                        let _ = tx.send(WorkerMsg::AutoHideChanged(true));
+                        OverlayWindow::post_wake(hwnd_raw);
+                    }
+                    if !shutdown.sleep_or_exit(Duration::from_millis(120)) {
+                        break;
+                    }
+                    continue;
+                }
+
                 let cursor = shell::cursor_position_px();
                 let monitor = shell::primary_monitor_geometry();
 
@@ -1096,8 +1181,7 @@ fn spawn_auto_hide_monitor(
                         let _ = tx.send(WorkerMsg::AutoHideChanged(true));
                         OverlayWindow::post_wake(hwnd_raw);
                     }
-                    if !shutdown.sleep_or_exit(Duration::from_millis(if notch_watch { 20 } else { 60 }))
-                    {
+                    if !shutdown.sleep_or_exit(Duration::from_millis(32)) {
                         break;
                     }
                     continue;
@@ -1587,6 +1671,8 @@ fn main() {
     let mut uploaded_backdrop_gen = 0u64;
     let mut uploaded_notch_backdrop_gen = 0u64;
     let mut dirty = true;
+    let mut repaint_dirty = false;
+    let mut last_bar_interactive = false;
     let mut animating = reveal_spring.is_animating();
     let mut notch_animating = false;
     let mut studio: Option<StudioHost> = if open_studio_now {
@@ -1616,7 +1702,7 @@ fn main() {
             .is_some_and(|s| s.dirty || s.window.has_events());
         let notch_needs_pump = notch
             .as_ref()
-            .is_some_and(|n| n.dirty || n.window.has_events());
+            .is_some_and(|n| n.dirty || n.repaint_dirty || n.window.has_events());
         let notch_needs_timer = notch.as_ref().is_some_and(|n| {
             n.input.hovered_surface
                 || n.controller.mode() == NotchMode::Expanded
@@ -1629,7 +1715,7 @@ fn main() {
         });
         // While animating, pump messages non-blockingly so DXGI VSync `Present(1)` paces both
         // Reveal and Hide identically without double-waiting on Windows' ~15.6 ms timer quantum.
-        let events = if dirty || animating || notch_animating || studio_needs_pump || notch_needs_pump {
+        let events = if dirty || repaint_dirty || animating || notch_animating || studio_needs_pump || notch_needs_pump {
             window.poll_events()
         } else {
             let timeout = if notch_needs_timer { Some(33) } else { None };
@@ -1657,13 +1743,16 @@ fn main() {
                 WorkerMsg::IconReady { key, rgba } => {
                     if !renderer.has_icon(&key) {
                         renderer.upload_icon_rgba(key, ICON_EXPORT_SIZE, &rgba);
-                        dirty = true;
+                        repaint_dirty = true;
                     }
                 }
                 WorkerMsg::TelemetryUpdated(snap) => {
                     telemetry = snap;
                     dirty = true;
-                    if let Some(ref mut n) = notch {
+                    if let Some(ref mut n) = notch
+                        && n.controller.mode() != NotchMode::Hidden
+                        && n.controller.mode() != NotchMode::MinimalIndicator
+                    {
                         n.dirty = true;
                     }
                 }
@@ -1701,7 +1790,7 @@ fn main() {
             }
         }
 
-        // Upload new backdrop pixels into D3D11 if generation advanced.
+        // Upload new backdrop pixels into D3D11 if generation advanced (repaint-only, no layout rebuild!).
         if let Ok(bd) = shared_backdrop.lock()
             && bd.generation != uploaded_backdrop_gen
             && bd.width > 0
@@ -1709,7 +1798,7 @@ fn main() {
         {
             renderer.upload_backdrop_bgra(bd.width, bd.height, &bd.bgra);
             uploaded_backdrop_gen = bd.generation;
-            dirty = true;
+            repaint_dirty = true;
         }
         if let Some(ref mut n) = notch
             && let Ok(nbd) = shared_notch_backdrop.lock()
@@ -1720,7 +1809,7 @@ fn main() {
             n.renderer
                 .upload_backdrop_bgra(nbd.width, nbd.height, &nbd.bgra);
             uploaded_notch_backdrop_gen = nbd.generation;
-            n.dirty = true;
+            n.repaint_dirty = true;
         }
 
         for ev in events {
@@ -2205,39 +2294,44 @@ fn main() {
             reveal_spring.value = 0.0;
             reveal_spring.velocity = 0.0;
             animating = false;
-            dirty = true;
+            repaint_dirty = true;
         } else if animating {
-            dirty = true;
+            repaint_dirty = true;
         }
 
-        if dirty {
+        if dirty || repaint_dirty {
             let progress = reveal_spring.value.clamp(0.0, 1.0);
             let visible_for_draw = progress > 0.005 || bar_visible;
             if !visible_for_draw {
                 window.set_interactive_regions(Vec::new(), &[], false);
                 window.set_visible(false);
+                last_bar_interactive = false;
                 dirty = false;
+                repaint_dirty = false;
                 continue;
             }
             window.set_visible(true);
 
-            let drag_id = bar_input.active_drag_entry_id();
-            let tree = bar_view::build_taskbar_tree(
-                &cfg,
-                &entries,
-                &telemetry,
-                bar_input.hovered_id.as_deref(),
-                drag_id,
-                visible_for_draw,
-                canvas_w_pt,
-                canvas_h_pt,
-            );
-            last_layout = compute_layout_with_measure(
-                &tree,
-                canvas_w_pt,
-                canvas_h_pt,
-                |s, st| renderer.measure_text(s, st),
-            );
+            let layout_rebuilt = dirty;
+            if dirty {
+                let drag_id = bar_input.active_drag_entry_id();
+                let tree = bar_view::build_taskbar_tree(
+                    &cfg,
+                    &entries,
+                    &telemetry,
+                    bar_input.hovered_id.as_deref(),
+                    drag_id,
+                    visible_for_draw,
+                    canvas_w_pt,
+                    canvas_h_pt,
+                );
+                last_layout = compute_layout_with_measure(
+                    &tree,
+                    canvas_w_pt,
+                    canvas_h_pt,
+                    |s, st| renderer.measure_text(s, st),
+                );
+            }
 
             let slide_dist = compute_auto_hide_slide_dist(&cfg);
             let y_offset_pt = match cfg.position {
@@ -2245,21 +2339,25 @@ fn main() {
                 BarPosition::Top => -(1.0 - progress) * slide_dist,
             };
 
-            if progress >= 0.85 {
-                let region_rects = bar_view::compute_window_region_rects(
-                    &last_layout,
-                    y_offset_pt,
-                    canvas_w_pt,
-                    canvas_h_pt,
-                );
-                window.set_interactive_regions(
-                    last_layout.interactive_rects.clone(),
-                    &region_rects,
-                    true,
-                );
-            } else {
-                // While sliding in/out, stay 100% click-through and unclipped so animation is smooth.
-                window.set_interactive_regions(Vec::new(), &[], false);
+            let should_be_interactive = progress >= 0.85;
+            if layout_rebuilt || should_be_interactive != last_bar_interactive || animating {
+                if should_be_interactive {
+                    let region_rects = bar_view::compute_window_region_rects(
+                        &last_layout,
+                        y_offset_pt,
+                        canvas_w_pt,
+                        canvas_h_pt,
+                    );
+                    window.set_interactive_regions(
+                        last_layout.interactive_rects.clone(),
+                        &region_rects,
+                        true,
+                    );
+                } else {
+                    // While sliding in/out, stay 100% click-through and unclipped so animation is smooth.
+                    window.set_interactive_regions(Vec::new(), &[], false);
+                }
+                last_bar_interactive = should_be_interactive;
             }
 
             let global_opacity = progress.clamp(0.0, 1.0);
@@ -2271,6 +2369,7 @@ fn main() {
                 global_opacity,
             );
             dirty = false;
+            repaint_dirty = false;
         }
     }
 
@@ -2633,11 +2732,24 @@ mod tests {
         assert!(pinned_menu.iter().any(|m| matches!(m, MenuItem::Action { id, .. } if *id == CMD_ENTRY_LAUNCH)));
         assert!(!pinned_menu.iter().any(|m| matches!(m, MenuItem::Action { id, .. } if *id == CMD_ENTRY_CLOSE)));
 
-        // entry_signature changes when focus/tooltip changes
+        // entry_signature and zero-alloc entry_signature_hash change when focus/tooltip changes
         let sig_before = entry_signature(&entries);
+        let hash_before = entry_signature_hash(&entries);
         entries[1].is_focused = !entries[1].is_focused;
         let sig_after = entry_signature(&entries);
+        let hash_after = entry_signature_hash(&entries);
         assert_ne!(sig_before, sig_after);
+        assert_ne!(hash_before, hash_after);
+
+        // telemetry_visibly_changed ignores sub-percent CPU jitter and detects visible changes
+        let base = SystemMetricsSnapshot::deterministic_default();
+        let mut sub_jitter = base.clone();
+        sub_jitter.cpu_usage_pct += 0.2;
+        assert!(!telemetry_visibly_changed(&base, &sub_jitter));
+
+        let mut ram_change = base.clone();
+        ram_change.memory_load_pct = ram_change.memory_load_pct.wrapping_add(1);
+        assert!(telemetry_visibly_changed(&base, &ram_change));
     }
 
     #[test]
