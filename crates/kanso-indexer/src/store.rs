@@ -149,10 +149,46 @@ impl MetadataProvider for FsMetadataProvider {
             .ok()
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
             .map_or(0, |d| d.as_secs().min(u64::from(u32::MAX)) as u32);
+        let flags = {
+            #[cfg(target_os = "windows")]
+            {
+                use std::os::windows::fs::MetadataExt;
+                const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
+                const FILE_ATTRIBUTE_SYSTEM: u32 = 0x4;
+                const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+                const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+                let attrs = meta.file_attributes();
+                let mut f = 0u16;
+                if is_dir || (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+                    f |= FLAG_IS_DIR;
+                }
+                if (attrs & FILE_ATTRIBUTE_HIDDEN) != 0 {
+                    f |= FLAG_HIDDEN;
+                }
+                if (attrs & FILE_ATTRIBUTE_SYSTEM) != 0 {
+                    f |= FLAG_SYSTEM;
+                }
+                if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                    f |= FLAG_REPARSE;
+                }
+                Some(f)
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                let mut f = 0u16;
+                if is_dir {
+                    f |= FLAG_IS_DIR;
+                }
+                if meta.file_type().is_symlink() {
+                    f |= FLAG_REPARSE;
+                }
+                Some(f)
+            }
+        };
         Ok(EntryMetadata {
             size,
             mtime_unix_secs,
-            flags: None,
+            flags,
         })
     }
 }
@@ -347,6 +383,9 @@ pub struct FileIndex {
     pub(crate) ext_table: ExtensionInterner,
     pub(crate) volumes: Vec<IndexedVolumeMeta>,
     pub(crate) mft_to_slot: Vec<FxHashMap<u64, u32>>,
+    /// Sparse overflow table tracking additional slots for multi-hard-link NTFS `file_id`s
+    /// (zero extra memory spent on single-link files).
+    pub(crate) mft_extra_slots: Vec<FxHashMap<u64, Vec<u32>>>,
     pub(crate) pending_renames: Vec<FxHashMap<u64, PendingRename>>,
     pub(crate) pending_orphans: Vec<Vec<UsnChangeEvent>>,
     pub(crate) index_id: u64,
@@ -370,6 +409,7 @@ impl Clone for FileIndex {
             ext_table: self.ext_table.clone(),
             volumes: self.volumes.clone(),
             mft_to_slot: self.mft_to_slot.clone(),
+            mft_extra_slots: self.mft_extra_slots.clone(),
             pending_renames: self.pending_renames.clone(),
             pending_orphans: self.pending_orphans.clone(),
             index_id: next_index_id(),
@@ -402,6 +442,7 @@ impl FileIndex {
             ext_table: ExtensionInterner::default(),
             volumes: Vec::new(),
             mft_to_slot: Vec::new(),
+            mft_extra_slots: Vec::new(),
             pending_renames: Vec::new(),
             pending_orphans: Vec::new(),
             index_id: next_index_id(),
@@ -426,6 +467,7 @@ impl FileIndex {
             ext_table: ExtensionInterner::default(),
             volumes: Vec::new(),
             mft_to_slot: Vec::new(),
+            mft_extra_slots: Vec::new(),
             pending_renames: Vec::new(),
             pending_orphans: Vec::new(),
             index_id: next_index_id(),
@@ -492,10 +534,23 @@ impl FileIndex {
             .is_some_and(|m| !m.is_empty())
     }
 
-    /// Returns the slot currently mapped to NTFS `file_id` on `volume_idx`, if known.
+    /// Returns the primary slot currently mapped to NTFS `file_id` on `volume_idx`, if known.
     #[must_use]
     pub fn slot_for_file_id(&self, volume_idx: usize, file_id: u64) -> Option<u32> {
         self.mft_to_slot.get(volume_idx)?.get(&file_id).copied()
+    }
+
+    /// Returns all slots (primary + any additional hard-link slots) mapped to NTFS `file_id`.
+    #[must_use]
+    pub fn slots_for_file_id(&self, volume_idx: usize, file_id: u64) -> Vec<u32> {
+        let mut out = Vec::new();
+        if let Some(primary) = self.mft_to_slot.get(volume_idx).and_then(|m| m.get(&file_id)).copied() {
+            out.push(primary);
+        }
+        if let Some(extra) = self.mft_extra_slots.get(volume_idx).and_then(|m| m.get(&file_id)) {
+            out.extend_from_slice(extra);
+        }
+        out
     }
 
     /// Returns the number of queued USN events whose parent directory has not yet been resolved.
@@ -626,10 +681,23 @@ impl FileIndex {
         }
 
         if self.volumes.len() != self.mft_to_slot.len()
+            || self.volumes.len() != self.mft_extra_slots.len()
             || self.volumes.len() != self.pending_renames.len()
             || self.volumes.len() != self.pending_orphans.len()
         {
             return Err("volume metadata tables length mismatch".to_owned());
+        }
+
+        for (vi, extra_map) in self.mft_extra_slots.iter().enumerate() {
+            for (&fid, slots) in extra_map {
+                for &slot in slots {
+                    if (slot as usize) >= n {
+                        return Err(format!(
+                            "volume {vi} extra hard-link slot {slot} for file_id {fid} out of bounds"
+                        ));
+                    }
+                }
+            }
         }
 
         for (vi, vol) in self.volumes.iter().enumerate() {
@@ -911,6 +979,9 @@ impl FileIndex {
     }
 
     /// Appends an NTFS volume (records + optional USN checkpoint) into this index (multi-volume safe).
+    ///
+    /// Atomic on capacity/validation errors: if any insertion fails mid-volume, all partially
+    /// appended SoA entries and counters are rolled back cleanly.
     pub fn try_add_mft_volume(
         &mut self,
         drive_letter: char,
@@ -918,28 +989,69 @@ impl FileIndex {
         checkpoint: Option<UsnJournalCheckpoint>,
         sync_state: VolumeSyncState,
     ) -> Result<usize, IndexerError> {
+        let orig_len = self.name_spans.len();
+        let orig_lower_len = self.name_lower_slab.len();
+        let orig_orig_len = self.name_orig_slab.len();
+        let orig_orig_refs_len = self.orig_refs.len();
+        let orig_tombstones = self.tombstone_count;
+        let orig_stale = self.stale_metadata_count;
+
+        let rollback = |this: &mut Self| {
+            this.name_spans.truncate(orig_len);
+            this.sig_masks.truncate(orig_len);
+            this.parents.truncate(orig_len);
+            this.sizes.truncate(orig_len);
+            this.mtimes.truncate(orig_len);
+            this.flags.truncate(orig_len);
+            this.name_lower_slab.truncate(orig_lower_len);
+            this.name_orig_slab.truncate(orig_orig_len);
+            this.orig_refs.truncate(orig_orig_refs_len);
+            this.tombstone_count = orig_tombstones;
+            this.stale_metadata_count = orig_stale;
+        };
+
         let drive = drive_letter.to_ascii_uppercase();
         let root_name = format!("{drive}:");
-        let root_slot = self.try_push_entry(ROOT_PARENT, &root_name, 0, 0, FLAG_IS_DIR)?;
+        let root_slot = match self.try_push_entry(ROOT_PARENT, &root_name, 0, 0, FLAG_IS_DIR) {
+            Ok(s) => s,
+            Err(e) => {
+                rollback(self);
+                return Err(e);
+            }
+        };
 
         let mut id_map: FxHashMap<u64, u32> = FxHashMap::default();
         id_map.reserve(records.len() + 1);
         id_map.insert(NTFS_ROOT_RECORD_ID, root_slot);
+        let mut extra_map: FxHashMap<u64, Vec<u32>> = FxHashMap::default();
 
         let mut inserted_slots: Vec<(u32, u64)> = Vec::with_capacity(records.len());
 
         for rec in &records {
-            if rec.file_id == NTFS_ROOT_RECORD_ID && rec.name == "." {
+            // Never allow any MFT record with `file_id == NTFS_ROOT_RECORD_ID` (5) to overwrite
+            // the synthetic volume root slot or create a self-parent cycle.
+            if rec.file_id == NTFS_ROOT_RECORD_ID {
                 continue;
             }
-            let slot = self.try_push_entry(
+            let slot = match self.try_push_entry(
                 root_slot,
                 &rec.name,
                 rec.size,
                 rec.mtime_unix_secs,
                 rec.flags,
-            )?;
-            id_map.insert(rec.file_id, slot);
+            ) {
+                Ok(s) => s,
+                Err(e) => {
+                    rollback(self);
+                    return Err(e);
+                }
+            };
+            if id_map.contains_key(&rec.file_id) {
+                // Additional NTFS hard link sharing `rec.file_id`: track without overwriting primary.
+                extra_map.entry(rec.file_id).or_default().push(slot);
+            } else {
+                id_map.insert(rec.file_id, slot);
+            }
             inserted_slots.push((slot, rec.parent_id));
         }
 
@@ -977,6 +1089,7 @@ impl FileIndex {
             sync_state: final_state,
         });
         self.mft_to_slot.push(id_map);
+        self.mft_extra_slots.push(extra_map);
         self.pending_renames.push(FxHashMap::default());
         self.pending_orphans.push(Vec::new());
         self.version = self.version.wrapping_add(1);
@@ -1084,12 +1197,31 @@ impl FileIndex {
     ) -> Result<bool, IndexerError> {
         let root_slot = self.volumes[volume_idx].root_slot;
 
+        // Guard the NTFS volume root (`file_id == 5`) from structural deletion/overwrite so a
+        // stray USN event can never tombstone `root_slot` and wipe the entire volume on compact.
+        if ev.file_id == NTFS_ROOT_RECORD_ID
+            && matches!(
+                ev.kind,
+                UsnChangeKind::Delete
+                    | UsnChangeKind::RenameOld
+                    | UsnChangeKind::Create
+                    | UsnChangeKind::RenameNew
+            )
+        {
+            return Ok(true);
+        }
+
         match ev.kind {
             UsnChangeKind::Delete => {
-                if let Some(&slot) = self.mft_to_slot[volume_idx].get(&ev.file_id) {
-                    self.mark_tombstone_slot(slot);
-                    self.mft_to_slot[volume_idx].remove(&ev.file_id);
+                // Tombstone primary AND all tracked NTFS hard-link slots for `ev.file_id`.
+                let all_slots = self.slots_for_file_id(volume_idx, ev.file_id);
+                for slot in all_slots {
+                    if slot != root_slot {
+                        self.mark_tombstone_slot(slot);
+                    }
                 }
+                self.mft_to_slot[volume_idx].remove(&ev.file_id);
+                self.mft_extra_slots[volume_idx].remove(&ev.file_id);
                 self.pending_renames[volume_idx].remove(&ev.file_id);
                 // Drop any queued orphan for the deleted file_id.
                 self.pending_orphans[volume_idx].retain(|o| o.file_id != ev.file_id);
@@ -1097,16 +1229,18 @@ impl FileIndex {
             }
             UsnChangeKind::RenameOld => {
                 if let Some(&old_slot) = self.mft_to_slot[volume_idx].get(&ev.file_id) {
-                    let idx = old_slot as usize;
-                    let saved = PendingRename {
-                        old_slot,
-                        size: self.sizes[idx],
-                        mtime: self.mtimes[idx],
-                        was_stale: (self.flags[idx] & FLAG_METADATA_STALE) != 0,
-                        is_dir: (self.flags[idx] & FLAG_IS_DIR) != 0,
-                    };
-                    self.pending_renames[volume_idx].insert(ev.file_id, saved);
-                    self.mark_tombstone_slot(old_slot);
+                    if old_slot != root_slot {
+                        let idx = old_slot as usize;
+                        let saved = PendingRename {
+                            old_slot,
+                            size: self.sizes[idx],
+                            mtime: self.mtimes[idx],
+                            was_stale: (self.flags[idx] & FLAG_METADATA_STALE) != 0,
+                            is_dir: (self.flags[idx] & FLAG_IS_DIR) != 0,
+                        };
+                        self.pending_renames[volume_idx].insert(ev.file_id, saved);
+                        self.mark_tombstone_slot(old_slot);
+                    }
                 }
                 Ok(true)
             }
@@ -1134,6 +1268,7 @@ impl FileIndex {
 
                 // Preserve existing slot metadata if the file_id was already present (e.g. unpaired RenameNew).
                 let existing_slot = self.mft_to_slot[volume_idx].get(&ev.file_id).copied();
+                let mut add_as_hard_link = false;
                 let (init_size, init_mtime, mut init_flags, old_slot_to_reparent) =
                     if let Some(pr) = paired_rename {
                         let f = if pr.was_stale {
@@ -1148,13 +1283,30 @@ impl FileIndex {
                         let sz = self.sizes[idx];
                         let mt = self.mtimes[idx];
                         let stale = (self.flags[idx] & FLAG_METADATA_STALE) != 0;
-                        self.mark_tombstone_slot(old_slot);
-                        let f = if stale || ev.kind == UsnChangeKind::Create {
-                            ev.flags | FLAG_METADATA_STALE
+                        let same_location = self.parents[idx] == resolved_parent
+                            && self.display_name(old_slot).eq_ignore_ascii_case(&ev.name);
+                        if ev.kind == UsnChangeKind::Create && !is_dir && !ev.is_dir && !same_location
+                            && (self.flags[idx] & FLAG_TOMBSTONE) == 0
+                        {
+                            // New NTFS hard link at a distinct path for an existing live file_id.
+                            add_as_hard_link = true;
+                            let f = if stale {
+                                ev.flags | FLAG_METADATA_STALE
+                            } else {
+                                ev.flags
+                            };
+                            (sz, mt, f, None)
                         } else {
-                            ev.flags
-                        };
-                        (sz, mt, f, Some((old_slot, is_dir)))
+                            if old_slot != root_slot {
+                                self.mark_tombstone_slot(old_slot);
+                            }
+                            let f = if stale || ev.kind == UsnChangeKind::Create {
+                                ev.flags | FLAG_METADATA_STALE
+                            } else {
+                                ev.flags
+                            };
+                            (sz, mt, f, Some((old_slot, is_dir)))
+                        }
                     } else {
                         // Brand-new entry: never leave silent zero-valued metadata marked current!
                         (0, 0, ev.flags | FLAG_METADATA_STALE, None)
@@ -1171,7 +1323,14 @@ impl FileIndex {
                     init_mtime,
                     init_flags,
                 )?;
-                self.mft_to_slot[volume_idx].insert(ev.file_id, new_slot);
+                if add_as_hard_link {
+                    self.mft_extra_slots[volume_idx]
+                        .entry(ev.file_id)
+                        .or_default()
+                        .push(new_slot);
+                } else {
+                    self.mft_to_slot[volume_idx].insert(ev.file_id, new_slot);
+                }
 
                 // If a directory was renamed/moved, re-parent its live children to `new_slot`!
                 if let Some((old_slot, true)) = old_slot_to_reparent {
@@ -1190,7 +1349,8 @@ impl FileIndex {
                 Ok(true)
             }
             UsnChangeKind::DataModified | UsnChangeKind::BasicInfoChange => {
-                if let Some(&slot) = self.mft_to_slot[volume_idx].get(&ev.file_id) {
+                let all_slots = self.slots_for_file_id(volume_idx, ev.file_id);
+                for slot in all_slots {
                     if (self.flags[slot as usize] & FLAG_TOMBSTONE) == 0 {
                         if self.refresh_slot_metadata(slot, provider, path_buf) {
                             report.metadata_refreshed += 1;
@@ -1211,7 +1371,8 @@ impl FileIndex {
                         | USN_REASON_HARD_LINK_CHANGE))
                     != 0;
                 if invalidates_meta {
-                    if let Some(&slot) = self.mft_to_slot[volume_idx].get(&ev.file_id) {
+                    let all_slots = self.slots_for_file_id(volume_idx, ev.file_id);
+                    for slot in all_slots {
                         if (self.flags[slot as usize] & FLAG_TOMBSTONE) == 0 {
                             if self.refresh_slot_metadata(slot, provider, path_buf) {
                                 report.metadata_refreshed += 1;
@@ -1312,22 +1473,37 @@ impl FileIndex {
         }
 
         let committed_usn = self.volumes[volume_idx].last_usn;
+        let had_orphans_before = !self.pending_orphans[volume_idx].is_empty();
         let mut report = UsnApplyReport::default();
         let mut path_buf = String::with_capacity(256);
+        let mut max_processed_usn: Option<i64> = None;
 
         for ev in events {
             if ev.usn < committed_usn {
                 report.skipped_already_committed += 1;
                 continue;
             }
-            self.apply_single_usn_event(volume_idx, ev, provider, &mut path_buf, &mut report, true)?;
-            report.applied_events += 1;
+            let applied = self.apply_single_usn_event(
+                volume_idx,
+                ev,
+                provider,
+                &mut path_buf,
+                &mut report,
+                true,
+            )?;
+            if applied {
+                report.applied_events += 1;
+            }
+            max_processed_usn = Some(max_processed_usn.map_or(ev.usn, |m| m.max(ev.usn)));
             self.drain_resolvable_orphans(volume_idx, provider, &mut path_buf, &mut report)?;
         }
 
-        // Advance journal checkpoint ONLY AFTER all mutations succeeded.
-        let max_event_usn = events.iter().map(|e| e.usn).max().unwrap_or(committed_usn);
-        let new_last_usn = commit_next_usn.max(max_event_usn).max(committed_usn);
+        // Advance journal checkpoint ONLY AFTER all mutations succeeded, strictly past the
+        // highest processed USN so replaying the exact same batch is a true idempotent no-op.
+        let min_next_usn = max_processed_usn
+            .map(|u| u.saturating_add(1))
+            .unwrap_or(committed_usn);
+        let new_last_usn = commit_next_usn.max(min_next_usn).max(committed_usn);
         let v = &mut self.volumes[volume_idx];
         if v.journal_id == 0 {
             v.journal_id = live_journal.journal_id;
@@ -1336,6 +1512,10 @@ impl FileIndex {
         v.last_usn = new_last_usn;
         if !self.pending_orphans[volume_idx].is_empty() {
             v.sync_state = VolumeSyncState::Partial;
+        } else if v.sync_state == VolumeSyncState::Partial
+            && (had_orphans_before || report.resolved_orphans > 0)
+        {
+            v.sync_state = VolumeSyncState::InSync;
         }
 
         self.version = self.version.wrapping_add(1);
@@ -1366,7 +1546,7 @@ impl FileIndex {
         };
         let commit_next = events
             .iter()
-            .map(|e| e.usn)
+            .map(|e| e.usn.saturating_add(1))
             .max()
             .unwrap_or(vol.last_usn);
         self.apply_usn_handoff(volume_idx, live_journal, events, commit_next, provider)
@@ -1506,6 +1686,7 @@ impl FileIndex {
 
         let mut new_volumes = Vec::with_capacity(self.volumes.len());
         let mut new_mft_maps = Vec::with_capacity(self.mft_to_slot.len());
+        let mut new_extra_maps = Vec::with_capacity(self.mft_extra_slots.len());
         let mut new_pending_renames = Vec::with_capacity(self.pending_renames.len());
         let mut new_pending_orphans = Vec::with_capacity(self.pending_orphans.len());
 
@@ -1520,14 +1701,37 @@ impl FileIndex {
             v.root_slot = remapped_root;
             new_volumes.push(v);
 
-            let map = self.mft_to_slot[vi]
+            let mut map: FxHashMap<u64, u32> = self.mft_to_slot[vi]
                 .iter()
                 .filter_map(|(&fid, &old_slot)| {
                     let ns = *remap.get(old_slot as usize)?;
                     (ns != ROOT_PARENT).then_some((fid, ns))
                 })
                 .collect();
+
+            let mut extra_map: FxHashMap<u64, Vec<u32>> = FxHashMap::default();
+            for (&fid, old_slots) in &self.mft_extra_slots[vi] {
+                let mut live_extra: Vec<u32> = old_slots
+                    .iter()
+                    .filter_map(|&os| {
+                        let ns = *remap.get(os as usize)?;
+                        (ns != ROOT_PARENT).then_some(ns)
+                    })
+                    .collect();
+                if live_extra.is_empty() {
+                    continue;
+                }
+                if !map.contains_key(&fid) {
+                    let promoted = live_extra.remove(0);
+                    map.insert(fid, promoted);
+                }
+                if !live_extra.is_empty() {
+                    extra_map.insert(fid, live_extra);
+                }
+            }
+
             new_mft_maps.push(map);
+            new_extra_maps.push(extra_map);
 
             let renames = self.pending_renames[vi]
                 .iter()
@@ -1548,6 +1752,7 @@ impl FileIndex {
 
         rebuilt.volumes = new_volumes;
         rebuilt.mft_to_slot = new_mft_maps;
+        rebuilt.mft_extra_slots = new_extra_maps;
         rebuilt.pending_renames = new_pending_renames;
         rebuilt.pending_orphans = new_pending_orphans;
         rebuilt.version = self.version.wrapping_add(1);
@@ -2232,5 +2437,241 @@ mod tests {
         assert_eq!(fresh_report.total_matches, 1);
         assert_eq!(fresh_report.results[0].name, "report.pdf");
         assert_eq!(fresh_report.results[0].size, 250_000);
+    }
+
+    #[test]
+    fn usn_replay_is_idempotent_protects_root_slot_and_tracks_hard_links() {
+        let cp = UsnJournalCheckpoint {
+            journal_id: 777,
+            first_usn: 0,
+            next_usn: 100,
+        };
+        let recs = vec![
+            // Malformed/unusual non-dot record with file_id == 5 must NEVER overwrite root_slot!
+            RawFileRecord {
+                file_id: NTFS_ROOT_RECORD_ID,
+                parent_id: NTFS_ROOT_RECORD_ID,
+                name: "ImpostorRoot".to_owned(),
+                size: 0,
+                mtime_unix_secs: 1,
+                flags: FLAG_IS_DIR,
+            },
+            RawFileRecord {
+                file_id: 20,
+                parent_id: NTFS_ROOT_RECORD_ID,
+                name: "Sys".to_owned(),
+                size: 0,
+                mtime_unix_secs: 1,
+                flags: FLAG_IS_DIR,
+            },
+            // Two NTFS hard links sharing file_id = 30!
+            RawFileRecord {
+                file_id: 30,
+                parent_id: NTFS_ROOT_RECORD_ID,
+                name: "link_a.dll".to_owned(),
+                size: 100,
+                mtime_unix_secs: 10,
+                flags: 0,
+            },
+            RawFileRecord {
+                file_id: 30,
+                parent_id: 20,
+                name: "link_b.dll".to_owned(),
+                size: 100,
+                mtime_unix_secs: 10,
+                flags: 0,
+            },
+        ];
+
+        let mut idx = FileIndex::from_mft_records('C', recs, Some(cp));
+        assert!(idx.validate_invariants().is_ok());
+        assert_eq!(idx.slots_for_file_id(0, 30).len(), 2);
+
+        // 1. Idempotent batch replay: applying batch twice must skip ALL events on second call.
+        let batch = vec![UsnChangeEvent {
+            usn: 120,
+            file_id: 40,
+            parent_id: NTFS_ROOT_RECORD_ID,
+            name: "once.txt".to_owned(),
+            is_dir: false,
+            flags: 0,
+            reason: USN_REASON_FILE_CREATE,
+            kind: UsnChangeKind::Create,
+        }];
+        let r1 = idx.apply_usn_events_with_metadata(0, &batch, None).unwrap();
+        assert_eq!(r1.applied_events, 1);
+        assert_eq!(r1.skipped_already_committed, 0);
+        assert_eq!(idx.volumes()[0].last_usn, 121);
+
+        let r2 = idx.apply_usn_events_with_metadata(0, &batch, None).unwrap();
+        assert_eq!(r2.applied_events, 0);
+        assert_eq!(r2.skipped_already_committed, 1);
+
+        // 2. USN Delete on NTFS_ROOT_RECORD_ID (5) must NOT tombstone root_slot or wipe volume.
+        idx.apply_usn_events_with_metadata(
+            0,
+            &[UsnChangeEvent {
+                usn: 130,
+                file_id: NTFS_ROOT_RECORD_ID,
+                parent_id: NTFS_ROOT_RECORD_ID,
+                name: ".".to_owned(),
+                is_dir: true,
+                flags: FLAG_IS_DIR,
+                reason: 0,
+                kind: UsnChangeKind::Delete,
+            }],
+            None,
+        )
+        .unwrap();
+        idx.compact_tombstones();
+        assert_eq!(idx.volumes().len(), 1);
+        assert_eq!(idx.slots_for_file_id(0, 30).len(), 2);
+
+        // 3. Hard-link DataModified updates BOTH links; Delete tombstones BOTH links.
+        struct LinkMeta;
+        impl MetadataProvider for LinkMeta {
+            fn fetch_metadata(&self, _path: &str) -> Result<EntryMetadata, std::io::Error> {
+                Ok(EntryMetadata {
+                    size: 9999,
+                    mtime_unix_secs: 555,
+                    flags: Some(FLAG_HIDDEN),
+                })
+            }
+        }
+        idx.apply_usn_events_with_metadata(
+            0,
+            &[UsnChangeEvent {
+                usn: 140,
+                file_id: 30,
+                parent_id: NTFS_ROOT_RECORD_ID,
+                name: "link_a.dll".to_owned(),
+                is_dir: false,
+                flags: 0,
+                reason: USN_REASON_DATA_EXTEND,
+                kind: UsnChangeKind::DataModified,
+            }],
+            Some(&LinkMeta),
+        )
+        .unwrap();
+        for s in idx.slots_for_file_id(0, 30) {
+            assert_eq!(idx.entry_size(s), Some(9999));
+            assert_ne!(idx.entry_flags(s).unwrap() & FLAG_HIDDEN, 0);
+        }
+
+        idx.apply_usn_events_with_metadata(
+            0,
+            &[UsnChangeEvent {
+                usn: 150,
+                file_id: 30,
+                parent_id: NTFS_ROOT_RECORD_ID,
+                name: "link_a.dll".to_owned(),
+                is_dir: false,
+                flags: 0,
+                reason: 0,
+                kind: UsnChangeKind::Delete,
+            }],
+            None,
+        )
+        .unwrap();
+        assert!(idx.slots_for_file_id(0, 30).is_empty());
+        idx.compact_tombstones();
+        assert_eq!(idx.tombstone_count(), 0);
+        // Neither link_a.dll nor link_b.dll may remain ghosted after compaction.
+        for s in 0..idx.len() as u32 {
+            assert!(!idx.display_name(s).contains("link_"));
+        }
+    }
+
+    #[test]
+    fn orphan_accounting_sync_recovery_fs_attrs_and_atomic_mft_volume_add() {
+        let cp = UsnJournalCheckpoint {
+            journal_id: 88,
+            first_usn: 0,
+            next_usn: 10,
+        };
+        let mut idx = FileIndex::from_mft_records('C', Vec::new(), Some(cp));
+        assert_eq!(idx.volume_sync_state(0), Some(VolumeSyncState::InSync));
+
+        // Queued orphan must NOT be counted in `applied_events` and marks volume Partial.
+        let r_orphan = idx
+            .apply_usn_events_with_metadata(
+                0,
+                &[UsnChangeEvent {
+                    usn: 20,
+                    file_id: 101,
+                    parent_id: 100, // parent not yet created
+                    name: "child.txt".to_owned(),
+                    is_dir: false,
+                    flags: 0,
+                    reason: USN_REASON_FILE_CREATE,
+                    kind: UsnChangeKind::Create,
+                }],
+                None,
+            )
+            .unwrap();
+        assert_eq!(r_orphan.applied_events, 0);
+        assert_eq!(r_orphan.queued_orphans, 1);
+        assert_eq!(idx.volume_sync_state(0), Some(VolumeSyncState::Partial));
+
+        // Creating parent 100 resolves the orphan and restores `VolumeSyncState::InSync`!
+        let r_parent = idx
+            .apply_usn_events_with_metadata(
+                0,
+                &[UsnChangeEvent {
+                    usn: 21,
+                    file_id: 100,
+                    parent_id: NTFS_ROOT_RECORD_ID,
+                    name: "Parent".to_owned(),
+                    is_dir: true,
+                    flags: FLAG_IS_DIR,
+                    reason: USN_REASON_FILE_CREATE,
+                    kind: UsnChangeKind::Create,
+                }],
+                None,
+            )
+            .unwrap();
+        assert_eq!(r_parent.applied_events, 1);
+        assert_eq!(r_parent.resolved_orphans, 1);
+        assert_eq!(idx.unresolved_orphan_count(0), 0);
+        assert_eq!(idx.volume_sync_state(0), Some(VolumeSyncState::InSync));
+
+        // FsMetadataProvider must return populated `flags: Some(...)` for real filesystem paths.
+        let dir = std::env::temp_dir().join(format!("kanso_fsmeta_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let meta = FsMetadataProvider
+            .fetch_metadata(&dir.to_string_lossy())
+            .expect("fetch dir metadata");
+        assert!(meta.flags.is_some());
+        assert_ne!(meta.flags.unwrap() & FLAG_IS_DIR, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Atomic try_add_mft_volume rollback: oversized name mid-loop leaves index completely unchanged.
+        let before_len = idx.len();
+        let before_vols = idx.volumes().len();
+        let bad_recs = vec![
+            RawFileRecord {
+                file_id: 200,
+                parent_id: NTFS_ROOT_RECORD_ID,
+                name: "ok_before_err.txt".to_owned(),
+                size: 1,
+                mtime_unix_secs: 1,
+                flags: 0,
+            },
+            RawFileRecord {
+                file_id: 201,
+                parent_id: NTFS_ROOT_RECORD_ID,
+                name: "x".repeat(u16::MAX as usize + 5),
+                size: 1,
+                mtime_unix_secs: 1,
+                flags: 0,
+            },
+        ];
+        assert!(idx
+            .try_add_mft_volume('D', bad_recs, None, VolumeSyncState::Offline)
+            .is_err());
+        assert_eq!(idx.len(), before_len);
+        assert_eq!(idx.volumes().len(), before_vols);
+        assert!(idx.validate_invariants().is_ok());
     }
 }

@@ -656,6 +656,7 @@ pub fn hydrate_snapshot_bytes(data: &[u8]) -> Result<FileIndex, PersistenceError
     // Validate cycle freedom of the entire parent graph in O(n) before returning.
     validate_parent_graph_acyclic(&parents)?;
 
+    let mft_extra_slots = (0..volume_count).map(|_| FxHashMap::default()).collect();
     let pending_renames = (0..volume_count).map(|_| FxHashMap::default()).collect();
     let pending_orphans = (0..volume_count).map(|_| Vec::new()).collect();
 
@@ -672,6 +673,7 @@ pub fn hydrate_snapshot_bytes(data: &[u8]) -> Result<FileIndex, PersistenceError
         ext_table,
         volumes,
         mft_to_slot,
+        mft_extra_slots,
         pending_renames,
         pending_orphans,
         index_id: crate::store::next_index_id(),
