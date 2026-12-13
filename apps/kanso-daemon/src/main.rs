@@ -469,17 +469,69 @@ fn sync_shell_visibility_and_work_area(cfg: &ReplacementTaskbarConfig) {
     }
 }
 
+/// Wakeable shutdown coordinator shared across daemon background workers so clean exit
+/// interrupts sleeping workers immediately and allows joining them before restoring the shell.
+#[derive(Clone)]
+struct ShutdownSignal {
+    inner: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl ShutdownSignal {
+    fn new() -> Self {
+        Self {
+            inner: Arc::new((Mutex::new(false), Condvar::new())),
+        }
+    }
+
+    fn signal(&self) {
+        let (lock, cvar) = &*self.inner;
+        let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *stopped = true;
+        cvar.notify_all();
+    }
+
+    /// Sleeps up to `dur` or wakes immediately on shutdown. Returns `true` while still running.
+    fn sleep_or_exit(&self, dur: Duration) -> bool {
+        let (lock, cvar) = &*self.inner;
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if *guard {
+            return false;
+        }
+        let (guard, _) = cvar
+            .wait_timeout(guard, dur)
+            .unwrap_or_else(|e| e.into_inner());
+        !*guard
+    }
+}
+
+/// Joins all daemon background workers cleanly before running the shell-restoration callback
+/// so no worker thread can re-hide `Shell_TrayWnd` or re-apply `SPI_SETWORKAREA` after exit.
+fn shutdown_workers_before_restore(
+    running: &AtomicBool,
+    shutdown: &ShutdownSignal,
+    worker_handles: Vec<std::thread::JoinHandle<()>>,
+    restore_fn: impl FnOnce(),
+) {
+    running.store(false, Ordering::Release);
+    shutdown.signal();
+    for handle in worker_handles {
+        let _ = handle.join();
+    }
+    restore_fn();
+}
+
 /// Coalescing background worker that executes `SPI_SETWORKAREA` + `SPIF_SENDCHANGE` off the UI
 /// thread so switching layouts, edges, or dragging sliders in Studio never stalls rendering.
 struct ShellSyncWorker {
     pending: Arc<(Mutex<Option<(ReplacementTaskbarConfig, bool)>>, Condvar)>,
+    handle: Option<std::thread::JoinHandle<()>>,
 }
 
 impl ShellSyncWorker {
     fn spawn(running: Arc<AtomicBool>) -> Self {
         let pending = Arc::new((Mutex::new(None::<(ReplacementTaskbarConfig, bool)>), Condvar::new()));
         let shared = pending.clone();
-        let _ = std::thread::Builder::new()
+        let handle = std::thread::Builder::new()
             .name("kanso-shell-sync".to_owned())
             .spawn(move || {
                 let (lock, cvar) = &*shared;
@@ -506,8 +558,9 @@ impl ShellSyncWorker {
                         sync_shell_visibility_and_work_area(&cfg);
                     }
                 }
-            });
-        Self { pending }
+            })
+            .ok();
+        Self { pending, handle }
     }
 
     fn request(&self, cfg: &ReplacementTaskbarConfig, invalidate_cache: bool) {
@@ -524,6 +577,13 @@ impl ShellSyncWorker {
         if let Ok(mut guard) = lock.lock() {
             *guard = None;
             cvar.notify_all();
+        }
+    }
+
+    fn shutdown(&mut self) {
+        self.wake_for_exit();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
         }
     }
 }
@@ -597,6 +657,7 @@ fn entry_signature(entries: &[TaskbarEntry]) -> Vec<(String, String, bool, bool,
         .collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_desktop_poller(
     hwnd_raw: isize,
     excluded_hwnds: Vec<isize>,
@@ -605,8 +666,9 @@ fn spawn_desktop_poller(
     shared_order: Arc<Mutex<Vec<String>>>,
     shared_entries: Arc<Mutex<Vec<TaskbarEntry>>>,
     running: Arc<AtomicBool>,
-) {
-    let _ = std::thread::Builder::new()
+    shutdown: ShutdownSignal,
+) -> Option<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new()
         .name("kanso-desktop-poller".to_owned())
         .spawn(move || {
             init_com_apartment();
@@ -685,9 +747,12 @@ fn spawn_desktop_poller(
                 }
 
                 tick = tick.wrapping_add(1);
-                std::thread::sleep(Duration::from_millis(250));
+                if !shutdown.sleep_or_exit(Duration::from_millis(250)) {
+                    break;
+                }
             }
-        });
+        })
+        .ok()
 }
 
 /// Dedicated WinRT GSMTC media worker thread so cross-process COM IPC never stalls
@@ -699,8 +764,8 @@ fn spawn_media_worker(
     cmd_rx: mpsc::Receiver<MediaCommand>,
     media_enabled: Arc<AtomicBool>,
     running: Arc<AtomicBool>,
-) {
-    let _ = std::thread::Builder::new()
+) -> Option<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new()
         .name("kanso-media-worker".to_owned())
         .spawn(move || {
             init_com_mta();
@@ -737,7 +802,8 @@ fn spawn_media_worker(
                     OverlayWindow::post_wake(hwnd_raw);
                 }
             }
-        });
+        })
+        .ok()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -752,8 +818,9 @@ fn spawn_backdrop_capturer(
     shared_notch_backdrop: Arc<Mutex<BackdropFrame>>,
     notch_backdrop_gen: Arc<AtomicU64>,
     running: Arc<AtomicBool>,
-) {
-    let _ = std::thread::Builder::new()
+    shutdown: ShutdownSignal,
+) -> Option<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new()
         .name("kanso-backdrop-capturer".to_owned())
         .spawn(move || {
             let mut capturer = DesktopStripCapturer::new();
@@ -768,7 +835,9 @@ fn spawn_backdrop_capturer(
                 // Invariant #3: pause continuous capture whenever overlays are visible in screenshots
                 // to prevent feedback loops.
                 if !cfg.hide_in_screenshots {
-                    std::thread::sleep(Duration::from_millis(100));
+                    if !shutdown.sleep_or_exit(Duration::from_millis(100)) {
+                        break;
+                    }
                     continue;
                 }
 
@@ -778,7 +847,9 @@ fn spawn_backdrop_capturer(
                 if !capture_bar && !capture_notch {
                     last_bgra.clear();
                     last_notch_bgra.clear();
-                    std::thread::sleep(Duration::from_millis(100));
+                    if !shutdown.sleep_or_exit(Duration::from_millis(100)) {
+                        break;
+                    }
                     continue;
                 }
 
@@ -841,7 +912,9 @@ fn spawn_backdrop_capturer(
                 let mut slept = 0u64;
                 while slept < sleep_ms && running.load(Ordering::Acquire) {
                     let step = (sleep_ms - slept).min(24);
-                    std::thread::sleep(Duration::from_millis(step));
+                    if !shutdown.sleep_or_exit(Duration::from_millis(step)) {
+                        break;
+                    }
                     slept += step;
                     let fg = shell::foreground_window_id();
                     if pacer.fg_changed(fg) {
@@ -850,7 +923,8 @@ fn spawn_backdrop_capturer(
                     }
                 }
             }
-        });
+        })
+        .ok()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -864,8 +938,9 @@ fn spawn_auto_hide_monitor(
     shared_backdrop: Arc<Mutex<BackdropFrame>>,
     backdrop_gen: Arc<AtomicU64>,
     running: Arc<AtomicBool>,
-) {
-    let _ = std::thread::Builder::new()
+    shutdown: ShutdownSignal,
+) -> Option<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new()
         .name("kanso-auto-hide".to_owned())
         .spawn(move || {
             let started = Instant::now();
@@ -910,7 +985,10 @@ fn spawn_auto_hide_monitor(
                         let _ = tx.send(WorkerMsg::AutoHideChanged(true));
                         OverlayWindow::post_wake(hwnd_raw);
                     }
-                    std::thread::sleep(Duration::from_millis(if notch_watch { 20 } else { 60 }));
+                    if !shutdown.sleep_or_exit(Duration::from_millis(if notch_watch { 20 } else { 60 }))
+                    {
+                        break;
+                    }
                     continue;
                 }
 
@@ -950,9 +1028,12 @@ fn spawn_auto_hide_monitor(
                     AutoHideTransition::Unchanged => {}
                 }
 
-                std::thread::sleep(Duration::from_millis(16));
+                if !shutdown.sleep_or_exit(Duration::from_millis(16)) {
+                    break;
+                }
             }
-        });
+        })
+        .ok()
 }
 
 fn build_tray_context_menu() -> Vec<MenuItem> {
@@ -1197,7 +1278,8 @@ fn main() {
         }
     });
 
-    let shell_sync = ShellSyncWorker::spawn(running.clone());
+    let shutdown = ShutdownSignal::new();
+    let mut shell_sync = ShellSyncWorker::spawn(running.clone());
     let (tx, rx) = mpsc::channel::<WorkerMsg>();
     let (media_cmd_tx, media_cmd_rx) = mpsc::channel::<MediaCommand>();
     let hwnd_raw = window.hwnd_raw();
@@ -1214,7 +1296,8 @@ fn main() {
         OverlayWindow::post_wake(hwnd_raw);
     });
 
-    spawn_desktop_poller(
+    let mut worker_handles = Vec::new();
+    if let Some(h) = spawn_desktop_poller(
         hwnd_raw,
         excluded_hwnds,
         tx.clone(),
@@ -1222,15 +1305,20 @@ fn main() {
         shared_order.clone(),
         shared_entries.clone(),
         running.clone(),
-    );
-    spawn_media_worker(
+        shutdown.clone(),
+    ) {
+        worker_handles.push(h);
+    }
+    if let Some(h) = spawn_media_worker(
         hwnd_raw,
         tx.clone(),
         media_cmd_rx,
         notch_media_enabled.clone(),
         running.clone(),
-    );
-    spawn_backdrop_capturer(
+    ) {
+        worker_handles.push(h);
+    }
+    if let Some(h) = spawn_backdrop_capturer(
         hwnd_raw,
         shared_config.clone(),
         shared_notch_config.clone(),
@@ -1241,8 +1329,11 @@ fn main() {
         shared_notch_backdrop.clone(),
         notch_backdrop_gen.clone(),
         running.clone(),
-    );
-    spawn_auto_hide_monitor(
+        shutdown.clone(),
+    ) {
+        worker_handles.push(h);
+    }
+    if let Some(h) = spawn_auto_hide_monitor(
         hwnd_raw,
         tx,
         shared_config.clone(),
@@ -1252,7 +1343,10 @@ fn main() {
         shared_backdrop.clone(),
         backdrop_gen.clone(),
         running.clone(),
-    );
+        shutdown.clone(),
+    ) {
+        worker_handles.push(h);
+    }
 
     let mut entries: Vec<TaskbarEntry> = Vec::new();
     let mut telemetry = SystemMetricsSnapshot::deterministic_default();
@@ -1919,11 +2013,18 @@ fn main() {
         }
     }
 
+    // Signal and join ALL background workers (especially shell-mutating `kanso-shell-sync` and
+    // `kanso-desktop-poller`) BEFORE restoring the native Windows taskbar so no in-flight worker
+    // can re-hide `Shell_TrayWnd` or re-apply `SPI_SETWORKAREA` after restoration.
     running.store(false, Ordering::Release);
-    shell_sync.wake_for_exit();
-    // Invariant #4: unhook keyboard hook strictly on process exit, then restore native taskbar.
-    hotkeys::stop_win_number_hook();
-    shell::restore_native_taskbar_now();
+    shutdown.signal();
+    drop(media_cmd_tx);
+    shell_sync.shutdown();
+    shutdown_workers_before_restore(&running, &shutdown, worker_handles, || {
+        // Invariant #4: unhook keyboard hook strictly on process exit, then restore native taskbar.
+        hotkeys::stop_win_number_hook();
+        shell::restore_native_taskbar_now();
+    });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2256,5 +2357,60 @@ mod tests {
         entries[1].is_focused = !entries[1].is_focused;
         let sig_after = entry_signature(&entries);
         assert_ne!(sig_before, sig_after);
+    }
+
+    #[test]
+    fn clean_shutdown_joins_workers_before_taskbar_restore() {
+        let running = Arc::new(AtomicBool::new(true));
+        let shutdown = ShutdownSignal::new();
+        let restored = Arc::new(AtomicBool::new(false));
+        let mutated_after_restore = Arc::new(AtomicBool::new(false));
+        let worker_ticks = Arc::new(AtomicUsize::new(0));
+
+        // Simulate a shell-mutating poller worker that sleeps via `ShutdownSignal` and would
+        // flag an error if it ever executed after `restore_fn` ran.
+        let r_flag = running.clone();
+        let s_sig = shutdown.clone();
+        let rest_clone = restored.clone();
+        let err_clone = mutated_after_restore.clone();
+        let ticks_clone = worker_ticks.clone();
+        let worker = std::thread::spawn(move || {
+            while r_flag.load(Ordering::Acquire) {
+                ticks_clone.fetch_add(1, Ordering::AcqRel);
+                if rest_clone.load(Ordering::Acquire) {
+                    err_clone.store(true, Ordering::Release);
+                }
+                // Intentionally long sleep: shutdown must wake it immediately instead of waiting 5s.
+                if !s_sig.sleep_or_exit(Duration::from_secs(5)) {
+                    break;
+                }
+            }
+            if rest_clone.load(Ordering::Acquire) {
+                err_clone.store(true, Ordering::Release);
+            }
+        });
+
+        // Wait until worker has executed at least one tick and entered sleep_or_exit.
+        while worker_ticks.load(Ordering::Acquire) == 0 {
+            std::thread::yield_now();
+        }
+        std::thread::sleep(Duration::from_millis(15));
+
+        let started = Instant::now();
+        let rest_for_cb = restored.clone();
+        shutdown_workers_before_restore(&running, &shutdown, vec![worker], move || {
+            rest_for_cb.store(true, Ordering::Release);
+        });
+        let elapsed = started.elapsed();
+
+        assert!(restored.load(Ordering::Acquire), "restore callback must execute");
+        assert!(
+            !mutated_after_restore.load(Ordering::Acquire),
+            "no worker thread may run after taskbar restoration"
+        );
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "shutdown must wake sleeping workers immediately, took {elapsed:?}"
+        );
     }
 }
