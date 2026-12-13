@@ -294,6 +294,17 @@ impl GpuResources {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct TextCacheKey {
+    text: String,
+    size_tenths: u32,
+    weight: u16,
+    align: u8,
+    tabular_nums: bool,
+}
+
+const MAX_TEXT_LAYOUT_CACHE: usize = 256;
+
 /// Hardware-accelerated D3D11 Liquid Glass + Direct2D + DirectComposition overlay renderer.
 pub struct D2dOverlayRenderer {
     hwnd: HWND,
@@ -306,6 +317,11 @@ pub struct D2dOverlayRenderer {
     icon_recovery_store: HashMap<String, (u32, Vec<u8>)>,
     last_backdrop: Option<(u32, u32, Vec<u8>)>,
     text_formats: HashMap<TextFormatKey, IDWriteTextFormat>,
+    /// Cached DirectWrite layouts + measured `(w, h)` so `measure_text` and `draw_text`
+    /// reuse the same COM object instead of allocating UTF-16 + `IDWriteTextLayout` twice per label.
+    text_layout_cache: HashMap<TextCacheKey, (IDWriteTextLayout, f32, f32)>,
+    utf16_scratch: Vec<u16>,
+    pill_scratch: Vec<(Rect, f32, GlassAppearance)>,
     width_px: u32,
     height_px: u32,
     scale: f32,
@@ -350,6 +366,9 @@ impl D2dOverlayRenderer {
             icon_recovery_store: HashMap::new(),
             last_backdrop: None,
             text_formats: HashMap::new(),
+            text_layout_cache: HashMap::new(),
+            utf16_scratch: Vec::with_capacity(128),
+            pill_scratch: Vec::with_capacity(8),
             width_px,
             height_px,
             scale,
@@ -744,46 +763,74 @@ impl D2dOverlayRenderer {
         }
     }
 
-    fn build_text_layout(
+    fn text_cache_key(text: &str, style: TextStyle) -> TextCacheKey {
+        TextCacheKey {
+            text: text.to_owned(),
+            size_tenths: (style.size_pt * 10.0).round() as u32,
+            weight: style.weight,
+            align: match style.align {
+                TextAlign::Leading => 0,
+                TextAlign::Center => 1,
+                TextAlign::Trailing => 2,
+            },
+            tabular_nums: style.tabular_nums,
+        }
+    }
+
+    fn get_or_build_cached_text_layout(
         &mut self,
         text: &str,
         style: TextStyle,
-        max_w: f32,
-        max_h: f32,
-    ) -> Option<IDWriteTextLayout> {
+    ) -> Option<(IDWriteTextLayout, f32, f32)> {
+        let key = Self::text_cache_key(text, style);
+        if let Some(entry) = self.text_layout_cache.get(&key) {
+            return Some(entry.clone());
+        }
+
         let fmt = self.get_or_create_text_format(style)?;
-        let utf16: Vec<u16> = text.encode_utf16().collect();
-        // SAFETY: Creating a DirectWrite layout and optionally applying OpenType `'tnum'`.
-        unsafe {
+        self.utf16_scratch.clear();
+        self.utf16_scratch.extend(text.encode_utf16());
+
+        // SAFETY: Creating a DirectWrite layout from `utf16_scratch`, optionally applying `'tnum'`,
+        // and measuring its metrics once for both layout and rendering.
+        let built = unsafe {
             let layout = self
                 .dwrite
-                .CreateTextLayout(&utf16, &fmt, max_w.max(1.0), max_h.max(1.0))
+                .CreateTextLayout(&self.utf16_scratch, &fmt, 4096.0, 256.0)
                 .ok()?;
             if style.tabular_nums
                 && let Some(ref typo) = self.tabular_typography
             {
                 let range = DWRITE_TEXT_RANGE {
                     startPosition: 0,
-                    length: utf16.len() as u32,
+                    length: self.utf16_scratch.len() as u32,
                 };
                 let _ = layout.SetTypography(typo, range);
             }
-            Some(layout)
-        }
-    }
-
-    /// Measures exact rendered `(width_pt, height_pt)` via DirectWrite `IDWriteTextLayout::GetMetrics`.
-    #[must_use]
-    pub fn measure_text(&mut self, text: &str, style: TextStyle) -> (f32, f32) {
-        if let Some(layout) = self.build_text_layout(text, style, 4096.0, 256.0) {
             let mut metrics = DWRITE_TEXT_METRICS::default();
-            // SAFETY: Querying DirectWrite layout metrics for `layout`.
-            if unsafe { layout.GetMetrics(&mut metrics) }.is_ok() {
-                return (
+            let (w, h) = if layout.GetMetrics(&mut metrics).is_ok() {
+                (
                     (metrics.widthIncludingTrailingWhitespace.ceil() + 2.0).max(8.0),
                     metrics.height.ceil().max((style.size_pt * 1.25).ceil()),
-                );
-            }
+                )
+            } else {
+                estimate_text_size(text, style)
+            };
+            (layout, w, h)
+        };
+
+        if self.text_layout_cache.len() >= MAX_TEXT_LAYOUT_CACHE {
+            self.text_layout_cache.clear();
+        }
+        self.text_layout_cache.insert(key, built.clone());
+        Some(built)
+    }
+
+    /// Measures exact rendered `(width_pt, height_pt)` via cached DirectWrite `IDWriteTextLayout::GetMetrics`.
+    #[must_use]
+    pub fn measure_text(&mut self, text: &str, style: TextStyle) -> (f32, f32) {
+        if let Some((_, w, h)) = self.get_or_build_cached_text_layout(text, style) {
+            return (w, h);
         }
         estimate_text_size(text, style)
     }
@@ -817,25 +864,25 @@ impl D2dOverlayRenderer {
     }
 
     fn draw_glass_pills_range(
-        &self,
+        &mut self,
         commands: &[DrawCmd],
         canvas_w_pt: f32,
         canvas_h_pt: f32,
         y_offset_pt: f32,
         opacity: f32,
     ) -> bool {
-        let pills: Vec<(Rect, f32, GlassAppearance)> = commands
-            .iter()
-            .filter_map(|c| match c {
-                DrawCmd::GlassPill {
-                    rect,
-                    radius,
-                    appearance,
-                } => Some((*rect, *radius, *appearance)),
-                _ => None,
-            })
-            .collect();
-        if pills.is_empty() {
+        self.pill_scratch.clear();
+        for c in commands {
+            if let DrawCmd::GlassPill {
+                rect,
+                radius,
+                appearance,
+            } = c
+            {
+                self.pill_scratch.push((*rect, *radius, *appearance));
+            }
+        }
+        if self.pill_scratch.is_empty() {
             return true;
         }
         let Some(ref gpu) = self.gpu else {
@@ -856,7 +903,7 @@ impl D2dOverlayRenderer {
             canvas_h_pt,
             y_offset_pt,
             opacity,
-            &pills,
+            &self.pill_scratch,
         )
     }
 
@@ -1080,12 +1127,13 @@ impl D2dOverlayRenderer {
         style: TextStyle,
         opacity: f32,
     ) {
-        let Some(layout) = self.build_text_layout(text, style, rect.w.max(1.0), rect.h.max(1.0))
-        else {
+        let Some((layout, _, _)) = self.get_or_build_cached_text_layout(text, style) else {
             return;
         };
-        // SAFETY: Drawing text layout inside an active `BeginDraw()` frame using our reused solid brush.
+        // SAFETY: Updating box bounds on our cached DirectWrite layout and drawing with reused brush.
         unsafe {
+            let _ = layout.SetMaxWidth(rect.w.max(1.0));
+            let _ = layout.SetMaxHeight(rect.h.max(1.0));
             solid_brush.SetColor(&to_d2d_color(style.color, opacity));
             dc.DrawTextLayout(
                 Vector2 {

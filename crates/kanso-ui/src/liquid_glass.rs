@@ -6,18 +6,19 @@
 
 use std::ffi::c_void;
 
+use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::{D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, ID3DBlob};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_SHADER_RESOURCE, D3D11_BLEND_DESC,
     D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD, D3D11_BUFFER_DESC,
     D3D11_COLOR_WRITE_ENABLE_ALL, D3D11_COMPARISON_NEVER, D3D11_CPU_ACCESS_WRITE,
-    D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_MAP_WRITE_DISCARD, D3D11_MAPPED_SUBRESOURCE,
-    D3D11_RENDER_TARGET_BLEND_DESC, D3D11_SAMPLER_DESC, D3D11_TEXTURE_ADDRESS_CLAMP,
-    D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_DYNAMIC, D3D11_VIEWPORT,
-    ID3D11BlendState, ID3D11Buffer, ID3D11Device, ID3D11DeviceContext, ID3D11PixelShader,
-    ID3D11RenderTargetView, ID3D11SamplerState, ID3D11ShaderResourceView, ID3D11Texture2D,
-    ID3D11VertexShader,
+    D3D11_CULL_NONE, D3D11_FILL_SOLID, D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_MAP_WRITE_DISCARD,
+    D3D11_MAPPED_SUBRESOURCE, D3D11_RASTERIZER_DESC, D3D11_RENDER_TARGET_BLEND_DESC,
+    D3D11_SAMPLER_DESC, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+    D3D11_USAGE_DYNAMIC, D3D11_VIEWPORT, ID3D11BlendState, ID3D11Buffer, ID3D11Device,
+    ID3D11DeviceContext, ID3D11PixelShader, ID3D11RasterizerState, ID3D11RenderTargetView,
+    ID3D11SamplerState, ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::core::{PCSTR, Result as WinResult};
@@ -137,14 +138,15 @@ float4 ps_main(VSOut i) : SV_TARGET {
     float2 disp_uv = (grad * disp_px) / max(canvas_pt, float2(1.0, 1.0));
 
     float blur_pt = blur_vib_op.x;
-    float3 col;
+    // Sample the 13-tap blurred base once, then apply lightweight chromatic channel dispersion
+    // (15 texture fetches instead of 39 per bevel pixel) with identical optical prism caustics.
+    float3 col = sampleBlurred(refract_uv, blur_pt, canvas_pt);
     if (disp_px > 0.08) {
-        float r_ch = sampleBlurred(refract_uv + disp_uv, blur_pt, canvas_pt).r;
-        float g_ch = sampleBlurred(refract_uv,           blur_pt, canvas_pt).g;
-        float b_ch = sampleBlurred(refract_uv - disp_uv, blur_pt, canvas_pt).b;
-        col = float3(r_ch, g_ch, b_ch);
-    } else {
-        col = sampleBlurred(refract_uv, blur_pt, canvas_pt);
+        float r_shift = backdropTex.Sample(linearClamp, saturate(refract_uv + disp_uv)).r;
+        float b_shift = backdropTex.Sample(linearClamp, saturate(refract_uv - disp_uv)).b;
+        float disp_mix = saturate(disp_px * 0.16 + 0.35);
+        col.r = lerp(col.r, r_shift, disp_mix);
+        col.b = lerp(col.b, b_shift, disp_mix);
     }
 
     // Apple-style backdrop vibrancy
@@ -217,6 +219,7 @@ pub struct LiquidGlassPass {
     cbuf: ID3D11Buffer,
     sampler: ID3D11SamplerState,
     blend: ID3D11BlendState,
+    rasterizer: ID3D11RasterizerState,
     backdrop_tex: Option<(u32, u32, ID3D11Texture2D, ID3D11ShaderResourceView)>,
 }
 
@@ -307,12 +310,23 @@ impl LiquidGlassPass {
             device.CreateBlendState(&blend_desc, Some(&mut blend))?;
             let blend = blend.expect("blend state");
 
+            let rast_desc = D3D11_RASTERIZER_DESC {
+                FillMode: D3D11_FILL_SOLID,
+                CullMode: D3D11_CULL_NONE,
+                ScissorEnable: true.into(),
+                ..Default::default()
+            };
+            let mut rasterizer: Option<ID3D11RasterizerState> = None;
+            device.CreateRasterizerState(&rast_desc, Some(&mut rasterizer))?;
+            let rasterizer = rasterizer.expect("rasterizer state");
+
             Self {
                 vs,
                 ps,
                 cbuf,
                 sampler,
                 blend,
+                rasterizer,
                 backdrop_tex: None,
             }
         };
@@ -430,6 +444,7 @@ impl LiquidGlassPass {
                 MaxDepth: 1.0,
             };
             ctx.RSSetViewports(Some(&[vp]));
+            ctx.RSSetState(&self.rasterizer);
             ctx.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
             ctx.OMSetBlendState(&self.blend, None, 0xFFFF_FFFF);
             ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
@@ -440,7 +455,27 @@ impl LiquidGlassPass {
             ctx.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
             ctx.PSSetConstantBuffers(0, Some(&[Some(self.cbuf.clone())]));
 
+            let sx = width_px as f32 / canvas_w_pt.max(1.0);
+            let sy = height_px as f32 / canvas_h_pt.max(1.0);
+            // Ambient drop shadow decays below 0.002 by ~20 pt; pad scissor generously.
+            const SHADOW_PAD_PT: f32 = 22.0;
+
             for &(rect, radius, app) in pills {
+                let py = rect.y + y_offset_pt;
+                let left = ((rect.x - SHADOW_PAD_PT) * sx).floor() as i32;
+                let top = ((py - SHADOW_PAD_PT) * sy).floor() as i32;
+                let right = ((rect.x + rect.w + SHADOW_PAD_PT) * sx).ceil() as i32;
+                let bottom = ((py + rect.h + SHADOW_PAD_PT + 4.0) * sy).ceil() as i32;
+                let scissor = RECT {
+                    left: left.clamp(0, width_px as i32),
+                    top: top.clamp(0, height_px as i32),
+                    right: right.clamp(0, width_px as i32),
+                    bottom: bottom.clamp(0, height_px as i32),
+                };
+                if scissor.right <= scissor.left || scissor.bottom <= scissor.top {
+                    continue;
+                }
+
                 let tint = app.tint.to_f32_array();
                 let rim = app.specular_rim.to_f32_array();
                 let border = app.border.to_f32_array();
@@ -451,7 +486,7 @@ impl LiquidGlassPass {
                         1.0 / (bw as f32).max(1.0),
                         1.0 / (bh as f32).max(1.0),
                     ],
-                    pill_rect: [rect.x, rect.y + y_offset_pt, rect.w, rect.h],
+                    pill_rect: [rect.x, py, rect.w, rect.h],
                     optics: [radius, app.bevel_pt, app.refraction, app.dispersion],
                     blur_vib_op: [
                         app.blur_sigma_pt,
@@ -481,11 +516,13 @@ impl LiquidGlassPass {
                         1,
                     );
                     ctx.Unmap(&self.cbuf, 0);
+                    ctx.RSSetScissorRects(Some(&[scissor]));
                     ctx.Draw(3, 0);
                 }
             }
 
-            // Unbind RTV/SRV cleanly before Direct2D draws on top of the same backbuffer.
+            // Unbind RTV/SRV/scissor cleanly before Direct2D draws on top of the same backbuffer.
+            ctx.RSSetState(None);
             ctx.PSSetShaderResources(0, Some(&[None]));
             ctx.OMSetRenderTargets(None, None);
         }
