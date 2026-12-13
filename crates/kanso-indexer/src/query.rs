@@ -84,20 +84,20 @@ impl ParsedQuery {
         for token in raw.split_whitespace() {
             if let Some(neg) = token.strip_prefix('!') {
                 if !neg.is_empty() {
-                    parsed.exclude_terms_lower.push(neg.to_ascii_lowercase());
+                    parsed.exclude_terms_lower.push(neg.to_lowercase());
                 }
                 continue;
             }
             if let Some(fuzzy) = token.strip_prefix('~') {
                 parsed.force_fuzzy = true;
                 if !fuzzy.is_empty() {
-                    parsed.terms_lower.push(fuzzy.to_ascii_lowercase());
+                    parsed.terms_lower.push(fuzzy.to_lowercase());
                 }
                 continue;
             }
             if let Some((k, v)) = token.split_once(':') {
                 let kl = k.to_ascii_lowercase();
-                let vl = v.to_ascii_lowercase();
+                let vl = v.to_lowercase();
                 match kl.as_str() {
                     "ext" => {
                         for ext in vl.split([';', ',']) {
@@ -122,8 +122,10 @@ impl ParsedQuery {
                         }
                     }
                     "path" | "in" => {
-                        if !vl.is_empty() {
-                            parsed.path_terms_lower.push(vl);
+                        let normalized = vl.replace('/', "\\");
+                        let trimmed = normalized.trim_end_matches('\\');
+                        if !trimmed.is_empty() {
+                            parsed.path_terms_lower.push(trimmed.to_owned());
                         }
                         continue;
                     }
@@ -143,12 +145,13 @@ impl ParsedQuery {
                 }
             }
 
-            let lower = token.to_ascii_lowercase();
+            let lower = token.to_lowercase();
             if lower.contains('\\') || lower.contains('/') {
                 let normalized = lower.replace('/', "\\");
                 if let Some((dir_part, file_part)) = normalized.rsplit_once('\\') {
-                    if !dir_part.is_empty() {
-                        parsed.path_terms_lower.push(dir_part.to_owned());
+                    let dir_trimmed = dir_part.trim_end_matches('\\');
+                    if !dir_trimmed.is_empty() {
+                        parsed.path_terms_lower.push(dir_trimmed.to_owned());
                     }
                     if !file_part.is_empty() {
                         parsed.terms_lower.push(file_part.to_owned());
@@ -256,32 +259,49 @@ fn parse_mtime_filter(s: &str, now_unix_secs: u32) -> Option<MtimeFilter> {
             unix_secs: threshold,
         });
     }
-    // Parse YYYY-MM-DD roughly to Unix epoch seconds via Howard Hinnant's civil-from-days formula.
+    // Parse YYYY-MM-DD strictly with calendar-day and year-range validation via Howard Hinnant's formula.
     let parts: Vec<&str> = rest.split('-').collect();
     if parts.len() == 3 {
         let y: i64 = parts[0].parse().ok()?;
         let m: i64 = parts[1].parse().ok()?;
         let d: i64 = parts[2].parse().ok()?;
-        if (1..=12).contains(&m) && (1..=31).contains(&d) {
-            let y_adj = y - i64::from(m <= 2);
-            let era = y_adj.div_euclid(400);
-            let yoe = y_adj - era * 400;
-            let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
-            let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-            let days = era * 146_097 + doe - 719_468;
-            let secs = (days * 86_400).clamp(0, u32::MAX as i64) as u32;
-            return Some(MtimeFilter {
-                cmp,
-                unix_secs: secs,
-            });
+        if !(1..=9999).contains(&y) || !(1..=12).contains(&m) {
+            return None;
         }
+        let max_day = match m {
+            1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+            4 | 6 | 9 | 11 => 30,
+            2 => {
+                if (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0) {
+                    29
+                } else {
+                    28
+                }
+            }
+            _ => return None,
+        };
+        if !(1..=max_day).contains(&d) {
+            return None;
+        }
+        let y_adj = y - i64::from(m <= 2);
+        let era = y_adj.div_euclid(400);
+        let yoe = y_adj - era * 400;
+        let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        let days = era * 146_097 + doe - 719_468;
+        let secs = days.saturating_mul(86_400).clamp(0, u32::MAX as i64) as u32;
+        return Some(MtimeFilter {
+            cmp,
+            unix_secs: secs,
+        });
     }
     None
 }
 
-/// Zero-allocation boundary-aware subsequence fuzzy scorer over lowercased ASCII bytes.
+/// Boundary-aware subsequence fuzzy scorer over lowercased UTF-8 strings.
 ///
-/// Rewards prefix matches, consecutive character streaks, and word boundaries (`_`, `-`, `.`, ` `).
+/// Uses a zero-allocation ASCII fast path and `char`-level matching for non-ASCII UTF-8 so
+/// multi-byte codepoints can never falsely match across split bytes.
 #[inline]
 #[must_use]
 pub fn fuzzy_score(lower_name: &[u8], lower_query: &[u8]) -> Option<i32> {
@@ -292,21 +312,64 @@ pub fn fuzzy_score(lower_name: &[u8], lower_query: &[u8]) -> Option<i32> {
         return None;
     }
 
-    let mut qi = 0usize;
+    if lower_name.is_ascii() && lower_query.is_ascii() {
+        let mut qi = 0usize;
+        let mut score: i32 = 0;
+        let mut prev_match_idx: Option<usize> = None;
+        let mut streak = 0i32;
+
+        for (ni, &nb) in lower_name.iter().enumerate() {
+            if nb == lower_query[qi] {
+                score += 16;
+                if ni == 0 {
+                    score += 24;
+                } else {
+                    let prev = lower_name[ni - 1];
+                    if matches!(prev, b'_' | b'-' | b'.' | b' ') {
+                        score += 18;
+                    }
+                }
+                if let Some(pm) = prev_match_idx {
+                    if ni == pm + 1 {
+                        streak += 1;
+                        score += 12 + streak * 4;
+                    } else {
+                        streak = 0;
+                        score -= ((ni - pm - 1) as i32).min(8);
+                    }
+                }
+                prev_match_idx = Some(ni);
+                qi += 1;
+                if qi == lower_query.len() {
+                    let tail_penalty = (lower_name.len() - lower_query.len()) as i32;
+                    return Some(score - tail_penalty.min(32));
+                }
+            }
+        }
+        return None;
+    }
+
+    // Unicode-safe `char`-boundary matching.
+    let name_str = std::str::from_utf8(lower_name).ok()?;
+    let query_str = std::str::from_utf8(lower_query).ok()?;
+    let mut query_chars = query_str.chars();
+    let mut target = query_chars.next()?;
+    let mut query_len_chars = 1usize;
+    let mut name_len_chars = 0usize;
     let mut score: i32 = 0;
     let mut prev_match_idx: Option<usize> = None;
+    let mut prev_char: Option<char> = None;
     let mut streak = 0i32;
+    let mut matched_all = false;
 
-    for (ni, &nb) in lower_name.iter().enumerate() {
-        if nb == lower_query[qi] {
+    for (ni, nc) in name_str.chars().enumerate() {
+        name_len_chars += 1;
+        if !matched_all && nc == target {
             score += 16;
             if ni == 0 {
                 score += 24;
-            } else {
-                let prev = lower_name[ni - 1];
-                if matches!(prev, b'_' | b'-' | b'.' | b' ') {
-                    score += 18;
-                }
+            } else if matches!(prev_char, Some('_' | '-' | '.' | ' ')) {
+                score += 18;
             }
             if let Some(pm) = prev_match_idx {
                 if ni == pm + 1 {
@@ -318,15 +381,22 @@ pub fn fuzzy_score(lower_name: &[u8], lower_query: &[u8]) -> Option<i32> {
                 }
             }
             prev_match_idx = Some(ni);
-            qi += 1;
-            if qi == lower_query.len() {
-                // Prefer tighter / shorter filenames on equal boundary scores.
-                let tail_penalty = (lower_name.len() - lower_query.len()) as i32;
-                return Some(score - tail_penalty.min(32));
+            if let Some(next_q) = query_chars.next() {
+                target = next_q;
+                query_len_chars += 1;
+            } else {
+                matched_all = true;
             }
         }
+        prev_char = Some(nc);
     }
-    None
+
+    if matched_all {
+        let tail_penalty = name_len_chars.saturating_sub(query_len_chars) as i32;
+        Some(score - tail_penalty.min(32))
+    } else {
+        None
+    }
 }
 
 /// Single search result row hydrated lazily for the top `K` matches.
@@ -890,11 +960,14 @@ fn build_ancestor_bitset(index: &FileIndex, path_terms_lower: &[String]) -> Vec<
     let mut direct_match = vec![0u64; words];
     let mut ancestor_match = vec![0u64; words];
 
-    // Pre-extract the trailing segment of each path filter so we only reconstruct full paths
-    // for directories whose leaf actually matches the final path segment (skips ~99% of dirs!).
+    // Pre-extract the trailing non-empty segment of each path filter so we only reconstruct full
+    // paths for directories whose leaf actually matches the final path segment (skips ~99% of dirs!).
     let leaf_gates: Vec<&str> = path_terms_lower
         .iter()
-        .map(|t| t.rsplit('\\').next().unwrap_or(t.as_str()))
+        .map(|t| {
+            let trimmed = t.trim_end_matches('\\');
+            trimmed.rsplit('\\').next().unwrap_or(trimmed)
+        })
         .collect();
     let single_leaf_only = path_terms_lower.len() == 1 && !path_terms_lower[0].contains('\\');
 
@@ -912,10 +985,18 @@ fn build_ancestor_bitset(index: &FileIndex, path_terms_lower: &[String]) -> Vec<
         let leaf = std::str::from_utf8(index.lower_name_bytes(slot as u32)).unwrap_or("");
         let matched = if single_leaf_only {
             leaf.contains(leaf_gates[0])
-        } else if leaf_gates.iter().any(|g| !g.is_empty() && leaf.contains(g)) {
+        } else if leaf_gates
+            .iter()
+            .any(|g| g.is_empty() || leaf.contains(g))
+        {
             index.resolve_path(slot as u32, &mut path_buf);
-            path_buf.make_ascii_lowercase();
-            path_terms_lower.iter().all(|t| path_buf.contains(t.as_str()))
+            let lower_path = if path_buf.is_ascii() {
+                path_buf.make_ascii_lowercase();
+                std::borrow::Cow::Borrowed(path_buf.as_str())
+            } else {
+                std::borrow::Cow::Owned(path_buf.to_lowercase())
+            };
+            path_terms_lower.iter().all(|t| lower_path.contains(t.as_str()))
         } else {
             false
         };
@@ -1083,5 +1164,46 @@ mod tests {
         assert!(!complete.cancelled);
         assert_eq!(complete.total_matches, expected.total_matches);
         assert_eq!(complete.results, expected.results);
+    }
+
+    #[test]
+    fn path_forward_slashes_trailing_backslashes_dates_and_unicode_work() {
+        let mut idx = FileIndex::new();
+        let root = idx.try_push_entry(ROOT_PARENT, "C:", 0, 0, FLAG_IS_DIR).unwrap();
+        let src = idx.try_push_entry(root, "src", 0, 0, FLAG_IS_DIR).unwrap();
+        let sub = idx.try_push_entry(src, "Sub", 0, 0, FLAG_IS_DIR).unwrap();
+        let _ = idx.try_push_entry(sub, "Über.txt", 128, 1_740_000_000, 0).unwrap();
+        let _ = idx.try_push_entry(sub, "à©.txt", 64, 1_740_000_000, 0).unwrap();
+
+        let mut session = SearchSession::with_workers(1);
+
+        // 1. `path:` / `in:` with forward slashes and trailing backslashes.
+        let r_fwd = session.search(&idx, "path:src/sub", SearchMode::Auto, SortOrder::Relevance, 10, None);
+        assert_eq!(r_fwd.total_matches, 2);
+
+        let r_trail = session.search(&idx, "path:C:\\", SearchMode::Auto, SortOrder::Relevance, 10, None);
+        assert!(r_trail.total_matches >= 2);
+
+        let r_in = session.search(&idx, "in:\\src\\sub\\", SearchMode::Auto, SortOrder::Relevance, 10, None);
+        assert_eq!(r_in.total_matches, 2);
+
+        // 2. Unicode case-folding: "über" matches "Über.txt" and display_name preserves "Über.txt".
+        let r_uni = session.search(&idx, "über", SearchMode::Auto, SortOrder::Relevance, 10, None);
+        assert_eq!(r_uni.total_matches, 1);
+        assert_eq!(r_uni.results[0].name, "Über.txt");
+
+        // 3. Multi-byte UTF-8 fuzzy matching must NOT match split UTF-8 bytes ("é" vs "à©").
+        assert!(fuzzy_score("à©.txt".as_bytes(), "é".as_bytes()).is_none());
+        assert!(fuzzy_score("über.txt".as_bytes(), "übt".as_bytes()).is_some());
+
+        // 4. `dm:` extreme years and invalid calendar dates must be rejected without overflow/panic.
+        let p_overflow = ParsedQuery::parse("dm:999999999999999-01-01", 1_750_000_000);
+        assert!(p_overflow.mtime_filter.is_none());
+        let p_bad_feb = ParsedQuery::parse("dm:2025-02-31", 1_750_000_000);
+        assert!(p_bad_feb.mtime_filter.is_none());
+        let p_non_leap = ParsedQuery::parse("dm:2025-02-29", 1_750_000_000);
+        assert!(p_non_leap.mtime_filter.is_none());
+        let p_leap = ParsedQuery::parse("dm:2024-02-29", 1_750_000_000);
+        assert!(p_leap.mtime_filter.is_some());
     }
 }

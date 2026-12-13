@@ -87,25 +87,35 @@ pub fn index_volume(
     };
 
     if use_mft {
-        let scan = scan_volume_raw_mft(drive_letter)?;
-        let diag = scan.diagnostics.clone();
-        let is_complete = diag.completeness == ScanCompleteness::Complete
-            && !scan.journal_invalidated_during_scan();
-        let backend_used = diag.backend.as_str();
-        let index = FileIndex::from_mft_scan_result(drive_letter, scan)?;
-        let entries = index.len();
-        return Ok((
-            index,
-            IndexBuildInfo {
-                backend_used,
-                elevated,
-                entries,
-                skipped_dirs: 0,
-                is_complete,
-                mft_diagnostics: Some(diag),
-                crawl_diagnostics: None,
-            },
-        ));
+        match scan_volume_raw_mft(drive_letter) {
+            Ok(scan) => {
+                let diag = scan.diagnostics.clone();
+                let is_complete = diag.completeness == ScanCompleteness::Complete
+                    && !scan.journal_invalidated_during_scan();
+                let backend_used = diag.backend.as_str();
+                let index = FileIndex::from_mft_scan_result(drive_letter, scan)?;
+                let entries = index.len();
+                return Ok((
+                    index,
+                    IndexBuildInfo {
+                        backend_used,
+                        elevated,
+                        entries,
+                        skipped_dirs: 0,
+                        is_complete,
+                        mft_diagnostics: Some(diag),
+                        crawl_diagnostics: None,
+                    },
+                ));
+            }
+            // In Auto mode, gracefully fall back to unprivileged parallel crawling on non-NTFS
+            // volumes (e.g. FAT32/exFAT -> InvalidVolumeGeometry) or restricted handles.
+            Err(
+                kanso_win32::MftError::InvalidVolumeGeometry { .. }
+                | kanso_win32::MftError::AccessDenied { .. },
+            ) if mode == IndexerMode::Auto => {}
+            Err(err) => return Err(err.into()),
+        }
     }
 
     if mode == IndexerMode::UsnEnum {

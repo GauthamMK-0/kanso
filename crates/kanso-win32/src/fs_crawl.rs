@@ -503,7 +503,7 @@ mod win_imp {
     use super::*;
     use std::ffi::OsString;
     use std::mem::MaybeUninit;
-    use std::os::windows::ffi::OsStringExt;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use std::ptr;
     use windows_sys::Win32::Foundation::{
         CloseHandle, ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_FILES,
@@ -517,7 +517,8 @@ mod win_imp {
         FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE,
         FILE_NOTIFY_CHANGE_SIZE, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
         FIND_FIRST_EX_LARGE_FETCH, FindClose, FindExInfoBasic, FindExSearchNameMatch,
-        FindFirstFileExW, FindNextFileW, OPEN_EXISTING, ReadDirectoryChangesW, WIN32_FIND_DATAW,
+        FindFirstFileExW, FindNextFileW, GetFullPathNameW, OPEN_EXISTING, ReadDirectoryChangesW,
+        WIN32_FIND_DATAW,
     };
     use windows_sys::Win32::System::IO::{
         CancelIoEx, CreateIoCompletionPort, GetQueuedCompletionStatus, OVERLAPPED,
@@ -536,16 +537,72 @@ mod win_imp {
     }
 
     fn to_extended_pattern(dir: &Path) -> Vec<u16> {
-        let s = dir.to_string_lossy();
-        let trimmed = s.trim_end_matches(['\\', '/']);
-        let full = if trimmed.starts_with(r"\\?\") || trimmed.starts_with(r"\\.\") {
-            format!("{trimmed}\\*")
-        } else if let Some(unc_tail) = trimmed.strip_prefix(r"\\") {
-            format!(r"\\?\UNC\{unc_tail}\*")
+        let mut raw_wide: Vec<u16> = dir.as_os_str().encode_wide().collect();
+        // Resolve relative paths and normalize `/` -> `\` in UTF-16 without `to_string_lossy`
+        // (preserving any unpaired UTF-16 surrogates cleanly).
+        let already_prefixed = raw_wide.starts_with(&[
+            b'\\' as u16,
+            b'\\' as u16,
+            b'?' as u16,
+            b'\\' as u16,
+        ]) || raw_wide.starts_with(&[
+            b'\\' as u16,
+            b'\\' as u16,
+            b'.' as u16,
+            b'\\' as u16,
+        ]);
+
+        let resolved: Vec<u16> = if already_prefixed {
+            raw_wide
         } else {
-            format!(r"\\?\{trimmed}\*")
+            raw_wide.push(0);
+            // SAFETY: Querying required buffer length for `GetFullPathNameW` with NUL-terminated input.
+            let needed = unsafe { GetFullPathNameW(raw_wide.as_ptr(), 0, ptr::null_mut(), ptr::null_mut()) };
+            if needed > 0 {
+                let mut buf = vec![0u16; needed as usize + 1];
+                // SAFETY: `buf` has capacity `needed + 1` UTF-16 units.
+                let written = unsafe {
+                    GetFullPathNameW(
+                        raw_wide.as_ptr(),
+                        buf.len() as u32,
+                        buf.as_mut_ptr(),
+                        ptr::null_mut(),
+                    )
+                };
+                if written > 0 && (written as usize) < buf.len() {
+                    buf.truncate(written as usize);
+                    buf
+                } else {
+                    raw_wide.pop();
+                    raw_wide.into_iter().map(|c| if c == b'/' as u16 { b'\\' as u16 } else { c }).collect()
+                }
+            } else {
+                raw_wide.pop();
+                raw_wide.into_iter().map(|c| if c == b'/' as u16 { b'\\' as u16 } else { c }).collect()
+            }
         };
-        full.encode_utf16().chain(std::iter::once(0)).collect()
+
+        let mut trimmed = resolved.as_slice();
+        while trimmed.last().is_some_and(|&c| c == b'\\' as u16 || c == b'/' as u16) {
+            trimmed = &trimmed[..trimmed.len() - 1];
+        }
+
+        let mut out = Vec::with_capacity(trimmed.len() + 12);
+        let is_prefixed = trimmed.starts_with(&[b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16])
+            || trimmed.starts_with(&[b'\\' as u16, b'\\' as u16, b'.' as u16, b'\\' as u16]);
+        if is_prefixed {
+            out.extend_from_slice(trimmed);
+        } else if let Some(unc_tail) = trimmed.strip_prefix(&[b'\\' as u16, b'\\' as u16]) {
+            out.extend("\\\\?\\UNC\\".encode_utf16());
+            out.extend_from_slice(unc_tail);
+        } else {
+            out.extend("\\\\?\\".encode_utf16());
+            out.extend_from_slice(trimmed);
+        }
+        out.push(b'\\' as u16);
+        out.push(b'*' as u16);
+        out.push(0);
+        out
     }
 
     pub fn read_dir_win32(
@@ -1141,5 +1198,19 @@ mod tests {
         watcher2.stop();
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parallel_crawler_handles_relative_and_forward_slash_paths() {
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let fwd_path = PathBuf::from(manifest_dir.to_string_lossy().replace('\\', "/"));
+        let tree_fwd = crawl_directory_parallel(&fwd_path, 2)
+            .expect("crawl with forward-slash path must succeed");
+        assert!(tree_fwd.entries.iter().any(|e| e.name == "Cargo.toml"));
+
+        // Relative path "." must resolve cleanly via GetFullPathNameW instead of failing `\\?\.`.
+        let tree_rel = crawl_directory_parallel(Path::new("."), 2)
+            .expect("crawl with relative path '.' must succeed");
+        assert!(!tree_rel.entries.is_empty());
     }
 }

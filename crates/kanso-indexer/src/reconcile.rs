@@ -45,7 +45,6 @@ pub struct DirectorySyncController {
     watcher_buffer_bytes: usize,
     overflow_count: usize,
     reconciliation_count: usize,
-    buffered_during_reconcile: Vec<DirectoryWatchEvent>,
     needs_followup_rescan: bool,
 }
 
@@ -66,7 +65,6 @@ impl DirectorySyncController {
                 watcher_buffer_bytes: DEFAULT_WATCHER_BUFFER_BYTES,
                 overflow_count: 0,
                 reconciliation_count: 0,
-                buffered_during_reconcile: Vec::new(),
                 needs_followup_rescan: false,
             },
             info,
@@ -121,15 +119,18 @@ impl DirectorySyncController {
         match event.kind {
             WatchEventKind::Overflow => {
                 self.overflow_count += 1;
-                // Grow recommended buffer size (capped at 4 MiB) so watcher restart avoids repeat overflows.
+                // Grow recommended buffer size (capped at 4 MiB) and request a watcher restart
+                // whenever the buffer actually expanded so callers apply the larger ring buffer.
+                let prev_bytes = self.watcher_buffer_bytes;
                 self.watcher_buffer_bytes = (self.watcher_buffer_bytes * 2).min(4 * 1024 * 1024);
+                let grew = self.watcher_buffer_bytes > prev_bytes;
                 if self.state == DirectorySyncState::Reconciling {
                     self.needs_followup_rescan = true;
                 } else {
                     self.state = DirectorySyncState::NeedsRescan;
                 }
                 WatchAction::ScheduleRescan {
-                    restart_watcher: false,
+                    restart_watcher: grew,
                 }
             }
             WatchEventKind::Error => {
@@ -144,7 +145,6 @@ impl DirectorySyncController {
             }
             _ => {
                 if self.state == DirectorySyncState::Reconciling {
-                    self.buffered_during_reconcile.push(event);
                     self.needs_followup_rescan = true;
                     WatchAction::None
                 } else {
@@ -159,11 +159,10 @@ impl DirectorySyncController {
     }
 
     /// Transitions into [`DirectorySyncState::Reconciling`] explicitly (useful when running the
-    /// crawl on a background thread while continuing to buffer incoming watch events).
+    /// crawl on a background thread while continuing to track overlapping watch events).
     pub fn begin_reconciliation(&mut self) {
         self.state = DirectorySyncState::Reconciling;
         self.needs_followup_rescan = false;
-        self.buffered_during_reconcile.clear();
     }
 
     /// Commits a freshly crawled `(FileIndex, IndexBuildInfo)` produced during reconciliation.
@@ -173,8 +172,7 @@ impl DirectorySyncController {
     pub fn finish_reconciliation(&mut self, fresh_index: FileIndex, info: &IndexBuildInfo) {
         self.index = fresh_index;
         self.reconciliation_count += 1;
-        if self.needs_followup_rescan || !self.buffered_during_reconcile.is_empty() {
-            self.buffered_during_reconcile.clear();
+        if self.needs_followup_rescan {
             self.needs_followup_rescan = false;
             self.state = DirectorySyncState::NeedsRescan;
         } else if info
@@ -188,13 +186,30 @@ impl DirectorySyncController {
         }
     }
 
-    /// Synchronously reconciles the index against `self.root`, looping if an overlapping overflow
-    /// occurred mid-scan.
+    /// Synchronously reconciles the index against `self.root`, resetting state to
+    /// [`DirectorySyncState::NeedsRescan`] if the crawl fails so the controller never sticks in
+    /// [`DirectorySyncState::Reconciling`].
     pub fn reconcile_now(&mut self, threads: Option<usize>) -> Result<IndexBuildInfo, IndexerError> {
-        self.begin_reconciliation();
-        let (fresh, info) = index_directory(&self.root, threads)?;
-        self.finish_reconciliation(fresh, &info);
-        Ok(info)
+        const MAX_PASSES: usize = 4;
+        let mut last_info = None;
+        for _ in 0..MAX_PASSES {
+            self.begin_reconciliation();
+            match index_directory(&self.root, threads) {
+                Ok((fresh, info)) => {
+                    self.finish_reconciliation(fresh, &info);
+                    last_info = Some(info);
+                    if self.state != DirectorySyncState::NeedsRescan {
+                        break;
+                    }
+                }
+                Err(err) => {
+                    self.state = DirectorySyncState::NeedsRescan;
+                    self.needs_followup_rescan = false;
+                    return Err(err);
+                }
+            }
+        }
+        Ok(last_info.expect("at least one reconciliation pass executes"))
     }
 }
 
@@ -234,7 +249,7 @@ mod tests {
         assert_eq!(
             action,
             WatchAction::ScheduleRescan {
-                restart_watcher: false
+                restart_watcher: true
             }
         );
         // Must NOT report index as current before reconciliation completes!
@@ -286,5 +301,28 @@ mod tests {
         assert_eq!(deleted.total_matches, 0);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reconcile_now_resets_state_to_needs_rescan_when_directory_fails() {
+        let dir = std::env::temp_dir().join(format!(
+            "kanso_reconcile_err_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("seed.txt"), "ok").unwrap();
+
+        let (mut ctrl, _) = DirectorySyncController::build(dir.clone(), Some(1)).unwrap();
+        assert_eq!(ctrl.state(), DirectorySyncState::InSync);
+
+        // Remove the directory so reconcile_now fails with RootNotFound.
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(ctrl.reconcile_now(Some(1)).is_err());
+        assert_eq!(
+            ctrl.state(),
+            DirectorySyncState::NeedsRescan,
+            "failed reconcile_now must reset state to NeedsRescan instead of sticking in Reconciling"
+        );
     }
 }

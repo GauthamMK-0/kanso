@@ -734,11 +734,23 @@ impl FileIndex {
     ) -> Result<u32, IndexerError> {
         let slot = checked_slot_index(self.name_spans.len())?;
         let name_bytes = name.as_bytes();
-        let name_len = checked_name_len(name_bytes.len())?;
+        let orig_name_len = checked_name_len(name_bytes.len())?;
+
+        // Fast zero-allocation ASCII path; full Unicode case-folding for non-ASCII filenames.
+        let lower_unicode: Option<String> = if name.is_ascii() {
+            None
+        } else {
+            Some(name.to_lowercase())
+        };
+        let lower_byte_len = lower_unicode.as_ref().map_or(name_bytes.len(), String::len);
+        let name_len = checked_name_len(lower_byte_len)?;
         let lower_offset =
-            checked_slab_offset(self.name_lower_slab.len(), name_bytes.len() + 1)?;
-        let has_upper = name_bytes.iter().any(u8::is_ascii_uppercase);
-        let orig_offset = if has_upper {
+            checked_slab_offset(self.name_lower_slab.len(), lower_byte_len + 1)?;
+        let differs_from_lower = match lower_unicode {
+            Some(ref l) => l.as_bytes() != name_bytes,
+            None => name_bytes.iter().any(u8::is_ascii_uppercase),
+        };
+        let orig_offset = if differs_from_lower {
             Some(checked_slab_offset(
                 self.name_orig_slab.len(),
                 name_bytes.len(),
@@ -749,12 +761,16 @@ impl FileIndex {
 
         let is_dir = (base_flags & FLAG_IS_DIR) != 0;
 
-        self.name_lower_slab.reserve(name_bytes.len() + 1);
-        for &b in name_bytes {
-            if b.is_ascii_uppercase() {
-                self.name_lower_slab.push(b + 32);
-            } else {
-                self.name_lower_slab.push(b);
+        self.name_lower_slab.reserve(lower_byte_len + 1);
+        if let Some(ref lower_str) = lower_unicode {
+            self.name_lower_slab.extend_from_slice(lower_str.as_bytes());
+        } else {
+            for &b in name_bytes {
+                if b.is_ascii_uppercase() {
+                    self.name_lower_slab.push(b + 32);
+                } else {
+                    self.name_lower_slab.push(b);
+                }
             }
         }
         let lower_slice = &self.name_lower_slab[lower_offset as usize..];
@@ -773,7 +789,7 @@ impl FileIndex {
             self.orig_refs.push(OrigNameRef {
                 slot,
                 offset: orig_off,
-                len: name_len,
+                len: orig_name_len,
                 _pad: 0,
             });
         } else {
