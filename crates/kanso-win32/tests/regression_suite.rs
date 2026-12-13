@@ -235,12 +235,21 @@ fn telemetry_hotkeys_icons_backdrop_and_metrics() {
     assert_eq!(map_vk_to_taskbar_slot(0x3A), None);
     assert_eq!(map_vk_to_taskbar_slot(0x41), None);
 
-    // Icon downsampler edge cases
+    // Icon downsampler edge cases & overflow safety (#37)
     assert_eq!(downsample_rgba_box(&[], 0, 0, 2, 2).len(), 16);
+    assert!(downsample_rgba_box(&[], u32::MAX, 1, 2, 2).len() == 16);
+    assert!(downsample_rgba_box(&[255; 16], 65_536, 65_536, 2, 2).len() == 16);
+    assert!(downsample_rgba_box(&[255; 16], 2, 2, u32::MAX, u32::MAX).is_empty());
     let one = [10u8, 20, 30, 255];
     assert_eq!(downsample_rgba_box(&one, 1, 1, 1, 1), one);
     let odd_src = vec![180u8; 5 * 5 * 4];
     assert_eq!(downsample_rgba_box(&odd_src, 5, 5, 2, 2).len(), 16);
+
+    // Work-area extreme i32 bounds safety (#37)
+    let extreme = compute_reserved_work_area([0, i32::MIN, 1920, i32::MAX], true, 64);
+    assert_eq!(extreme[0], 0);
+    assert_eq!(extreme[1], i32::MIN);
+    assert!(extreme[3] <= i32::MAX);
 
     // .lnk stem extraction
     assert_eq!(extract_exe_stem_from_lnk_bytes(b""), None);

@@ -37,25 +37,43 @@ pub fn downsample_rgba_box(
     dst_w: u32,
     dst_h: u32,
 ) -> Vec<u8> {
-    if src_w == 0
-        || src_h == 0
-        || dst_w == 0
-        || dst_h == 0
-        || src.len() < (src_w * src_h * 4) as usize
-    {
-        return vec![0; (dst_w * dst_h * 4) as usize];
+    let Some(dst_needed) = (dst_w as usize)
+        .checked_mul(dst_h as usize)
+        .and_then(|px| px.checked_mul(4))
+    else {
+        return Vec::new();
+    };
+    if dst_w == 0 || dst_h == 0 {
+        return Vec::new();
+    }
+    let src_needed = (src_w as usize)
+        .checked_mul(src_h as usize)
+        .and_then(|px| px.checked_mul(4));
+    if src_w == 0 || src_h == 0 || src_needed.is_none_or(|n| src.len() < n) {
+        return vec![0; dst_needed];
     }
     if src_w == dst_w && src_h == dst_h {
-        return src[..(dst_w * dst_h * 4) as usize].to_vec();
+        return src[..dst_needed].to_vec();
     }
 
-    let mut dst = Vec::with_capacity((dst_w * dst_h * 4) as usize);
+    let mut dst = Vec::with_capacity(dst_needed);
+    let src_w64 = u64::from(src_w);
+    let src_h64 = u64::from(src_h);
+    let dst_w64 = u64::from(dst_w);
+    let dst_h64 = u64::from(dst_h);
+
     for dy in 0..dst_h {
-        let sy0 = (dy * src_h) / dst_h;
-        let sy1 = (((dy + 1) * src_h) / dst_h).max(sy0 + 1).min(src_h);
+        let dy64 = u64::from(dy);
+        let sy0 = ((dy64 * src_h64) / dst_h64) as usize;
+        let sy1 = (((dy64 + 1) * src_h64) / dst_h64)
+            .max(sy0 as u64 + 1)
+            .min(src_h64) as usize;
         for dx in 0..dst_w {
-            let sx0 = (dx * src_w) / dst_w;
-            let sx1 = (((dx + 1) * src_w) / dst_w).max(sx0 + 1).min(src_w);
+            let dx64 = u64::from(dx);
+            let sx0 = ((dx64 * src_w64) / dst_w64) as usize;
+            let sx1 = (((dx64 + 1) * src_w64) / dst_w64)
+                .max(sx0 as u64 + 1)
+                .min(src_w64) as usize;
 
             let mut sum_r: f32 = 0.0;
             let mut sum_g: f32 = 0.0;
@@ -64,8 +82,9 @@ pub fn downsample_rgba_box(
             let mut count: f32 = 0.0;
 
             for sy in sy0..sy1 {
+                let row_base = sy * (src_w as usize);
                 for sx in sx0..sx1 {
-                    let i = ((sy * src_w + sx) * 4) as usize;
+                    let i = (row_base + sx) * 4;
                     let a = f32::from(src[i + 3]) / 255.0;
                     sum_r += f32::from(src[i]) * a;
                     sum_g += f32::from(src[i + 1]) * a;

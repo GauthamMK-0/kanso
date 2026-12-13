@@ -193,6 +193,24 @@ fn d3d11_d2d_directcomposition_and_hlsl_liquid_glass_end_to_end() {
         .render(&layout.commands, 640.0, 76.8)
         .expect("render after resize");
 
+    // Issue #37 regression: overflowing pitch/dimensions, undersized buffers, and
+    // CreateTexture2D failures (>16384 max D3D11 dimension) must NEVER call UpdateSubresource
+    // against a stale mismatched texture or panic.
+    renderer.upload_backdrop_bgra(u32::MAX, 1, &[]);
+    renderer.upload_backdrop_bgra(0x4000_0001, 1, &[0u8; 64]);
+    renderer.upload_backdrop_bgra(65_536, 65_536, &[0u8; 64]);
+    renderer.upload_backdrop_bgra(32_768, 1, &vec![128u8; 32_768 * 4]);
+    renderer.upload_icon_rgba("overflow-icon".to_owned(), u32::MAX, &[]);
+    renderer.upload_icon_rgba("undersized-icon".to_owned(), 64, &[0u8; 16]);
+    assert!(!renderer.has_icon("overflow-icon"));
+    assert!(!renderer.has_icon("undersized-icon"));
+    // Valid backdrop upload + render still succeeds cleanly afterwards.
+    let valid_bgra = vec![200u8; 32 * 8 * 4];
+    renderer.upload_backdrop_bgra(32, 8, &valid_bgra);
+    renderer
+        .render(&layout.commands, 640.0, 76.8)
+        .expect("render after failed/valid backdrop uploads");
+
     // Also exercise Rect::contains edge boundary
     let r = Rect::new(10.0, 10.0, 20.0, 20.0);
     assert!(r.contains(10.0, 10.0));

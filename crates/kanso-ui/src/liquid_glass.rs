@@ -332,7 +332,12 @@ impl LiquidGlassPass {
         height: u32,
         bgra: &[u8],
     ) {
-        let needed = (width as usize) * (height as usize) * 4;
+        let Some(row_pitch) = width.checked_mul(4) else {
+            return;
+        };
+        let Some(needed) = (row_pitch as usize).checked_mul(height as usize) else {
+            return;
+        };
         if width == 0 || height == 0 || bgra.len() < needed {
             return;
         }
@@ -344,6 +349,10 @@ impl LiquidGlassPass {
         // SAFETY: Creating or updating our single reusable BGRA8 desktop strip texture.
         unsafe {
             if !reuse {
+                // Drop any previously cached mismatched-dimension texture before attempting
+                // recreation so a failed CreateTexture2D/CreateShaderResourceView can NEVER
+                // fall through into `UpdateSubresource` with a stale texture size.
+                self.backdrop_tex = None;
                 let desc = D3D11_TEXTURE2D_DESC {
                     Width: width,
                     Height: height,
@@ -373,13 +382,16 @@ impl LiquidGlassPass {
                     }
                 }
             }
-            if let Some((_, _, ref tex, _)) = self.backdrop_tex {
+            if let Some((tex_w, tex_h, ref tex, _)) = self.backdrop_tex {
+                if tex_w != width || tex_h != height {
+                    return;
+                }
                 ctx.UpdateSubresource(
                     tex,
                     0,
                     None,
                     bgra.as_ptr().cast::<c_void>(),
-                    width * 4,
+                    row_pitch,
                     0,
                 );
             }

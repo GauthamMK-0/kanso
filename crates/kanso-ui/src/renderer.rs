@@ -364,7 +364,12 @@ impl D2dOverlayRenderer {
 
     /// Uploads a raw top-down `BGRA8` desktop backdrop strip for Liquid Glass Snell refraction.
     pub fn upload_backdrop_bgra(&mut self, width: u32, height: u32, bgra: &[u8]) {
-        let needed = (width as usize) * (height as usize) * 4;
+        let Some(row_pitch) = width.checked_mul(4) else {
+            return;
+        };
+        let Some(needed) = (row_pitch as usize).checked_mul(height as usize) else {
+            return;
+        };
         if width == 0 || height == 0 || bgra.len() < needed {
             return;
         }
@@ -382,7 +387,12 @@ impl D2dOverlayRenderer {
 
     /// Uploads a straight-RGBA icon (`size × size`) into the premultiplied-BGRA GPU cache.
     pub fn upload_icon_rgba(&mut self, key: String, size: u32, rgba: &[u8]) {
-        let expected = (size as usize) * (size as usize) * 4;
+        let Some(row_pitch) = size.checked_mul(4) else {
+            return;
+        };
+        let Some(expected) = (row_pitch as usize).checked_mul(size as usize) else {
+            return;
+        };
         if size == 0 || rgba.len() < expected {
             return;
         }
@@ -399,7 +409,17 @@ impl D2dOverlayRenderer {
     }
 
     fn upload_premul_bgra_bitmap(&mut self, key: String, size: u32, premul_bgra: &[u8]) {
-        // SAFETY: Creating a premultiplied-BGRA GPU bitmap for crisp icon rendering.
+        let Some(pitch) = size.checked_mul(4) else {
+            return;
+        };
+        let Some(expected) = (pitch as usize).checked_mul(size as usize) else {
+            return;
+        };
+        if size == 0 || premul_bgra.len() < expected {
+            return;
+        }
+        // SAFETY: Creating a premultiplied-BGRA GPU bitmap for crisp icon rendering;
+        // `premul_bgra` is bounds-checked for at least `size * size * 4` bytes.
         unsafe {
             let props = D2D1_BITMAP_PROPERTIES1 {
                 pixelFormat: D2D1_PIXEL_FORMAT {
@@ -417,7 +437,7 @@ impl D2dOverlayRenderer {
                     height: size,
                 },
                 Some(premul_bgra.as_ptr().cast::<c_void>()),
-                size * 4,
+                pitch,
                 &props,
             ) {
                 self.icon_cache.insert(key, bmp);

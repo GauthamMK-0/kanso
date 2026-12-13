@@ -154,12 +154,28 @@ mod win_imp {
                     let _ = SetStretchBltMode(self.mem_dc, COLORONCOLOR);
                 }
                 if self.dst_w != dst_w || self.dst_h != dst_h || self.bits.is_null() {
+                    let Ok(width_i32) = i32::try_from(dst_w) else {
+                        return false;
+                    };
+                    let Ok(height_i32) = i32::try_from(dst_h) else {
+                        return false;
+                    };
+                    let Some(neg_height_i32) = height_i32.checked_neg() else {
+                        return false;
+                    };
+                    if (dst_w as usize)
+                        .checked_mul(dst_h as usize)
+                        .and_then(|px| px.checked_mul(4))
+                        .is_none()
+                    {
+                        return false;
+                    }
                     self.release_dib();
                     let bmi = BITMAPINFO {
                         bmiHeader: BITMAPINFOHEADER {
                             biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                            biWidth: dst_w as i32,
-                            biHeight: -(dst_h as i32), // top-down
+                            biWidth: width_i32,
+                            biHeight: neg_height_i32, // top-down
                             biPlanes: 1,
                             biBitCount: 32,
                             biCompression: BI_RGB,
@@ -210,19 +226,28 @@ mod win_imp {
             if src_w <= 0 || src_h <= 0 || dst_w == 0 || dst_h == 0 {
                 return false;
             }
+            let (Ok(dst_w_i32), Ok(dst_h_i32)) = (i32::try_from(dst_w), i32::try_from(dst_h)) else {
+                return false;
+            };
+            let Some(byte_len) = (dst_w as usize)
+                .checked_mul(dst_h as usize)
+                .and_then(|px| px.checked_mul(4))
+            else {
+                return false;
+            };
             if !self.ensure_ready(dst_w, dst_h) {
                 return false;
             }
 
             // SAFETY: Blits desktop strip into our persistent top-down DIB buffer (`byte_len` bytes).
             let ok = unsafe {
-                if src_w == dst_w as i32 && src_h == dst_h as i32 {
+                if src_w == dst_w_i32 && src_h == dst_h_i32 {
                     BitBlt(
                         self.mem_dc,
                         0,
                         0,
-                        dst_w as i32,
-                        dst_h as i32,
+                        dst_w_i32,
+                        dst_h_i32,
                         self.screen_dc,
                         x,
                         y,
@@ -233,8 +258,8 @@ mod win_imp {
                         self.mem_dc,
                         0,
                         0,
-                        dst_w as i32,
-                        dst_h as i32,
+                        dst_w_i32,
+                        dst_h_i32,
                         self.screen_dc,
                         x,
                         y,
@@ -248,8 +273,7 @@ mod win_imp {
                 return false;
             }
 
-            let byte_len = (dst_w as usize) * (dst_h as usize) * 4;
-            // SAFETY: `self.bits` points to `dst_w * dst_h * 4` valid bytes owned by `self.hbm`.
+            // SAFETY: `self.bits` points to `byte_len` valid bytes owned by `self.hbm`.
             let raw = unsafe { std::slice::from_raw_parts(self.bits, byte_len) };
 
             if !bgra_has_non_black(raw) {
@@ -296,6 +320,12 @@ mod win_imp {
         if src_w <= 0 || src_h <= 0 || dst_w == 0 || dst_h == 0 {
             return None;
         }
+        let (Ok(dst_w_i32), Ok(dst_h_i32)) = (i32::try_from(dst_w), i32::try_from(dst_h)) else {
+            return None;
+        };
+        let neg_dst_h_i32 = dst_h_i32.checked_neg()?;
+        let px_count = (dst_w as usize).checked_mul(dst_h as usize)?;
+        let rgba_len = px_count.checked_mul(4)?;
 
         // SAFETY: Allocates temporary screen/memory DCs + top-down 32bpp DIB section,
         // blits `[x, y, src_w, src_h]` -> `[dst_w, dst_h]`, and frees every GDI handle.
@@ -313,8 +343,8 @@ mod win_imp {
             let bmi = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {
                     biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: dst_w as i32,
-                    biHeight: -(dst_h as i32), // top-down
+                    biWidth: dst_w_i32,
+                    biHeight: neg_dst_h_i32, // top-down
                     biPlanes: 1,
                     biBitCount: 32,
                     biCompression: BI_RGB,
@@ -350,8 +380,8 @@ mod win_imp {
                 mem_dc,
                 0,
                 0,
-                dst_w as i32,
-                dst_h as i32,
+                dst_w_i32,
+                dst_h_i32,
                 screen_dc,
                 x,
                 y,
@@ -360,7 +390,6 @@ mod win_imp {
                 SRCCOPY,
             );
 
-            let px_count = (dst_w * dst_h) as usize;
             let copied = if ok != 0 {
                 std::slice::from_raw_parts(bits.cast::<u32>(), px_count).to_vec()
             } else {
@@ -376,7 +405,7 @@ mod win_imp {
                 return None;
             }
 
-            let mut rgba = Vec::with_capacity(px_count * 4);
+            let mut rgba = Vec::with_capacity(rgba_len);
             let mut any_non_black = false;
             for bgra in copied {
                 let b = (bgra & 0xFF) as u8;
@@ -410,5 +439,16 @@ mod tests {
         assert!(!bgra_has_non_black(&[0, 0, 0, 255, 0, 0, 0, 0]));
         assert!(bgra_has_non_black(&[0, 0, 0, 0, 12, 0, 0, 0]));
         assert!(bgra_has_non_black(&[0, 1, 0, 0]));
+    }
+
+    #[test]
+    fn capturer_rejects_overflowing_and_invalid_dimensions_cleanly() {
+        let mut cap = DesktopStripCapturer::new();
+        let mut buf = Vec::new();
+        assert!(!cap.capture_bgra_into(0, 0, 100, 50, u32::MAX, 1, &mut buf));
+        assert!(!cap.capture_bgra_into(0, 0, 100, 50, 1, u32::MAX, &mut buf));
+        assert!(!cap.capture_bgra_into(0, 0, 100, 50, i32::MAX as u32 + 1, 2, &mut buf));
+        assert!(capture_desktop_strip_rgba(0, 0, 100, 50, u32::MAX, 1).is_none());
+        assert!(capture_desktop_strip_rgba(0, 0, 100, 50, 0x4000_0000, 4).is_none());
     }
 }

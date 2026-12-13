@@ -40,12 +40,12 @@ pub fn compute_reserved_work_area(
     reserve_px: i32,
 ) -> [i32; 4] {
     let [l, t, r, b] = monitor;
-    let total_h = (b - t).max(1);
+    let total_h = b.saturating_sub(t).max(1);
     let clamped = reserve_px.clamp(0, total_h / 3);
     if bottom_edge {
-        [l, t, r, b - clamped]
+        [l, t, r, b.saturating_sub(clamped)]
     } else {
-        [l, t + clamped, r, b]
+        [l, t.saturating_add(clamped), r, b]
     }
 }
 
