@@ -152,17 +152,27 @@ mod win_imp {
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         ASFW_ANY, AllowSetForegroundWindow, BringWindowToTop, GetForegroundWindow,
-        GetWindowThreadProcessId, IsIconic, IsWindow, PostMessageW, SW_MINIMIZE, SW_RESTORE,
-        SW_SHOWNORMAL, SetForegroundWindow, ShowWindow, SwitchToThisWindow, WM_CLOSE,
+        GetWindowThreadProcessId, IsHungAppWindow, IsIconic, IsWindow, PostMessageW, SW_MINIMIZE,
+        SW_RESTORE, SW_SHOWNORMAL, SetForegroundWindow, ShowWindow, SwitchToThisWindow, WM_CLOSE,
     };
 
+    /// Rejects null, `HWND_BROADCAST` (`0xFFFF`), sentinel pseudo-handles, and stale/invalid HWNDs.
+    pub(super) fn is_valid_target_hwnd(hwnd_val: isize) -> bool {
+        if hwnd_val == 0 || hwnd_val == 0xFFFF || hwnd_val == -1 || hwnd_val == -2 {
+            return false;
+        }
+        let hwnd = hwnd_val as HWND;
+        // SAFETY: `IsWindow` safely validates whether `hwnd` refers to a live window handle.
+        unsafe { IsWindow(hwnd) != 0 }
+    }
+
     pub fn focus_window(hwnd_val: isize) {
+        if !is_valid_target_hwnd(hwnd_val) {
+            return;
+        }
         let hwnd = hwnd_val as HWND;
         // SAFETY: Validating live HWND and performing standard Win32 restore/foreground activation.
         unsafe {
-            if hwnd.is_null() || IsWindow(hwnd) == 0 {
-                return;
-            }
             if IsIconic(hwnd) != 0 {
                 ShowWindow(hwnd, SW_RESTORE);
             }
@@ -178,9 +188,16 @@ mod win_imp {
             };
             let target_tid = GetWindowThreadProcessId(hwnd, std::ptr::null_mut());
 
-            let attached_fg =
-                fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, 1) != 0;
-            let attached_target = target_tid != 0
+            // Never call `AttachThreadInput` against a hung window, which would stall our UI thread.
+            let fg_hung = !fg.is_null() && IsHungAppWindow(fg) != 0;
+            let target_hung = IsHungAppWindow(hwnd) != 0;
+
+            let attached_fg = !fg_hung
+                && fg_tid != 0
+                && fg_tid != cur_tid
+                && AttachThreadInput(cur_tid, fg_tid, 1) != 0;
+            let attached_target = !target_hung
+                && target_tid != 0
                 && target_tid != cur_tid
                 && target_tid != fg_tid
                 && AttachThreadInput(cur_tid, target_tid, 1) != 0;
@@ -202,12 +219,12 @@ mod win_imp {
     }
 
     pub fn focus_or_toggle_window(hwnd_val: isize) {
+        if !is_valid_target_hwnd(hwnd_val) {
+            return;
+        }
         let hwnd = hwnd_val as HWND;
-        // SAFETY: Standard Win32 minimize check before delegating to `focus_window`.
+        // SAFETY: Valid live `HWND` verified by `is_valid_target_hwnd`.
         unsafe {
-            if hwnd.is_null() || IsWindow(hwnd) == 0 {
-                return;
-            }
             let fg = GetForegroundWindow();
             if fg == hwnd && IsIconic(hwnd) == 0 {
                 ShowWindow(hwnd, SW_MINIMIZE);
@@ -218,22 +235,24 @@ mod win_imp {
     }
 
     pub fn minimize_window(hwnd_val: isize) {
+        if !is_valid_target_hwnd(hwnd_val) {
+            return;
+        }
         let hwnd = hwnd_val as HWND;
-        if !hwnd.is_null() {
-            // SAFETY: Valid top-level window handle.
-            unsafe {
-                ShowWindow(hwnd, SW_MINIMIZE);
-            }
+        // SAFETY: Valid live window handle verified by `IsWindow`.
+        unsafe {
+            ShowWindow(hwnd, SW_MINIMIZE);
         }
     }
 
     pub fn close_window(hwnd_val: isize) {
+        if !is_valid_target_hwnd(hwnd_val) {
+            return;
+        }
         let hwnd = hwnd_val as HWND;
-        if !hwnd.is_null() {
-            // SAFETY: Valid top-level window handle.
-            unsafe {
-                PostMessageW(hwnd, WM_CLOSE, 0, 0);
-            }
+        // SAFETY: Valid live window handle verified by `IsWindow` (never `HWND_BROADCAST`).
+        unsafe {
+            PostMessageW(hwnd, WM_CLOSE, 0, 0);
         }
     }
 
@@ -299,5 +318,22 @@ mod win_imp {
                 size_of::<INPUT>() as i32,
             );
         }
+    }
+}
+
+#[cfg(all(test, target_os = "windows"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn close_and_minimize_reject_null_broadcast_and_invalid_handles() {
+        assert!(!win_imp::is_valid_target_hwnd(0));
+        assert!(!win_imp::is_valid_target_hwnd(0xFFFF)); // HWND_BROADCAST
+        assert!(!win_imp::is_valid_target_hwnd(-1)); // HWND_TOPMOST
+        assert!(!win_imp::is_valid_target_hwnd(0x7FFF_1234)); // bogus stale handle
+        close_window(0);
+        close_window(0xFFFF);
+        minimize_window(0);
+        minimize_window(0xFFFF);
     }
 }

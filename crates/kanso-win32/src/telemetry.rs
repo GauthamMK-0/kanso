@@ -32,11 +32,12 @@ impl SystemMetricsSnapshot {
     /// Formats a compact `"CPU 8% · RAM 54%"` readout for taskbar pills.
     #[must_use]
     pub fn format_cpu_ram_short(&self) -> String {
-        format!(
-            "CPU {:>2.0}% · RAM {:>2}%",
-            self.cpu_usage_pct.clamp(0.0, 99.0),
-            self.memory_load_pct.min(99)
-        )
+        let cpu = if self.cpu_usage_pct.is_finite() {
+            self.cpu_usage_pct.clamp(0.0, 100.0)
+        } else {
+            0.0
+        };
+        format!("CPU {:>2.0}% · RAM {:>2}%", cpu, self.memory_load_pct.min(100))
     }
 
     /// Formats a concise battery label (e.g. `"⚡86%"`, `"86%"`, or `"AC"`).
@@ -84,7 +85,7 @@ impl SystemTelemetrySampler {
                     let d_idle = idle.saturating_sub(self.prev_idle);
                     let d_kernel = kernel.saturating_sub(self.prev_kernel);
                     let d_user = user.saturating_sub(self.prev_user);
-                    let total = d_kernel + d_user;
+                    let total = d_kernel.saturating_add(d_user);
                     self.prev_idle = idle;
                     self.prev_kernel = kernel;
                     self.prev_user = user;
@@ -99,7 +100,7 @@ impl SystemTelemetrySampler {
                     self.prev_kernel = kernel;
                     self.prev_user = user;
                     self.initialized = true;
-                    4.0
+                    0.0
                 }
             } else {
                 0.0
@@ -236,5 +237,23 @@ mod tests {
         assert!(!snap.date_short.is_empty());
         assert!(snap.memory_total_gb > 0.0);
         assert!(snap.memory_load_pct <= 100);
+
+        let full = SystemMetricsSnapshot {
+            cpu_usage_pct: 100.0,
+            memory_load_pct: 100,
+            ..snap.clone()
+        };
+        assert_eq!(full.format_cpu_ram_short(), "CPU 100% · RAM 100%");
+
+        let nan_snap = SystemMetricsSnapshot {
+            cpu_usage_pct: f32::NAN,
+            memory_load_pct: 50,
+            ..snap
+        };
+        assert_eq!(nan_snap.format_cpu_ram_short(), "CPU  0% · RAM 50%");
+
+        let mut uninit = SystemTelemetrySampler::default();
+        let first = uninit.sample_live();
+        assert_eq!(first.cpu_usage_pct, 0.0);
     }
 }

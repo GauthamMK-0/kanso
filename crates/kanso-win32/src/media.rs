@@ -25,29 +25,41 @@ pub struct MediaSnapshot {
 }
 
 /// Formats common Windows AppUserModelIDs (Spotify, Chrome, Edge, Apple Music, VLC, Media Player)
-/// into concise user-facing labels.
+/// into concise user-facing labels using token-level matching so unrelated apps (e.g. `"Frozen"`,
+/// `"Ryzen"`, `"Knowledge"`) are never misclassified by loose substring collisions.
 #[must_use]
 pub fn friendly_media_app_name(aumid: &str) -> String {
     let lower = aumid.to_ascii_lowercase();
-    if lower.contains("spotify") {
+    let tokens: Vec<&str> = lower
+        .split(|c: char| matches!(c, '\\' | '/' | '!' | '.' | '_' | '-' | ' '))
+        .filter(|t| !t.is_empty())
+        .collect();
+
+    let has_token = |needle: &str| tokens.contains(&needle);
+
+    if has_token("spotify") || has_token("spotifyab") || has_token("spotifymusic") {
         return "Spotify".to_owned();
     }
-    if lower.contains("chrome") {
+    if has_token("chrome") || has_token("chromium") || has_token("googlechrome") {
         return "Chrome".to_owned();
     }
-    if lower.contains("msedge") || lower.contains("edge") {
+    if has_token("msedge") || has_token("microsoftedge") || has_token("edge") {
         return "Edge".to_owned();
     }
-    if lower.contains("firefox") || lower.contains("zen") {
+    if has_token("firefox") || has_token("zen") || has_token("zenbrowser") {
         return "Browser".to_owned();
     }
-    if lower.contains("apple") || lower.contains("itunes") {
+    if has_token("applemusic")
+        || has_token("appleinc")
+        || has_token("itunes")
+        || (has_token("apple") && has_token("music"))
+    {
         return "Apple Music".to_owned();
     }
-    if lower.contains("vlc") {
+    if has_token("vlc") || has_token("videolan") {
         return "VLC".to_owned();
     }
-    if lower.contains("zune") || lower.contains("mediaplayer") {
+    if has_token("zunemusic") || has_token("zune") || has_token("mediaplayer") {
         return "Media Player".to_owned();
     }
     let stem = aumid
@@ -59,6 +71,36 @@ pub fn friendly_media_app_name(aumid: &str) -> String {
         })
         .unwrap_or("Media");
     stem.chars().take(16).collect()
+}
+
+#[cfg(target_os = "windows")]
+const ASYNC_TIMEOUT_MS: u64 = 500;
+
+/// Waits for a WinRT `IAsyncOperation` up to `ASYNC_TIMEOUT_MS` without blocking forever on a hung app.
+#[cfg(target_os = "windows")]
+macro_rules! wait_async_op {
+    ($op_result:expr) => {{
+        match $op_result {
+            Ok(op) => {
+                let deadline =
+                    std::time::Instant::now() + std::time::Duration::from_millis(ASYNC_TIMEOUT_MS);
+                loop {
+                    match op.Status() {
+                        Ok(status) if status.0 == 0 => {
+                            if std::time::Instant::now() >= deadline {
+                                let _ = op.Cancel();
+                                break None;
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(5));
+                        }
+                        Ok(status) if status.0 == 1 => break op.GetResults().ok(),
+                        _ => break None,
+                    }
+                }
+            }
+            Err(_) => None,
+        }
+    }};
 }
 
 /// Stateful GSMTC session poller and command executor (run exclusively on its own worker thread).
@@ -88,9 +130,8 @@ impl MediaSessionPoller {
     ) -> Option<&windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager> {
         use windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager;
         if self.manager.is_none() {
-            self.manager = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
-                .ok()
-                .and_then(|op| op.join().ok());
+            self.manager =
+                wait_async_op!(GlobalSystemMediaTransportControlsSessionManager::RequestAsync());
         }
         self.manager.as_ref()
     }
@@ -104,8 +145,16 @@ impl MediaSessionPoller {
             let Some(mgr) = self.ensure_manager() else {
                 return MediaSnapshot::default();
             };
-            let Ok(session) = mgr.GetCurrentSession() else {
-                return MediaSnapshot::default();
+            let session = match mgr.GetCurrentSession() {
+                Ok(s) => s,
+                Err(err) => {
+                    // Reset cached COM manager on RPC/COM disconnection errors (non-S_OK HRESULT)
+                    // so the next poll cleanly re-acquires a live GSMTC session manager.
+                    if err.code().0 != 0 {
+                        self.manager = None;
+                    }
+                    return MediaSnapshot::default();
+                }
             };
 
             let is_playing = session
@@ -122,10 +171,7 @@ impl MediaSessionPoller {
                 .map(|s| friendly_media_app_name(&s.to_string()))
                 .unwrap_or_else(|| "Media".to_owned());
 
-            let (title, artist) = session
-                .TryGetMediaPropertiesAsync()
-                .ok()
-                .and_then(|op| op.join().ok())
+            let (title, artist) = wait_async_op!(session.TryGetMediaPropertiesAsync())
                 .map(|props| {
                     let t = props.Title().map(|s| s.to_string()).unwrap_or_default();
                     let a = props.Artist().map(|s| s.to_string()).unwrap_or_default();
@@ -150,17 +196,21 @@ impl MediaSessionPoller {
     /// Executes a transport command against the active GSMTC session, falling back to media keys.
     pub fn execute_command(&mut self, cmd: MediaCommand) {
         #[cfg(target_os = "windows")]
-        let handled = self
-            .ensure_manager()
-            .and_then(|mgr| mgr.GetCurrentSession().ok())
-            .and_then(|session| match cmd {
-                MediaCommand::TogglePlayPause => {
-                    session.TryTogglePlayPauseAsync().ok()?.join().ok()
+        let handled = match self.ensure_manager().map(|mgr| mgr.GetCurrentSession()) {
+            Some(Ok(session)) => match cmd {
+                MediaCommand::TogglePlayPause => wait_async_op!(session.TryTogglePlayPauseAsync()),
+                MediaCommand::Next => wait_async_op!(session.TrySkipNextAsync()),
+                MediaCommand::Prev => wait_async_op!(session.TrySkipPreviousAsync()),
+            }
+            .unwrap_or(false),
+            Some(Err(err)) => {
+                if err.code().0 != 0 {
+                    self.manager = None;
                 }
-                MediaCommand::Next => session.TrySkipNextAsync().ok()?.join().ok(),
-                MediaCommand::Prev => session.TrySkipPreviousAsync().ok()?.join().ok(),
-            })
-            .unwrap_or(false);
+                false
+            }
+            None => false,
+        };
         #[cfg(not(target_os = "windows"))]
         let handled = false;
 
@@ -189,5 +239,12 @@ mod tests {
             friendly_media_app_name("Microsoft.ZuneMusic_8wekyb3d8bbwe!Microsoft.ZuneMusic"),
             "Media Player"
         );
+        // Unrelated app names containing substrings "zen"/"edge"/"apple" must NOT be mislabeled.
+        assert_eq!(friendly_media_app_name("Frozen.exe"), "Frozen");
+        assert_eq!(friendly_media_app_name("RyzenMaster.exe"), "RyzenMaster");
+        assert_eq!(friendly_media_app_name("Knowledge.exe"), "Knowledge");
+        assert_eq!(friendly_media_app_name("Pineapple.exe"), "Pineapple");
+        assert_eq!(friendly_media_app_name("msedge.exe"), "Edge");
+        assert_eq!(friendly_media_app_name("zen.exe"), "Browser");
     }
 }

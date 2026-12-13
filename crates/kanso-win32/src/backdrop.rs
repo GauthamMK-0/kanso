@@ -137,6 +137,24 @@ mod win_imp {
             self.dst_h = 0;
         }
 
+        fn release_all(&mut self) {
+            self.release_dib();
+            if !self.mem_dc.is_null() {
+                // SAFETY: Deleting memory DC owned by this capturer.
+                unsafe {
+                    DeleteDC(self.mem_dc);
+                }
+                self.mem_dc = null_mut();
+            }
+            if !self.screen_dc.is_null() {
+                // SAFETY: Releasing desktop screen DC acquired via `GetDC(null_mut())`.
+                unsafe {
+                    ReleaseDC(null_mut(), self.screen_dc);
+                }
+                self.screen_dc = null_mut();
+            }
+        }
+
         fn ensure_ready(&mut self, dst_w: u32, dst_h: u32) -> bool {
             // SAFETY: Acquiring reusable screen/memory DCs and top-down 32bpp `BGRA8` DIB surface.
             unsafe {
@@ -202,7 +220,13 @@ mod win_imp {
                         }
                         return false;
                     }
-                    self.prev_obj = SelectObject(self.mem_dc, hbm.cast());
+                    let prev = SelectObject(self.mem_dc, hbm.cast());
+                    // HGDI_ERROR is (-1isize) as *mut c_void; null also indicates SelectObject failure.
+                    if prev.is_null() || prev == (-1isize as HGDIOBJ) {
+                        DeleteObject(hbm.cast());
+                        return false;
+                    }
+                    self.prev_obj = prev;
                     self.hbm = hbm;
                     self.bits = bits.cast::<u8>();
                     self.dst_w = dst_w;
@@ -270,6 +294,9 @@ mod win_imp {
                 }
             };
             if ok == 0 {
+                // Release cached DCs/DIB so a display switch, lock screen, UAC desktop, or GPU
+                // driver reset recovers cleanly by re-acquiring fresh handles on the next capture.
+                self.release_all();
                 return false;
             }
 
@@ -291,21 +318,7 @@ mod win_imp {
 
     impl Drop for PersistentCapturer {
         fn drop(&mut self) {
-            self.release_dib();
-            if !self.mem_dc.is_null() {
-                // SAFETY: Deleting memory DC owned by this capturer.
-                unsafe {
-                    DeleteDC(self.mem_dc);
-                }
-                self.mem_dc = null_mut();
-            }
-            if !self.screen_dc.is_null() {
-                // SAFETY: Releasing desktop screen DC acquired via `GetDC(null_mut())`.
-                unsafe {
-                    ReleaseDC(null_mut(), self.screen_dc);
-                }
-                self.screen_dc = null_mut();
-            }
+            self.release_all();
         }
     }
 

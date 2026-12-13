@@ -270,6 +270,7 @@ mod win_imp {
     #[derive(Default)]
     struct SavedShellState {
         original_work_area: Option<[i32; 4]>,
+        original_monitor_bounds: Option<[i32; 4]>,
         last_applied_work_area: Option<[i32; 4]>,
         native_hidden: bool,
         work_area_modified: bool,
@@ -277,6 +278,7 @@ mod win_imp {
 
     static SAVED: Mutex<SavedShellState> = Mutex::new(SavedShellState {
         original_work_area: None,
+        original_monitor_bounds: None,
         last_applied_work_area: None,
         native_hidden: false,
         work_area_modified: false,
@@ -338,7 +340,8 @@ mod win_imp {
 
     pub fn is_windows_shell_flyout_open() -> bool {
         thread_local! {
-            static LAST_FG: Cell<(isize, bool)> = const { Cell::new((0, false)) };
+            // Cache `(hwnd, pid, is_flyout)` so recycled HWNDs for a different process cannot hit stale cache.
+            static LAST_FG: Cell<(isize, u32, bool)> = const { Cell::new((0, 0, false)) };
         }
 
         // SAFETY: Querying foreground handle, visibility, and DWM cloaking flag on a live HWND.
@@ -361,18 +364,18 @@ mod win_imp {
             return false;
         }
 
-        let fg_key = fg as isize;
-        if let Some(cached) = LAST_FG.with(|cell| {
-            let (last_hwnd, is_flyout) = cell.get();
-            (last_hwnd == fg_key).then_some(is_flyout)
-        }) {
-            return cached;
-        }
-
         let mut pid: u32 = 0;
         // SAFETY: `fg` is a valid foreground window handle.
         unsafe {
             GetWindowThreadProcessId(fg, &raw mut pid);
+        }
+
+        let fg_key = fg as isize;
+        if let Some(cached) = LAST_FG.with(|cell| {
+            let (last_hwnd, last_pid, is_flyout) = cell.get();
+            (last_hwnd == fg_key && last_pid == pid && pid != 0).then_some(is_flyout)
+        }) {
+            return cached;
         }
 
         let mut is_flyout = false;
@@ -399,15 +402,25 @@ mod win_imp {
             }
         }
 
-        LAST_FG.with(|cell| cell.set((fg_key, is_flyout)));
+        LAST_FG.with(|cell| cell.set((fg_key, pid, is_flyout)));
         is_flyout
     }
 
     pub fn is_fullscreen_app_active() -> bool {
-        // SAFETY: Querying foreground HWND class name, style, window rect, and primary monitor bounds.
+        // SAFETY: Querying foreground HWND class name, style, DWM cloaking, window rect, and primary monitor bounds.
         unsafe {
             let fg = GetForegroundWindow();
             if fg.is_null() || IsWindowVisible(fg) == 0 {
+                return false;
+            }
+            let mut cloaked: u32 = 0;
+            let hr = DwmGetWindowAttribute(
+                fg,
+                DWMWA_CLOAKED as u32,
+                (&raw mut cloaked).cast::<c_void>(),
+                size_of::<u32>() as u32,
+            );
+            if hr >= 0 && cloaked != 0 {
                 return false;
             }
             let mut cls = [0u16; 64];
@@ -497,9 +510,8 @@ mod win_imp {
             }
             count += 1;
         }
-        if count > 0
-            && let Ok(mut guard) = SAVED.lock()
-        {
+        if count > 0 {
+            let mut guard = SAVED.lock().unwrap_or_else(|e| e.into_inner());
             guard.native_hidden = true;
         }
         count
@@ -518,17 +530,30 @@ mod win_imp {
     }
 
     pub fn invalidate_work_area_cache() {
-        if let Ok(mut guard) = SAVED.lock() {
-            guard.last_applied_work_area = None;
+        let mut guard = SAVED.lock().unwrap_or_else(|e| e.into_inner());
+        guard.last_applied_work_area = None;
+        // If display resolution changed, drop stale original work area so exit recovery computes
+        // live monitor bounds minus the docked native taskbar instead of shrinking the desktop.
+        if let Some((info, _)) = query_primary_monitor_info() {
+            let cur_mon = [
+                info.rcMonitor.left,
+                info.rcMonitor.top,
+                info.rcMonitor.right,
+                info.rcMonitor.bottom,
+            ];
+            if guard.original_monitor_bounds.is_some_and(|orig_mon| orig_mon != cur_mon) {
+                guard.original_work_area = None;
+                guard.original_monitor_bounds = Some(cur_mon);
+            }
         }
     }
 
     fn set_work_area(bounds: [i32; 4], force: bool) -> bool {
-        if !force
-            && let Ok(guard) = SAVED.lock()
-            && !should_apply_work_area(guard.last_applied_work_area, bounds)
-        {
-            return true;
+        if !force {
+            let guard = SAVED.lock().unwrap_or_else(|e| e.into_inner());
+            if !should_apply_work_area(guard.last_applied_work_area, bounds) {
+                return true;
+            }
         }
         let mut rect = RECT {
             left: bounds[0],
@@ -546,21 +571,27 @@ mod win_imp {
                 SPIF_SENDCHANGE,
             ) != 0
         };
-        if ok && let Ok(mut guard) = SAVED.lock() {
+        if ok {
+            let mut guard = SAVED.lock().unwrap_or_else(|e| e.into_inner());
             guard.last_applied_work_area = Some(bounds);
         }
         ok
     }
 
     fn capture_original_work_area_if_needed(info: &MONITORINFO) {
-        if let Ok(mut guard) = SAVED.lock()
-            && guard.original_work_area.is_none()
-        {
+        let mut guard = SAVED.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.original_work_area.is_none() {
             guard.original_work_area = Some([
                 info.rcWork.left,
                 info.rcWork.top,
                 info.rcWork.right,
                 info.rcWork.bottom,
+            ]);
+            guard.original_monitor_bounds = Some([
+                info.rcMonitor.left,
+                info.rcMonitor.top,
+                info.rcMonitor.right,
+                info.rcMonitor.bottom,
             ]);
         }
     }
@@ -580,7 +611,8 @@ mod win_imp {
         let reserve_px = (reserve_pt * scale).round() as i32;
         let target = compute_reserved_work_area(monitor_bounds, bottom_edge, reserve_px);
         let ok = set_work_area(target, false);
-        if ok && let Ok(mut guard) = SAVED.lock() {
+        if ok {
+            let mut guard = SAVED.lock().unwrap_or_else(|e| e.into_inner());
             guard.work_area_modified = true;
         }
         ok
@@ -599,25 +631,42 @@ mod win_imp {
             info.rcMonitor.bottom,
         ];
         let ok = set_work_area(full_bounds, false);
-        if ok && let Ok(mut guard) = SAVED.lock() {
+        if ok {
+            let mut guard = SAVED.lock().unwrap_or_else(|e| e.into_inner());
             guard.work_area_modified = true;
         }
         ok
     }
 
     pub fn restore_work_area() {
-        let saved = if let Ok(mut guard) = SAVED.lock() {
-            let work = guard.original_work_area;
+        let (saved_work, saved_mon) = {
+            let mut guard = SAVED.lock().unwrap_or_else(|e| e.into_inner());
             guard.work_area_modified = false;
-            work
-        } else {
-            None
+            (guard.original_work_area, guard.original_monitor_bounds)
         };
 
-        if let Some(orig) = saved {
-            let _ = set_work_area(orig, false);
-        } else if let Some((info, _)) = query_primary_monitor_info() {
-            // Standalone recovery (`--restore`): compute monitor minus native Shell_TrayWnd rect.
+        let cur_info = query_primary_monitor_info();
+        let cur_mon = cur_info.map(|(info, _)| {
+            [
+                info.rcMonitor.left,
+                info.rcMonitor.top,
+                info.rcMonitor.right,
+                info.rcMonitor.bottom,
+            ]
+        });
+
+        let saved_matches_current_mon = match (saved_work, saved_mon, cur_mon) {
+            (Some(orig), Some(orig_mon), Some(cm)) if orig_mon == cm => Some(orig),
+            (Some(orig), None, _) => Some(orig),
+            _ => None,
+        };
+
+        if let Some(orig) = saved_matches_current_mon {
+            let _ = set_work_area(orig, true);
+        } else if let Some(mon) = cur_mon {
+            // Standalone recovery (`--restore`) or post-resolution-change exit: carve whichever
+            // monitor edge (bottom, top, left, or right) native `Shell_TrayWnd` occupies.
+            // SAFETY: Null-terminated UTF-16 class name for `Shell_TrayWnd`.
             let tray = unsafe { FindWindowW(SHELL_TRAY_WND.as_ptr(), null_mut()) };
             if !tray.is_null() {
                 let mut tray_rect = RECT {
@@ -626,14 +675,17 @@ mod win_imp {
                     right: 0,
                     bottom: 0,
                 };
+                // SAFETY: `tray` is a valid HWND and `tray_rect` is writable stack memory.
                 if unsafe { GetWindowRect(tray, &raw mut tray_rect) } != 0 {
-                    let tray_h = (tray_rect.bottom - tray_rect.top).clamp(0, 120);
-                    let recovered = [
-                        info.rcMonitor.left,
-                        info.rcMonitor.top,
-                        info.rcMonitor.right,
-                        info.rcMonitor.bottom - tray_h,
-                    ];
+                    let recovered = compute_work_area_excluding_tray(
+                        mon,
+                        [
+                            tray_rect.left,
+                            tray_rect.top,
+                            tray_rect.right,
+                            tray_rect.bottom,
+                        ],
+                    );
                     let _ = set_work_area(recovered, true);
                 }
             }
@@ -648,7 +700,8 @@ mod win_imp {
                 ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             }
         }
-        if let Ok(mut guard) = SAVED.lock() {
+        {
+            let mut guard = SAVED.lock().unwrap_or_else(|e| e.into_inner());
             guard.native_hidden = false;
             guard.last_applied_work_area = None;
         }
@@ -676,6 +729,40 @@ mod win_imp {
     }
 }
 
+/// Pure helper: computes a recovered work-area `[l, t, r, b]` by carving whichever edge
+/// (bottom, top, left, or right) the native `Shell_TrayWnd` rectangle occupies on `monitor`.
+#[must_use]
+pub fn compute_work_area_excluding_tray(monitor: [i32; 4], tray: [i32; 4]) -> [i32; 4] {
+    let [ml, mt, mr, mb] = monitor;
+    let [tl, tt, tr, tb] = tray;
+    let mon_w = mr.saturating_sub(ml).max(1);
+    let mon_h = mb.saturating_sub(mt).max(1);
+    let tray_w = tr.saturating_sub(tl).max(0);
+    let tray_h = tb.saturating_sub(tt).max(0);
+
+    if tray_w >= tray_h {
+        // Horizontal taskbar (top or bottom).
+        let clamped_h = tray_h.clamp(0, mon_h / 3);
+        let dist_top = (tt - mt).abs();
+        let dist_bottom = (mb - tb).abs();
+        if dist_top < dist_bottom {
+            [ml, mt.saturating_add(clamped_h), mr, mb]
+        } else {
+            [ml, mt, mr, mb.saturating_sub(clamped_h)]
+        }
+    } else {
+        // Vertical taskbar (left or right).
+        let clamped_w = tray_w.clamp(0, mon_w / 3);
+        let dist_left = (tl - ml).abs();
+        let dist_right = (mr - tr).abs();
+        if dist_left < dist_right {
+            [ml.saturating_add(clamped_w), mt, mr, mb]
+        } else {
+            [ml, mt, mr.saturating_sub(clamped_w), mb]
+        }
+    }
+}
+
 /// Pure helper: returns `true` only when `target` differs from `last_applied`, avoiding
 /// redundant `SPI_SETWORKAREA` + `SPIF_SENDCHANGE` broadcasts.
 #[must_use]
@@ -686,6 +773,27 @@ pub fn should_apply_work_area(last_applied: Option<[i32; 4]>, target: [i32; 4]) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn work_area_excluding_tray_handles_all_four_docked_edges() {
+        let mon = [0, 0, 1920, 1080];
+        assert_eq!(
+            compute_work_area_excluding_tray(mon, [0, 1032, 1920, 1080]),
+            [0, 0, 1920, 1032]
+        );
+        assert_eq!(
+            compute_work_area_excluding_tray(mon, [0, 0, 1920, 48]),
+            [0, 48, 1920, 1080]
+        );
+        assert_eq!(
+            compute_work_area_excluding_tray(mon, [0, 0, 64, 1080]),
+            [64, 0, 1920, 1080]
+        );
+        assert_eq!(
+            compute_work_area_excluding_tray(mon, [1856, 0, 1920, 1080]),
+            [0, 0, 1856, 1080]
+        );
+    }
 
     #[test]
     fn reserved_work_area_carves_bottom_or_top_edge() {

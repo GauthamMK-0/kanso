@@ -139,7 +139,9 @@ pub fn extract_exe_stem_from_lnk_bytes(bytes: &[u8]) -> Option<String> {
         let mut units: Vec<u16> = Vec::new();
         for chunk in bytes[offset..].chunks_exact(2) {
             let u = u16::from_le_bytes([chunk[0], chunk[1]]);
-            if (0x20..=0x7E).contains(&u) {
+            // Support full Unicode UTF-16LE paths (not just ASCII 0x20..=0x7E) while stopping on
+            // control chars, NUL terminators, and non-character sentinels.
+            if u >= 0x20 && u != 0x7F && u != 0xFFFE && u != 0xFFFF {
                 units.push(u);
             } else if !units.is_empty() {
                 let s = String::from_utf16_lossy(&units);
@@ -170,16 +172,16 @@ pub fn extract_exe_stem_from_lnk_bytes(bytes: &[u8]) -> Option<String> {
 }
 
 fn take_exe_stem(raw: &str) -> Option<String> {
-    let lower = raw.to_ascii_lowercase();
+    let lower = raw.to_lowercase();
     let idx = lower.rfind(".exe")?;
-    let before = &raw[..idx + 4];
+    let before = &lower[..idx + 4];
     let file_part = before.rsplit(['\\', '/']).next().unwrap_or(before);
     let stem = Path::new(file_part)
         .file_stem()?
         .to_str()?
         .trim()
-        .to_ascii_lowercase();
-    if stem.is_empty() || stem.len() > 64 {
+        .to_lowercase();
+    if stem.is_empty() || stem.chars().count() > 64 {
         None
     } else {
         Some(stem)
@@ -266,7 +268,17 @@ pub fn discover_pinned_shortcuts() -> Vec<PinnedShortcut> {
             if name.is_empty() {
                 return None;
             }
-            let bytes = std::fs::read(&path).unwrap_or_default();
+            // Cap `.lnk` shortcut reads to 1 MiB to guard against hostile/oversized files.
+            const MAX_LNK_BYTES: u64 = 1024 * 1024;
+            let bytes = std::fs::File::open(&path)
+                .ok()
+                .and_then(|f| {
+                    use std::io::Read;
+                    let mut buf = Vec::new();
+                    f.take(MAX_LNK_BYTES).read_to_end(&mut buf).ok()?;
+                    Some(buf)
+                })
+                .unwrap_or_default();
             let target_exe_stem = extract_exe_stem_from_lnk_bytes(&bytes);
             Some(PinnedShortcut {
                 name,
@@ -369,11 +381,13 @@ mod win_imp {
             if IsWindowVisible(hwnd) == 0 {
                 return false;
             }
-            if !GetWindow(hwnd, GW_OWNER).is_null() {
-                return false;
-            }
             let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+            // Respect `WS_EX_APPWINDOW` BEFORE rejecting owned windows (Windows shell spec:
+            // an owned window with `WS_EX_APPWINDOW` explicitly requests a taskbar button).
             if (ex_style & WS_EX_APPWINDOW) == 0 {
+                if !GetWindow(hwnd, GW_OWNER).is_null() {
+                    return false;
+                }
                 if (ex_style & WS_EX_TOOLWINDOW) != 0 || (ex_style & WS_EX_NOACTIVATE) != 0 {
                     return false;
                 }
@@ -457,7 +471,7 @@ mod win_imp {
         1
     }
 
-    fn resolve_real_window_exe(hwnd: HWND, host_pid: u32) -> (String, String) {
+    fn resolve_real_window_exe(hwnd: HWND, host_pid: u32) -> (u32, String, String) {
         let (path, stem) = query_process_exe(host_pid);
         if stem == "applicationframehost" {
             let mut search = UwpChildSearch {
@@ -471,11 +485,11 @@ mod win_imp {
             if let Some(real_pid) = search.real_pid {
                 let real = query_process_exe(real_pid);
                 if !real.0.is_empty() {
-                    return real;
+                    return (real_pid, real.0, real.1);
                 }
             }
         }
-        (path, stem)
+        (host_pid, path, stem)
     }
 
     unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
@@ -514,11 +528,8 @@ mod win_imp {
             return 1;
         }
 
-        let (exe_path, exe_stem) = resolve_real_window_exe(hwnd, pid);
-        if matches!(
-            exe_stem.as_str(),
-            "searchhost" | "startmenuexperiencehost" | "shellexperiencehost"
-        ) {
+        let (real_pid, exe_path, exe_stem) = resolve_real_window_exe(hwnd, pid);
+        if crate::shell::is_shell_flyout_exe_stem(&exe_stem) {
             return 1;
         }
 
@@ -526,7 +537,7 @@ mod win_imp {
         let is_minimized = unsafe { IsIconic(hwnd) != 0 };
         state.out.push(DesktopWindow {
             hwnd: hwnd as isize,
-            pid,
+            pid: real_pid,
             title,
             exe_path,
             exe_stem,
@@ -863,7 +874,7 @@ mod win_imp {
                 0,
             )
         };
-        if extracted == 0 || hicon.is_null() {
+        if extracted == 0 || extracted == u32::MAX || hicon.is_null() {
             return None;
         }
         let rgba = hicon_to_rgba64(hicon, EXTRACT_SRC_SIZE);
@@ -927,8 +938,8 @@ mod win_imp {
     pub fn extract_window_icon_rgba(hwnd_val: isize, exe_path: &str) -> Option<Vec<u8>> {
         // For normal desktop apps (Chrome, Zen, Explorer, VS Code, Terminal, Antigravity),
         // prefer the crisp 128×128 file icon over tiny 16×16/32×32 `WM_GETICON` handles.
-        if !exe_path.trim().is_empty()
-            && !is_generic_host_exe(exe_path)
+        let tried_file_icon = !exe_path.trim().is_empty() && !is_generic_host_exe(exe_path);
+        if tried_file_icon
             && let Some(rgba) = extract_file_icon_rgba(exe_path)
         {
             return Some(rgba);
@@ -969,7 +980,11 @@ mod win_imp {
             }
         }
 
-        extract_file_icon_rgba(exe_path)
+        if tried_file_icon {
+            None
+        } else {
+            extract_file_icon_rgba(exe_path)
+        }
     }
 }
 
@@ -993,6 +1008,17 @@ mod tests {
         assert_eq!(
             extract_exe_stem_from_lnk_bytes(&utf16_bytes).as_deref(),
             Some("explorer")
+        );
+
+        // Non-ASCII UTF-16LE target executable name must be preserved (Issue #48).
+        let mut unicode_lnk = Vec::new();
+        for u in "C:\\Apps\\ÜberTool.exe".encode_utf16() {
+            unicode_lnk.extend_from_slice(&u.to_le_bytes());
+        }
+        unicode_lnk.extend_from_slice(&[0, 0]);
+        assert_eq!(
+            extract_exe_stem_from_lnk_bytes(&unicode_lnk).as_deref(),
+            Some("übertool")
         );
     }
 
