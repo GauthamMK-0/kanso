@@ -10,9 +10,9 @@
 use crate::error::{IndexerError, PathResolveError};
 use crate::signature::compute_signature;
 use kanso_win32::{
-    CrawledTree, MftScanResult, NTFS_ROOT_RECORD_ID, RECORD_FLAG_HIDDEN, RECORD_FLAG_IS_DIR,
-    RECORD_FLAG_REPARSE, RECORD_FLAG_SYSTEM, RawFileRecord, ScanCompleteness, UsnChangeEvent,
-    UsnChangeKind, UsnJournalCheckpoint,
+    CrawledTree, MftScanBackend, MftScanResult, NTFS_ROOT_RECORD_ID, RECORD_FLAG_HIDDEN,
+    RECORD_FLAG_IS_DIR, RECORD_FLAG_REPARSE, RECORD_FLAG_SYSTEM, RawFileRecord, ScanCompleteness,
+    UsnChangeEvent, UsnChangeKind, UsnJournalCheckpoint,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::mem::size_of;
@@ -876,7 +876,7 @@ impl FileIndex {
     /// handoff semantics and explicit [`VolumeSyncState`] diagnostics.
     pub fn from_mft_scan_result(
         drive_letter: char,
-        scan: MftScanResult,
+        mut scan: MftScanResult,
     ) -> Result<Self, IndexerError> {
         let invalidated = scan.journal_invalidated_during_scan();
         let checkpoint = scan.handoff_checkpoint();
@@ -893,6 +893,17 @@ impl FileIndex {
         } else {
             VolumeSyncState::Partial
         };
+
+        // `FSCTL_ENUM_USN_DATA` omits file sizes and timestamps (`size = 0, mtime_unix_secs = 0`).
+        // Mark ingested entries `FLAG_METADATA_STALE` so `size:`/`dm:` queries never trust
+        // fabricated zeros and `SearchSession::search_fresh` lazily hydrates real metadata.
+        if scan.diagnostics.backend == MftScanBackend::UsnEnum {
+            for rec in &mut scan.records {
+                if !(rec.file_id == NTFS_ROOT_RECORD_ID && rec.name == ".") {
+                    rec.flags |= FLAG_METADATA_STALE;
+                }
+            }
+        }
 
         let mut index = Self::new();
         index.try_add_mft_volume(drive_letter, scan.records, checkpoint, sync_state)?;
@@ -2144,5 +2155,82 @@ mod tests {
         let deep_slot2 = idx.slot_for_file_id(0, 12).expect("descendant after final compact");
         idx.try_resolve_path(deep_slot2, &mut path).unwrap();
         assert_eq!(path, "C:\\Workspace\\Nested\\deep.rs");
+    }
+
+    #[test]
+    fn from_mft_scan_result_usn_enum_marks_entries_stale_and_search_fresh_hydrates() {
+        use crate::query::{SearchMode, SearchSession, SortOrder};
+        use kanso_win32::MftScanDiagnostics;
+
+        let cp = UsnJournalCheckpoint {
+            journal_id: 99,
+            first_usn: 0,
+            next_usn: 500,
+        };
+        let scan = MftScanResult {
+            records: vec![RawFileRecord {
+                file_id: 42,
+                parent_id: NTFS_ROOT_RECORD_ID,
+                name: "report.pdf".to_owned(),
+                size: 0,
+                mtime_unix_secs: 0,
+                flags: 0,
+            }],
+            start_checkpoint: Some(cp),
+            end_checkpoint: Some(cp),
+            diagnostics: MftScanDiagnostics {
+                backend: MftScanBackend::UsnEnum,
+                completeness: ScanCompleteness::Complete,
+                records_scanned: 1,
+                malformed_records: 0,
+                skipped_records: 0,
+                extents_processed: 0,
+                bytes_processed: 0,
+                fallback_reason: None,
+                warnings: Vec::new(),
+            },
+        };
+
+        let mut idx = FileIndex::from_mft_scan_result('C', scan).expect("build UsnEnum index");
+        assert_eq!(idx.stale_metadata_count(), 1);
+        let slot = idx.slot_for_file_id(0, 42).unwrap();
+        assert_ne!(idx.flags[slot as usize] & FLAG_METADATA_STALE, 0);
+
+        struct MockProvider;
+        impl MetadataProvider for MockProvider {
+            fn fetch_metadata(&self, path: &str) -> Result<EntryMetadata, std::io::Error> {
+                if path.eq_ignore_ascii_case("C:\\report.pdf") {
+                    Ok(EntryMetadata {
+                        size: 250_000,
+                        mtime_unix_secs: 1_750_000_000,
+                        flags: None,
+                    })
+                } else {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        "not found",
+                    ))
+                }
+            }
+        }
+
+        let mut session = SearchSession::with_workers(1);
+        let stale_report = session.search(&idx, "size:>100kb", SearchMode::Auto, SortOrder::Relevance, 10, None);
+        assert_eq!(stale_report.total_matches, 0);
+        assert_eq!(stale_report.stale_metadata_encountered, 1);
+
+        let fresh_report = session.search_fresh(
+            &mut idx,
+            "size:>100kb",
+            SearchMode::Auto,
+            SortOrder::Relevance,
+            10,
+            None,
+            &MockProvider,
+        );
+        assert_eq!(idx.stale_metadata_count(), 0);
+        assert_eq!(fresh_report.total_matches, 1);
+        assert_eq!(fresh_report.results[0].name, "report.pdf");
+        assert_eq!(fresh_report.results[0].size, 250_000);
     }
 }

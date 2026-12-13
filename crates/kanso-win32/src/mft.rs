@@ -568,6 +568,8 @@ pub fn parse_mft_record_checked(
         let non_resident = record[off + 8];
         let attr_name_len = record[off + 9];
 
+        let attr_end = off + attr_len;
+
         match attr_type {
             // $STANDARD_INFORMATION (always resident)
             0x10 if non_resident == 0 && attr_len >= 24 => {
@@ -578,8 +580,24 @@ pub fn parse_mft_record_checked(
                     record[off + 19],
                 ]) as usize;
                 let val_off = u16::from_le_bytes([record[off + 20], record[off + 21]]) as usize;
-                let base = off + val_off;
-                if val_len >= 36 && base + 36 <= off + attr_len {
+                let Some(base) = off.checked_add(val_off) else {
+                    return Err(MftError::MalformedRecord {
+                        details: "$STANDARD_INFORMATION value offset overflow".to_owned(),
+                    });
+                };
+                let Some(val_end) = base.checked_add(val_len) else {
+                    return Err(MftError::MalformedRecord {
+                        details: "$STANDARD_INFORMATION value length overflow".to_owned(),
+                    });
+                };
+                if val_end > attr_end || val_end > record.len() {
+                    return Err(MftError::MalformedRecord {
+                        details: format!(
+                            "$STANDARD_INFORMATION value exceeds attribute bounds (val_off={val_off}, val_len={val_len}, attr_len={attr_len})"
+                        ),
+                    });
+                }
+                if val_len >= 36 && base + 36 <= val_end {
                     let mtime_ft = u64::from_le_bytes([
                         record[base + 8],
                         record[base + 9],
@@ -609,8 +627,24 @@ pub fn parse_mft_record_checked(
                     record[off + 19],
                 ]) as usize;
                 let val_off = u16::from_le_bytes([record[off + 20], record[off + 21]]) as usize;
-                let base = off + val_off;
-                if val_len >= 66 && base + 66 <= off + attr_len {
+                let Some(base) = off.checked_add(val_off) else {
+                    return Err(MftError::MalformedRecord {
+                        details: "$FILE_NAME value offset overflow".to_owned(),
+                    });
+                };
+                let Some(val_end) = base.checked_add(val_len) else {
+                    return Err(MftError::MalformedRecord {
+                        details: "$FILE_NAME value length overflow".to_owned(),
+                    });
+                };
+                if val_end > attr_end || val_end > record.len() {
+                    return Err(MftError::MalformedRecord {
+                        details: format!(
+                            "$FILE_NAME value exceeds attribute bounds (val_off={val_off}, val_len={val_len}, attr_len={attr_len})"
+                        ),
+                    });
+                }
+                if val_len >= 66 {
                     let parent_ref = u64::from_le_bytes([
                         record[base],
                         record[base + 1],
@@ -649,12 +683,20 @@ pub fn parse_mft_record_checked(
                     ]);
                     let name_chars = record[base + 64] as usize;
                     let namespace = record[base + 65];
-                    let name_byte_len = name_chars * 2;
+                    let name_byte_len = name_chars.saturating_mul(2);
                     let name_start = base + 66;
-                    if name_chars > 0 && name_start + name_byte_len <= base + val_len {
-                        if let Some(name) =
-                            utf16le_to_string(&record[name_start..name_start + name_byte_len])
-                        {
+                    let Some(name_end) = name_start.checked_add(name_byte_len) else {
+                        return Err(MftError::MalformedRecord {
+                            details: "$FILE_NAME length overflow".to_owned(),
+                        });
+                    };
+                    if name_end > val_end {
+                        return Err(MftError::MalformedRecord {
+                            details: "$FILE_NAME UTF-16 string exceeds resident value bounds".to_owned(),
+                        });
+                    }
+                    if name_chars > 0 {
+                        if let Some(name) = utf16le_to_string(&record[name_start..name_end]) {
                             candidates.push(CandidateName {
                                 parent_id: parent_ref,
                                 namespace,
@@ -1281,6 +1323,14 @@ mod win_imp {
             first_usn: d.first_usn.get(),
             next_usn: d.next_usn.get(),
         });
+        if let (Some(start), Some(end)) = (start_checkpoint, end_checkpoint) {
+            if start.journal_id != end.journal_id || start.next_usn < end.first_usn {
+                warnings.push(
+                    "USN journal wrapped or was recreated while FSCTL_ENUM_USN_DATA scan was running"
+                        .to_owned(),
+                );
+            }
+        }
 
         let completeness = if malformed_records == 0 && warnings.is_empty() {
             ScanCompleteness::Complete
@@ -1562,5 +1612,47 @@ mod tests {
         let vols = enumerate_local_volumes();
         assert!(!vols.is_empty());
         assert!(vols.iter().any(|v| v.letter == 'C'));
+    }
+
+    #[test]
+    fn rejects_malformed_file_name_val_len_exceeding_attr_len_or_u32_max() {
+        // Start from a valid synthetic MFT record, locate its $FILE_NAME attribute (0x30),
+        // and corrupt its resident `val_len` to both exceed `attr_len` and be `u32::MAX`.
+        let valid = make_synthetic_mft_record("hello.txt", 5, 100, false);
+        let first_attr = u16::from_le_bytes([valid[20], valid[21]]) as usize;
+        let mut off = first_attr;
+        let mut fn_off = None;
+        while off + 16 <= valid.len() {
+            let atype = u32::from_le_bytes([valid[off], valid[off + 1], valid[off + 2], valid[off + 3]]);
+            if atype == 0xFFFF_FFFF {
+                break;
+            }
+            if atype == 0x30 {
+                fn_off = Some(off);
+                break;
+            }
+            let alen = u32::from_le_bytes([valid[off + 4], valid[off + 5], valid[off + 6], valid[off + 7]]) as usize;
+            off += alen;
+        }
+        let fn_off = fn_off.expect("synthetic record must have $FILE_NAME");
+
+        // Case 1: val_len larger than record size + large name_chars (previously OOB slice panic!).
+        let mut bad1 = valid.clone();
+        bad1[fn_off + 16..fn_off + 20].copy_from_slice(&4096u32.to_le_bytes());
+        let val_off = u16::from_le_bytes([bad1[fn_off + 20], bad1[fn_off + 21]]) as usize;
+        bad1[fn_off + val_off + 64] = 250; // 500 bytes of UTF-16 name
+        let mut out = Vec::new();
+        assert!(matches!(
+            parse_mft_record_checked(&mut bad1, 42, 512, &mut out),
+            Err(MftError::MalformedRecord { .. })
+        ));
+
+        // Case 2: val_len = u32::MAX (previously integer overflow / OOB panic!).
+        let mut bad2 = valid.clone();
+        bad2[fn_off + 16..fn_off + 20].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(matches!(
+            parse_mft_record_checked(&mut bad2, 43, 512, &mut out),
+            Err(MftError::MalformedRecord { .. })
+        ));
     }
 }
