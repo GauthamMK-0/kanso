@@ -753,7 +753,7 @@ pub fn merge_taskbar_entries(
 ///
 /// Entries present in `custom_order` appear first in that order; any newly opened
 /// or previously unseen entries keep their relative natural order afterward.
-pub fn apply_custom_order(entries: &mut Vec<TaskbarEntry>, custom_order: &[String]) {
+pub fn apply_custom_order(entries: &mut [TaskbarEntry], custom_order: &[String]) {
     if custom_order.is_empty() || entries.len() < 2 {
         return;
     }
