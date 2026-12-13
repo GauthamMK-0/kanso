@@ -33,7 +33,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     TPM_LEFTALIGN, TPM_RETURNCMD, TrackPopupMenuEx, TranslateMessage, WDA_EXCLUDEFROMCAPTURE,
     WDA_NONE, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE,
     WM_DPICHANGED, WM_ENDSESSION, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST,
-    WM_QUIT, WM_RBUTTONUP, WM_SETICON, WM_SIZE, WM_USER, WNDCLASSEXW, WS_EX_NOACTIVATE,
+    WM_NULL, WM_QUIT, WM_RBUTTONUP, WM_SETICON, WM_SIZE, WM_USER, WNDCLASSEXW, WS_EX_NOACTIVATE,
     WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
     WS_OVERLAPPEDWINDOW, WS_POPUP,
 };
@@ -135,7 +135,9 @@ type PxRect = (i32, i32, i32, i32);
 /// Borderless, per-pixel transparent DirectComposition overlay window with cross-process region click-through.
 pub struct OverlayWindow {
     hwnd: HWND,
-    shared: Box<RefCell<WindowShared>>,
+    /// Raw pointer owned via `Box::into_raw` and shared with `GWLP_USERDATA` until `Drop`
+    /// clears `GWLP_USERDATA`, destroys `hwnd`, and reclaims via `Box::from_raw`.
+    shared: *mut RefCell<WindowShared>,
     tray_icon: Option<HICON>,
     tray_tooltip: String,
     visible: Cell<bool>,
@@ -221,7 +223,7 @@ impl OverlayWindow {
                 None,
             )?;
 
-            let shared = Box::new(RefCell::new(WindowShared {
+            let shared_ptr = Box::into_raw(Box::new(RefCell::new(WindowShared {
                 scale: scale.max(1.0),
                 taskbar_created_msg,
                 quit_on_destroy: primary,
@@ -229,8 +231,7 @@ impl OverlayWindow {
                 tracking_leave: false,
                 releasing_capture: false,
                 events: Vec::new(),
-            }));
-            let shared_ptr: *const RefCell<WindowShared> = &*shared;
+            })));
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, shared_ptr as isize);
 
             let affinity = if exclude_from_capture {
@@ -244,7 +245,7 @@ impl OverlayWindow {
             let tooltip = "Kanso Taskbar (Right-click for options)".to_owned();
             let mut win = Self {
                 hwnd,
-                shared,
+                shared: shared_ptr,
                 tray_icon: None,
                 tray_tooltip: tooltip,
                 visible: Cell::new(true),
@@ -256,6 +257,14 @@ impl OverlayWindow {
             }
             Ok(win)
         }
+    }
+
+    #[inline]
+    fn shared(&self) -> &RefCell<WindowShared> {
+        // SAFETY: `self.shared` was allocated via `Box::into_raw` and remains valid for the
+        // entire lifetime of `Self`; only `Drop` reclaims it after clearing `GWLP_USERDATA`
+        // and calling `DestroyWindow`.
+        unsafe { &*self.shared }
     }
 
     #[must_use]
@@ -271,13 +280,13 @@ impl OverlayWindow {
     /// Returns `true` when queued [`OverlayEvent`]s are waiting to be drained (Invariant #7).
     #[must_use]
     pub fn has_events(&self) -> bool {
-        !self.shared.borrow().events.is_empty()
+        !self.shared().borrow().events.is_empty()
     }
 
     /// Drains queued [`OverlayEvent`]s for a secondary overlay without pumping Win32 messages
     /// (since the primary overlay's `wait_for_events` / `poll_events` already pumps the thread queue).
     pub fn take_events(&self) -> Vec<OverlayEvent> {
-        std::mem::take(&mut self.shared.borrow_mut().events)
+        std::mem::take(&mut self.shared().borrow_mut().events)
     }
 
     /// Thread-safe wakeup signal to nudge the UI message loop from worker threads.
@@ -320,7 +329,7 @@ impl OverlayWindow {
         allow_input: bool,
     ) {
         let scale = {
-            let mut st = self.shared.borrow_mut();
+            let mut st = self.shared().borrow_mut();
             st.interactive_rects = interactive_rects;
             st.scale
         };
@@ -331,26 +340,13 @@ impl OverlayWindow {
             return;
         }
 
-        self.apply_click_through_style(false);
-        let px_rects: Vec<PxRect> = region_rects
-            .iter()
-            .filter_map(|r| {
-                let x1 = (r.x * scale).floor() as i32;
-                let y1 = (r.y * scale).floor() as i32;
-                let x2 = ((r.x + r.w) * scale).ceil() as i32;
-                let y2 = ((r.y + r.h) * scale).ceil() as i32;
-                if x2 > x1 && y2 > y1 {
-                    Some((x1.max(0), y1.max(0), x2.max(1), y2.max(1)))
-                } else {
-                    None
-                }
-            })
-            .collect();
+        let px_rects = compute_px_region_rects(region_rects, scale);
 
         if px_rects.is_empty() {
             self.apply_click_through_style(true);
             self.apply_window_region(None);
         } else {
+            self.apply_click_through_style(false);
             self.apply_window_region(Some(px_rects));
         }
     }
@@ -437,7 +433,7 @@ impl OverlayWindow {
 
     /// Repositions and resizes the overlay window in physical screen pixels without stealing focus.
     pub fn set_bounds(&self, x_px: i32, y_px: i32, width_px: i32, height_px: i32, scale: f32) {
-        self.shared.borrow_mut().scale = scale.max(1.0);
+        self.shared().borrow_mut().scale = scale.max(1.0);
         // SAFETY: Updating our own popup HWND position with `SWP_NOACTIVATE` (preserving visibility).
         unsafe {
             let _ = SetWindowPos(
@@ -509,7 +505,7 @@ impl OverlayWindow {
             while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                 dispatched = true;
                 if msg.message == WM_QUIT {
-                    self.shared.borrow_mut().events.push(OverlayEvent::Quit);
+                    self.shared().borrow_mut().events.push(OverlayEvent::Quit);
                     break;
                 }
                 let _ = TranslateMessage(&msg);
@@ -517,7 +513,7 @@ impl OverlayWindow {
             }
         }
         (
-            std::mem::take(&mut self.shared.borrow_mut().events),
+            std::mem::take(&mut self.shared().borrow_mut().events),
             dispatched,
         )
     }
@@ -538,6 +534,8 @@ impl OverlayWindow {
                 self.hwnd,
                 None,
             );
+            // MSDN Q135788: Post WM_NULL so menu dismissal settles cleanly for future openings.
+            let _ = PostMessageW(Some(self.hwnd), WM_NULL, WPARAM(0), LPARAM(0));
             let _ = DestroyMenu(hmenu);
             if cmd.0 > 0 { Some(cmd.0 as u32) } else { None }
         }
@@ -558,8 +556,17 @@ impl OverlayWindow {
                 hIcon: hicon,
                 ..Default::default()
             };
-            for (dst, src) in nid.szTip.iter_mut().zip(self.tray_tooltip.encode_utf16()) {
+            let max_chars = nid.szTip.len().saturating_sub(1);
+            for (dst, src) in nid
+                .szTip
+                .iter_mut()
+                .take(max_chars)
+                .zip(self.tray_tooltip.encode_utf16())
+            {
                 *dst = src;
+            }
+            if let Some(last) = nid.szTip.last_mut() {
+                *last = 0;
             }
             if Shell_NotifyIconW(NIM_ADD, &nid).as_bool() {
                 self.tray_icon = Some(hicon);
@@ -589,12 +596,33 @@ impl OverlayWindow {
 impl Drop for OverlayWindow {
     fn drop(&mut self) {
         self.remove_tray_icon();
-        // SAFETY: Clearing userdata pointer and destroying our HWND on exit.
+        // SAFETY: Clear `GWLP_USERDATA` and destroy our HWND strictly BEFORE reclaiming
+        // `self.shared` via `Box::from_raw`, so `wnd_proc` can never observe a dangling pointer.
         unsafe {
             SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
             let _ = DestroyWindow(self.hwnd);
+            drop(Box::from_raw(self.shared));
         }
     }
+}
+
+/// Converts logical region rectangles into physical-pixel Win32 region rectangles, clamping
+/// coordinates to `>= 0` before checking `x2 > x1 && y2 > y1` so offscreen rects are dropped.
+fn compute_px_region_rects(region_rects: &[Rect], scale: f32) -> Vec<PxRect> {
+    region_rects
+        .iter()
+        .filter_map(|r| {
+            let x1 = ((r.x * scale).floor() as i32).max(0);
+            let y1 = ((r.y * scale).floor() as i32).max(0);
+            let x2 = (((r.x + r.w) * scale).ceil() as i32).max(0);
+            let y2 = (((r.y + r.h) * scale).ceil() as i32).max(0);
+            if x2 > x1 && y2 > y1 {
+                Some((x1, y1, x2, y2))
+            } else {
+                None
+            }
+        })
+        .collect()
 }
 
 unsafe fn populate_menu(hmenu: HMENU, items: &[MenuItem]) {
@@ -614,12 +642,17 @@ unsafe fn populate_menu(hmenu: HMENU, items: &[MenuItem]) {
                     if let Ok(sub_menu) = CreatePopupMenu() {
                         populate_menu(sub_menu, sub);
                         let text: Vec<u16> = format!("{label}\0").encode_utf16().collect();
-                        let _ = AppendMenuW(
+                        if AppendMenuW(
                             hmenu,
                             MF_POPUP,
                             sub_menu.0 as usize,
                             PCWSTR(text.as_ptr()),
-                        );
+                        )
+                        .is_err()
+                        {
+                            // Ownership did not transfer to `hmenu`; destroy to avoid leaking `HMENU`.
+                            let _ = DestroyMenu(sub_menu);
+                        }
                     }
                 }
             }
@@ -681,6 +714,13 @@ fn lparam_xy(lp: LPARAM) -> (i32, i32) {
     (x, y)
 }
 
+#[inline]
+fn lparam_u16_xy(lp: LPARAM) -> (u32, u32) {
+    let x = (lp.0 & 0xFFFF) as u16 as u32;
+    let y = ((lp.0 >> 16) & 0xFFFF) as u16 as u32;
+    (x, y)
+}
+
 unsafe extern "system" fn wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -725,14 +765,10 @@ unsafe extern "system" fn wnd_proc(
                     let x_pt = cx as f32 / st.scale;
                     let y_pt = cy as f32 / st.scale;
                     st.events.push(OverlayEvent::MouseMove { x_pt, y_pt });
-                    if !st.tracking_leave {
-                        st.tracking_leave = true;
-                        true
-                    } else {
-                        false
-                    }
+                    !st.tracking_leave
                 };
-                // Drop `RefCell` borrow BEFORE calling `TrackMouseEvent` to prevent re-entrant panics.
+                // Drop `RefCell` borrow BEFORE calling `TrackMouseEvent` to prevent re-entrant panics,
+                // and only mark `tracking_leave = true` if registration succeeded.
                 if need_track {
                     let mut tme = TRACKMOUSEEVENT {
                         cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
@@ -740,7 +776,9 @@ unsafe extern "system" fn wnd_proc(
                         hwndTrack: hwnd,
                         dwHoverTime: 0,
                     };
-                    let _ = TrackMouseEvent(&mut tme);
+                    if TrackMouseEvent(&mut tme).is_ok() {
+                        shared.borrow_mut().tracking_leave = true;
+                    }
                 }
                 LRESULT(0)
             }
@@ -863,7 +901,9 @@ struct AppWindowShared {
 /// to consume 0 MB of RAM when closed.
 pub struct AppWindow {
     hwnd: HWND,
-    shared: Box<RefCell<AppWindowShared>>,
+    /// Raw pointer owned via `Box::into_raw` and shared with `GWLP_USERDATA` until `Drop`
+    /// clears `GWLP_USERDATA`, destroys `hwnd`, and reclaims via `Box::from_raw`.
+    shared: *mut RefCell<AppWindowShared>,
     icon_big: Option<HICON>,
     icon_small: Option<HICON>,
 }
@@ -911,13 +951,12 @@ impl AppWindow {
                 None,
             )?;
 
-            let shared = Box::new(RefCell::new(AppWindowShared {
+            let shared_ptr = Box::into_raw(Box::new(RefCell::new(AppWindowShared {
                 scale,
                 tracking_leave: false,
                 releasing_capture: false,
                 events: Vec::new(),
-            }));
-            let shared_ptr: *const RefCell<AppWindowShared> = &*shared;
+            })));
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, shared_ptr as isize);
 
             let icon_big = create_kanso_hicon(64);
@@ -941,7 +980,7 @@ impl AppWindow {
 
             let win = Self {
                 hwnd,
-                shared,
+                shared: shared_ptr,
                 icon_big,
                 icon_small,
             };
@@ -950,6 +989,14 @@ impl AppWindow {
             let _ = SetForegroundWindow(hwnd);
             Ok(win)
         }
+    }
+
+    #[inline]
+    fn shared(&self) -> &RefCell<AppWindowShared> {
+        // SAFETY: `self.shared` was allocated via `Box::into_raw` and remains valid for the
+        // entire lifetime of `Self`; only `Drop` reclaims it after clearing `GWLP_USERDATA`
+        // and calling `DestroyWindow`.
+        unsafe { &*self.shared }
     }
 
     #[must_use]
@@ -964,12 +1011,12 @@ impl AppWindow {
 
     #[must_use]
     pub fn has_events(&self) -> bool {
-        !self.shared.borrow().events.is_empty()
+        !self.shared().borrow().events.is_empty()
     }
 
     #[must_use]
     pub fn scale(&self) -> f32 {
-        self.shared.borrow().scale
+        self.shared().borrow().scale
     }
 
     /// Brings the Studio window to the foreground, restoring it if minimized.
@@ -1016,17 +1063,18 @@ impl AppWindow {
 
     /// Drains queued [`AppWindowEvent`]s collected by the thread's Win32 message pump.
     pub fn take_events(&self) -> Vec<AppWindowEvent> {
-        std::mem::take(&mut self.shared.borrow_mut().events)
+        std::mem::take(&mut self.shared().borrow_mut().events)
     }
 }
 
 impl Drop for AppWindow {
     fn drop(&mut self) {
-        // SAFETY: Clearing userdata pointer, destroying Studio HWND without posting `WM_QUIT`,
-        // and releasing owned custom HICONs.
+        // SAFETY: Clear `GWLP_USERDATA` and destroy Studio HWND strictly BEFORE reclaiming
+        // `self.shared` via `Box::from_raw`, and release owned custom HICONs.
         unsafe {
             SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
             let _ = DestroyWindow(self.hwnd);
+            drop(Box::from_raw(self.shared));
             if let Some(h) = self.icon_big.take() {
                 let _ = DestroyIcon(h);
             }
@@ -1059,12 +1107,7 @@ unsafe extern "system" fn app_wnd_proc(
                     let x_pt = cx as f32 / st.scale;
                     let y_pt = cy as f32 / st.scale;
                     st.events.push(AppWindowEvent::MouseMove { x_pt, y_pt });
-                    if !st.tracking_leave {
-                        st.tracking_leave = true;
-                        true
-                    } else {
-                        false
-                    }
+                    !st.tracking_leave
                 };
                 if need_track {
                     let mut tme = TRACKMOUSEEVENT {
@@ -1073,7 +1116,9 @@ unsafe extern "system" fn app_wnd_proc(
                         hwndTrack: hwnd,
                         dwHoverTime: 0,
                     };
-                    let _ = TrackMouseEvent(&mut tme);
+                    if TrackMouseEvent(&mut tme).is_ok() {
+                        shared.borrow_mut().tracking_leave = true;
+                    }
                 }
                 LRESULT(0)
             }
@@ -1117,11 +1162,11 @@ unsafe extern "system" fn app_wnd_proc(
                 LRESULT(0)
             }
             WM_SIZE => {
-                let (w, h) = lparam_xy(lparam);
+                let (w, h) = lparam_u16_xy(lparam);
                 if w > 0 && h > 0 {
                     shared.borrow_mut().events.push(AppWindowEvent::Resized {
-                        width_px: w as u32,
-                        height_px: h as u32,
+                        width_px: w,
+                        height_px: h,
                     });
                 }
                 LRESULT(0)
@@ -1251,16 +1296,16 @@ mod tests {
             let _ = SendMessageW(app.hwnd(), WM_CAPTURECHANGED, Some(WPARAM(0)), Some(LPARAM(0)));
             let _ = SendMessageW(app.hwnd(), WM_CANCELMODE, Some(WPARAM(0)), Some(LPARAM(0)));
 
-            app.shared.borrow_mut().releasing_capture = true;
+            app.shared().borrow_mut().releasing_capture = true;
             let _ = SendMessageW(app.hwnd(), WM_CAPTURECHANGED, Some(WPARAM(0)), Some(LPARAM(0)));
-            app.shared.borrow_mut().releasing_capture = false;
+            app.shared().borrow_mut().releasing_capture = false;
 
             let _ = SendMessageW(overlay.hwnd(), WM_CAPTURECHANGED, Some(WPARAM(0)), Some(LPARAM(0)));
             let _ = SendMessageW(overlay.hwnd(), WM_CANCELMODE, Some(WPARAM(0)), Some(LPARAM(0)));
 
-            overlay.shared.borrow_mut().releasing_capture = true;
+            overlay.shared().borrow_mut().releasing_capture = true;
             let _ = SendMessageW(overlay.hwnd(), WM_CAPTURECHANGED, Some(WPARAM(0)), Some(LPARAM(0)));
-            overlay.shared.borrow_mut().releasing_capture = false;
+            overlay.shared().borrow_mut().releasing_capture = false;
         }
 
         let app_events = app.take_events();
@@ -1433,5 +1478,97 @@ mod tests {
             0,
             "expected WS_EX_TRANSPARENT to be cleared when allow_input is true"
         );
+    }
+
+    #[test]
+    fn offscreen_negative_rects_do_not_produce_phantom_clickable_strip() {
+        let _guard = WIN32_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let offscreen = vec![
+            Rect::new(-50.0, 10.0, 30.0, 40.0),
+            Rect::new(10.0, -40.0, 50.0, 20.0),
+        ];
+        assert!(
+            compute_px_region_rects(&offscreen, 1.0).is_empty(),
+            "fully offscreen negative rects must be dropped instead of clamped to 1px"
+        );
+
+        let partial = vec![Rect::new(-10.0, -5.0, 30.0, 25.0)];
+        assert_eq!(compute_px_region_rects(&partial, 2.0), vec![(0, 0, 40, 40)]);
+
+        // Live OverlayWindow: passing only offscreen rects must leave WS_EX_TRANSPARENT set.
+        let overlay =
+            OverlayWindow::new_secondary("Kanso Offscreen Test", -32000, -32000, 300, 60, 1.0, true)
+                .expect("create secondary OverlayWindow");
+        overlay.set_interactive_regions(offscreen.clone(), &offscreen, true);
+        // SAFETY: Reading extended window style on our own live test HWND.
+        let ex_style = unsafe { GetWindowLongPtrW(overlay.hwnd(), GWL_EXSTYLE) };
+        assert_ne!(
+            ex_style & (WS_EX_TRANSPARENT.0 as isize),
+            0,
+            "offscreen-only rects must keep overlay click-through"
+        );
+    }
+
+    #[test]
+    fn app_window_wm_size_unpacks_unsigned_u16_dimensions_and_tracks_mouse_leave() {
+        let _guard = WIN32_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let app = AppWindow::new("Kanso Size/Leave Test", 700.0, 500.0, 1.0, true)
+            .expect("create AppWindow");
+        let _ = app.take_events();
+
+        // Width = 40000 (> i16::MAX = 32767) must unpack as unsigned u16, not negative i16!
+        let large_lp = LPARAM(((2160u16 as isize) << 16) | (40_000u16 as isize));
+        // SAFETY: Sending synthetic WM_SIZE / WM_MOUSEMOVE / WM_MOUSELEAVE to our own HWND.
+        unsafe {
+            let _ = SendMessageW(app.hwnd(), WM_SIZE, Some(WPARAM(0)), Some(large_lp));
+            let _ = SendMessageW(app.hwnd(), WM_MOUSEMOVE, Some(WPARAM(0)), Some(make_lparam(15, 25)));
+            let _ = SendMessageW(app.hwnd(), WM_MOUSELEAVE, Some(WPARAM(0)), Some(LPARAM(0)));
+        }
+        let events = app.take_events();
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                AppWindowEvent::Resized {
+                    width_px: 40_000,
+                    height_px: 2160
+                }
+            )),
+            "expected Resized(40000, 2160), got {events:?}"
+        );
+        assert!(
+            events.iter().any(|e| matches!(e, AppWindowEvent::MouseLeave)),
+            "expected MouseLeave, got {events:?}"
+        );
+        assert!(!app.shared().borrow().tracking_leave);
+    }
+
+    #[test]
+    fn populate_menu_cleans_up_submenu_and_handles_nested_items() {
+        let _guard = WIN32_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let items = vec![
+            MenuItem::Action {
+                id: 1,
+                label: "Open".to_owned(),
+                checked: true,
+            },
+            MenuItem::Separator,
+            MenuItem::Submenu {
+                label: "Nested".to_owned(),
+                items: vec![MenuItem::Action {
+                    id: 2,
+                    label: "Child".to_owned(),
+                    checked: false,
+                }],
+            },
+        ];
+        // SAFETY: Building a temporary popup menu and destroying it, plus exercising
+        // failed AppendMenuW cleanup path on a null parent HMENU.
+        unsafe {
+            let hmenu = CreatePopupMenu().expect("create popup menu");
+            populate_menu(hmenu, &items);
+            let _ = DestroyMenu(hmenu);
+
+            populate_menu(HMENU::default(), &items);
+        }
     }
 }
