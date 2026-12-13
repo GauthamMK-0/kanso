@@ -42,6 +42,9 @@ use kanso_win32::{
 };
 use studio_view::{StudioTab, build_studio_tree};
 
+const DAEMON_INSTANCE_MUTEX: &str = "Local\\KansoDaemonSingleInstance";
+const CREATE_NO_WINDOW_FLAG: u32 = 0x0800_0000;
+
 // Minimal tray escape menu command IDs (full settings live in Kanso Studio)
 const CMD_TRAY_OPEN_STUDIO: u32 = 1001;
 const CMD_TRAY_RESTORE_QUIT: u32 = 1099;
@@ -1239,21 +1242,35 @@ struct ParsedCliArgs {
     config: ReplacementTaskbarConfig,
     restore: bool,
     no_notch: bool,
+    no_watchdog: bool,
     open_studio: bool,
+    watchdog: Option<(u32, String)>,
 }
 
 fn parse_cli_args<'a>(args: impl IntoIterator<Item = &'a str>) -> ParsedCliArgs {
     let mut cfg = ReplacementTaskbarConfig::default();
     let mut restore = false;
     let mut no_notch = false;
+    let mut no_watchdog = false;
     let mut open_studio = false;
+    let mut watchdog: Option<(u32, String)> = None;
     let list: Vec<&'a str> = args.into_iter().collect();
     let mut i = 0usize;
     while i < list.len() {
         match list[i] {
             "--restore" => restore = true,
             "--no-notch" => no_notch = true,
+            "--no-watchdog" => no_watchdog = true,
             "--settings" => open_studio = true,
+            "--watchdog" if i + 2 < list.len() => {
+                if let Ok(pid) = list[i + 1].parse::<u32>()
+                    && pid > 0
+                    && !list[i + 2].is_empty()
+                {
+                    watchdog = Some((pid, list[i + 2].to_owned()));
+                }
+                i += 2;
+            }
             "--auto-hide" => cfg.auto_hide = true,
             "--show-in-screenshots" => cfg.hide_in_screenshots = false,
             "--top" => cfg.position = BarPosition::Top,
@@ -1292,7 +1309,36 @@ fn parse_cli_args<'a>(args: impl IntoIterator<Item = &'a str>) -> ParsedCliArgs 
         config: cfg,
         restore,
         no_notch,
+        no_watchdog,
         open_studio,
+        watchdog,
+    }
+}
+
+/// Spawns a passive out-of-process watchdog (`--watchdog <pid> <clean_event>`) that blocks in the
+/// Windows kernel (`0%` CPU) and restores the native taskbar if this daemon terminates abnormally
+/// (e.g. `TerminateProcess` / Task Manager End Task / native crash) without creating competing
+/// shell controllers.
+fn spawn_recovery_watchdog() {
+    let pid = std::process::id();
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let event_name = format!("Local\\KansoDaemonCleanExit_{pid}_{nonce}");
+    let Some(signal) = shell::CleanExitSignal::create(&event_name) else {
+        return;
+    };
+    shell::register_process_clean_exit_signal(signal);
+
+    if let Ok(exe) = std::env::current_exe() {
+        let mut cmd = std::process::Command::new(exe);
+        cmd.args(["--watchdog", &pid.to_string(), &event_name]);
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(CREATE_NO_WINDOW_FLAG);
+        }
+        let _ = cmd.spawn();
     }
 }
 
@@ -1307,19 +1353,32 @@ fn main() {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     let cli = parse_cli_args(raw_args.iter().map(String::as_str));
 
+    if let Some((parent_pid, clean_event_name)) = cli.watchdog {
+        let _ = shell::run_watchdog_wait(
+            parent_pid,
+            &clean_event_name,
+            DAEMON_INSTANCE_MUTEX,
+            shell::restore_native_taskbar_now,
+        );
+        return;
+    }
+
     if cli.restore {
         shell::restore_native_taskbar_now();
         println!("Restored native Windows taskbar and screen work area.");
         return;
     }
 
-    let Some(_single_instance) = SingleInstanceGuard::acquire("Local\\KansoDaemonSingleInstance") else {
+    let Some(_single_instance) = SingleInstanceGuard::acquire(DAEMON_INSTANCE_MUTEX) else {
         return;
     };
 
     // Invariant #2: Initialize Per-Monitor V2 DPI before querying monitor geometry or cursor coords.
     shell::init_dpi_awareness();
     shell::install_emergency_restore_hooks();
+    if !cli.no_watchdog {
+        spawn_recovery_watchdog();
+    }
 
     let mut cfg = cli.config;
     let mut notch_cfg = NotchConfig::default();
@@ -2213,9 +2272,11 @@ fn main() {
     drop(media_cmd_tx);
     shell_sync.shutdown();
     shutdown_workers_before_restore(&running, &shutdown, worker_handles, || {
-        // Invariant #4: unhook keyboard hook strictly on process exit, then restore native taskbar.
+        // Invariant #4: unhook keyboard hook strictly on process exit, then restore native taskbar
+        // and notify the passive watchdog so it exits cleanly without touching the shell.
         hotkeys::stop_win_number_hook();
         shell::restore_native_taskbar_now();
+        shell::mark_process_clean_exit();
     });
 }
 
@@ -2791,5 +2852,24 @@ mod tests {
         assert_eq!(launch_target_for_entry(&entry), Some("C:\\Code.exe"));
         let menu = build_entry_context_menu(&entry, 0, 1);
         assert!(menu.iter().any(|m| matches!(m, MenuItem::Action { id, .. } if *id == CMD_ENTRY_LAUNCH)));
+    }
+
+    #[test]
+    fn issue20_watchdog_cli_flags_parse_safely_and_reject_zero_pid() {
+        let valid = parse_cli_args(["--watchdog", "4242", "Local\\KansoClean_4242"]);
+        assert_eq!(
+            valid.watchdog,
+            Some((4242, "Local\\KansoClean_4242".to_owned()))
+        );
+        assert!(!valid.restore);
+        assert!(!valid.no_watchdog);
+
+        // Zero PID or missing event name must be rejected cleanly.
+        assert_eq!(
+            parse_cli_args(["--watchdog", "0", "Local\\Bad"]).watchdog,
+            None
+        );
+        assert_eq!(parse_cli_args(["--watchdog", "1234"]).watchdog, None);
+        assert!(parse_cli_args(["--no-watchdog"]).no_watchdog);
     }
 }

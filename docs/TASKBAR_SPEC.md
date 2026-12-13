@@ -6,10 +6,21 @@ This document describes the lifecycle, high-resolution icon pipeline, native D3D
 
 ## 1. Native Taskbar Replacement Lifecycle (`crates/kanso-win32/src/shell.rs`)
 
-1. **DPI & Restore Hooks**: Calls `init_dpi_awareness()` (Per-Monitor V2) and `install_emergency_restore_hooks()` (`SetConsoleCtrlHandler` + panic hook) on startup before querying monitor geometry.
+1. **DPI, Restore Hooks & Passive Watchdog**: Calls `init_dpi_awareness()` (Per-Monitor V2) and `install_emergency_restore_hooks()` (`SetConsoleCtrlHandler` + panic hook) on startup before querying monitor geometry, and spawns a passive out-of-process watchdog (`kanso-daemon.exe --watchdog <pid> <clean_event>`, opt-out via `--no-watchdog`) that blocks on kernel wait handles (`0%` CPU).
 2. **Hide**: Locates `Shell_TrayWnd` (and `Shell_SecondaryTrayWnd` if enabled) and calls `ShowWindow(hwnd, SW_HIDE)`.
-3. **Work Area Reservation**: Captures `MONITORINFO::rcWork` prior to modification and applies `SystemParametersInfoW(SPI_SETWORKAREA, 0, &rect, SPIF_SENDCHANGE)` (**never** `SPIF_UPDATEINIFILE`, zero registry writes).
-4. **Guaranteed Restore**: Runs automatically on normal quit, tray/bar **Restore Windows Taskbar & Quit**, `Ctrl+C`, panic, or `kanso-daemon.exe --restore` (`restore-taskbar.bat`).
+3. **Work Area Reservation**: Captures `MONITORINFO::rcWork` prior to modification and applies `SystemParametersInfoW(SPI_SETWORKAREA, 0, &rect, SPIF_SENDCHANGE)` (**never** `SPIF_UPDATEINIFILE`, zero Windows Registry writes).
+4. **Taskbar Recovery Coverage & Limits**:
+   In-process handlers cannot execute under every OS failure mode, so Kanso layers in-process restoration, a single-controller passive watchdog, and a zero-registry manual fallback:
+
+| Scenario / Failure Mode | Covered Automatically? | Mechanism & Notes |
+| :--- | :--- | :--- |
+| Normal exit, tray/Studio **Restore Windows Taskbar & Quit**, `WM_ENDSESSION` (logoff/shutdown) | **Yes** (in-process) | Joins all background shell workers, unhooks `WH_KEYBOARD_LL`, calls `restore_native_taskbar_now()`, and signals `CleanExitSignal` so the passive watchdog exits without touching the shell. |
+| Console `Ctrl+C`, `Ctrl+Break`, console window close (`SetConsoleCtrlHandler`) | **Yes** (in-process) | Console control handler restores native taskbar + work area and signals `CleanExitSignal`. |
+| Unwinding Rust `panic!` | **Yes** (in-process) | Registered `std::panic::set_hook` restores native taskbar + work area and signals `CleanExitSignal` before delegating to the previous panic hook. |
+| Forced daemon termination (`TerminateProcess` / Task Manager End Task), native SEH crash, `abort()` | **Yes** (out-of-process watchdog, when running) | Passive `--watchdog` helper detects parent exit with an unsignaled `CleanExitSignal`, acquires `Local\KansoDaemonSingleInstance` exclusively (skipping recovery if a new daemon already owns shell control), marks the event handled so sibling watchdogs cannot double-restore, and calls `restore_native_taskbar_now()`. |
+| `explorer.exe` crash & restart while daemon is running | **Yes** (`TaskbarCreated`) | `OverlayWindow` translates `RegisterWindowMessageW("TaskbarCreated")` into `OverlayEvent::TaskbarCreated`, reinstalling the tray icon, invalidating the work-area cache, and re-syncing shell state via `ShellSyncWorker`. |
+| OS power loss, BSOD, or hard reboot | **Yes** (by design, on next boot) | Kanso makes **zero Windows Registry writes** and never passes `SPIF_UPDATEINIFILE`; Windows always boots cleanly with the default native taskbar and work area intact. |
+| **Uncovered**: Process-tree kill (daemon + watchdog both terminated), `--no-watchdog` or watchdog killed beforehand, `explorer.exe` dead when watchdog runs, or suspended/frozen daemon | **No** (manual fallback) | Run `kanso-daemon.exe --restore` (`legacy/restore-taskbar.bat`) or restart `explorer.exe` to restore `Shell_TrayWnd` and recalculate work area from the live tray rect. |
 
 ---
 

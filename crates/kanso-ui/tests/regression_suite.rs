@@ -3,13 +3,17 @@ use std::sync::Mutex;
 use kanso_core::RgbaColor;
 use kanso_ui::layout::compute_layout;
 use kanso_ui::renderer::{D2dOverlayRenderer, RendererFault, is_device_lost};
-use windows::Win32::Foundation::{D2DERR_RECREATE_TARGET, E_INVALIDARG, E_OUTOFMEMORY, S_OK};
+use kanso_ui::window::{OverlayEvent, OverlayWindow, SingleInstanceGuard};
+use kanso_ui::{Align, DrawCmd, GlassAppearance, Insets, Rect, Spring, TextStyle, UiNode};
+use windows::Win32::Foundation::{
+    D2DERR_RECREATE_TARGET, E_INVALIDARG, E_OUTOFMEMORY, LPARAM, S_OK, WPARAM,
+};
 use windows::Win32::Graphics::Dxgi::{
     DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
     DXGI_ERROR_DRIVER_INTERNAL_ERROR,
 };
-use kanso_ui::window::{OverlayWindow, SingleInstanceGuard};
-use kanso_ui::{Align, DrawCmd, GlassAppearance, Insets, Rect, Spring, TextStyle, UiNode};
+use windows::Win32::UI::WindowsAndMessaging::{RegisterWindowMessageW, SendMessageW};
+use windows::core::PCWSTR;
 
 static GPU_WIN_LOCK: Mutex<()> = Mutex::new(());
 
@@ -397,4 +401,31 @@ fn issue_22_device_removed_reset_resize_failure_and_adapter_change_recovery() {
             .render(&layout.commands, w as f32 / scale, h as f32 / scale)
             .expect("render after DPI/resolution change");
     }
+}
+
+#[test]
+fn issue_20_explorer_restart_taskbar_created_message_emits_overlay_event() {
+    let _guard = GPU_WIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let win = OverlayWindow::new("Kanso Explorer Restart Test", -32000, -32000, 320, 48, 1.0, false)
+        .expect("create offscreen OverlayWindow");
+    win.set_visible(false);
+
+    let msg_name: Vec<u16> = "TaskbarCreated\0".encode_utf16().collect();
+    // SAFETY: Querying Windows' registered `TaskbarCreated` broadcast message ID and sending it
+    // directly to our own hidden test HWND (never broadcasting to the live desktop).
+    let tb_msg = unsafe { RegisterWindowMessageW(PCWSTR(msg_name.as_ptr())) };
+    assert_ne!(tb_msg, 0, "RegisterWindowMessageW(TaskbarCreated) must succeed");
+
+    // SAFETY: Delivering the registered `TaskbarCreated` message to our own offscreen HWND.
+    unsafe {
+        let _ = SendMessageW(win.hwnd(), tb_msg, Some(WPARAM(0)), Some(LPARAM(0)));
+    }
+
+    let events = win.poll_events();
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, OverlayEvent::TaskbarCreated)),
+        "OverlayWindow must emit OverlayEvent::TaskbarCreated on Explorer restart, got {events:?}"
+    );
 }

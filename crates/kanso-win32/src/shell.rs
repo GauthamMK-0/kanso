@@ -3,7 +3,17 @@
 //! Uses purely in-memory Win32 calls:
 //! - `ShowWindow(Shell_TrayWnd, SW_HIDE / SW_SHOW)`
 //! - `SystemParametersInfoW(SPI_SETWORKAREA, ..., SPIF_SENDCHANGE)` (never `SPIF_UPDATEINIFILE`)
-//! - `SetConsoleCtrlHandler` + panic hook so the native taskbar always comes back cleanly.
+//! - In-process `SetConsoleCtrlHandler` + panic hook for normal termination, `Ctrl+C`/console
+//!   close, and Rust panics.
+//! - Optional passive out-of-process watchdog ([`run_watchdog_wait`]) coordinated via a named
+//!   [`CleanExitSignal`] event and the single-instance mutex to recover after forced termination
+//!   (`TerminateProcess` / Task Manager End Task) or native crashes without creating competing
+//!   shell controllers.
+//!
+//! Note: In-process handlers cannot execute after forced termination, native crashes, or power
+//! loss; and an out-of-process watchdog cannot recover if the entire process tree is killed or
+//! `explorer.exe` is unavailable. In those cases, run `kanso-daemon.exe --restore` (or reboot,
+//! since Kanso performs zero Windows Registry writes).
 
 /// Physical and logical geometry of the primary monitor.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -217,11 +227,165 @@ pub fn cursor_position_px() -> Option<(i32, i32)> {
     }
 }
 
-/// Installs Ctrl+C / Console close and panic hooks that automatically call [`restore_native_taskbar_now`].
+/// Outcome returned by [`run_watchdog_wait`] after monitoring a parent daemon process.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WatchdogOutcome {
+    /// The parent signaled clean exit (normal quit, `WM_ENDSESSION`, `Ctrl+C`, or panic hook);
+    /// the watchdog exited without touching the shell.
+    ParentExitedCleanly,
+    /// The parent terminated abnormally without signaling clean exit; the watchdog acquired
+    /// exclusive shell ownership and executed recovery once.
+    RecoveredAfterAbnormalExit,
+    /// The parent exited abnormally, but another daemon instance already holds the single-instance
+    /// mutex; recovery was skipped to prevent competing shell controllers.
+    SkippedCompetingController,
+    /// Invalid empty synchronization object names were supplied.
+    InvalidConfiguration,
+}
+
+/// Process-owned manual-reset kernel event used to tell a passive watchdog whether the daemon
+/// completed in-process taskbar restoration before exiting.
+///
+/// Dropping [`CleanExitSignal`] without calling [`Self::mark_clean_exit`] leaves the event
+/// unsignaled, allowing a watching process to detect forced termination (`TerminateProcess`)
+/// or unrecoverable native crashes.
+pub struct CleanExitSignal {
+    #[cfg(target_os = "windows")]
+    handle: isize,
+}
+
+impl CleanExitSignal {
+    /// Creates a new unsignaled manual-reset named kernel event (e.g. `Local\KansoCleanExit_<pid>`).
+    #[must_use]
+    pub fn create(name: &str) -> Option<Self> {
+        #[cfg(target_os = "windows")]
+        {
+            win_imp::create_clean_exit_signal(name).map(|handle| Self { handle })
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = name;
+            None
+        }
+    }
+
+    /// Marks that the owning process has completed taskbar restoration and is exiting cleanly.
+    pub fn mark_clean_exit(&self) {
+        #[cfg(target_os = "windows")]
+        {
+            win_imp::signal_clean_exit_handle(self.handle);
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for CleanExitSignal {
+    fn drop(&mut self) {
+        win_imp::close_handle_raw(self.handle);
+    }
+}
+
+/// Exclusive named-mutex guard used by the watchdog and integration tests to guarantee
+/// at most one active shell controller at any time.
+pub struct ShellControllerLock {
+    #[cfg(target_os = "windows")]
+    handle: isize,
+}
+
+impl ShellControllerLock {
+    /// Attempts to acquire a named local Win32 mutex without blocking.
+    /// Returns `None` if another process already owns the mutex.
+    #[must_use]
+    pub fn try_acquire(name: &str) -> Option<Self> {
+        #[cfg(target_os = "windows")]
+        {
+            win_imp::try_acquire_named_mutex(name).map(|handle| Self { handle })
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = name;
+            None
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for ShellControllerLock {
+    fn drop(&mut self) {
+        win_imp::close_handle_raw(self.handle);
+    }
+}
+
+/// Registers the current daemon's [`CleanExitSignal`] so process-exit hooks (`Ctrl+C`, panic,
+/// and normal shutdown via [`mark_process_clean_exit`]) notify the passive watchdog cleanly.
+pub fn register_process_clean_exit_signal(signal: CleanExitSignal) {
+    #[cfg(target_os = "windows")]
+    {
+        win_imp::register_process_clean_exit_signal(signal);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = signal;
+    }
+}
+
+/// Signals the registered process [`CleanExitSignal`] after taskbar restoration completes on a
+/// clean exit path. Must NOT be called when merely toggling `hide_native_taskbar = false` at runtime.
+pub fn mark_process_clean_exit() {
+    #[cfg(target_os = "windows")]
+    {
+        win_imp::mark_process_clean_exit();
+    }
+}
+
+/// Blocks passively (`0%` CPU via kernel wait) until either `parent_pid` terminates or
+/// `clean_event_name` is signaled.
+///
+/// If the parent exits without signaling `clean_event_name`, this function acquires
+/// `instance_mutex_name` exclusively before invoking `on_recover` and marks `clean_event_name`
+/// so neither a newly launched daemon nor a concurrent watchdog can race or double-restore.
+pub fn run_watchdog_wait<F: FnOnce()>(
+    parent_pid: u32,
+    clean_event_name: &str,
+    instance_mutex_name: &str,
+    on_recover: F,
+) -> WatchdogOutcome {
+    #[cfg(target_os = "windows")]
+    {
+        win_imp::run_watchdog_wait(parent_pid, clean_event_name, instance_mutex_name, on_recover)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (parent_pid, clean_event_name, instance_mutex_name, on_recover);
+        WatchdogOutcome::InvalidConfiguration
+    }
+}
+
+/// Installs in-process `SetConsoleCtrlHandler` (`Ctrl+C`, `Ctrl+Break`, console close) and
+/// Rust panic hooks that invoke [`restore_native_taskbar_now`] and [`mark_process_clean_exit`].
+///
+/// These hooks cover console interruption and unwinding Rust panics, but **cannot** execute
+/// after forced termination (`TerminateProcess`), native crashes (`abort`/SEH), or power loss;
+/// pair with [`run_watchdog_wait`] and `--restore` for out-of-process recovery.
 pub fn install_emergency_restore_hooks() {
     #[cfg(target_os = "windows")]
     {
         win_imp::install_emergency_restore_hooks();
+    }
+}
+
+/// Installs `SetConsoleCtrlHandler` and panic hooks using a custom restore callback.
+///
+/// Primarily intended for isolated Windows integration tests that verify real console-control
+/// and panic-hook delivery without mutating the user's live desktop taskbar.
+pub fn install_emergency_restore_hooks_with(on_restore: fn()) {
+    #[cfg(target_os = "windows")]
+    {
+        win_imp::install_emergency_restore_hooks_with(on_restore);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = on_restore;
     }
 }
 
@@ -233,8 +397,12 @@ mod win_imp {
     use std::mem::{MaybeUninit, size_of};
     use std::path::Path;
     use std::ptr::null_mut;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Mutex, Once};
-    use windows_sys::Win32::Foundation::{BOOL, CloseHandle, HWND, POINT, RECT};
+    use windows_sys::Win32::Foundation::{
+        BOOL, CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, POINT, RECT,
+        WAIT_OBJECT_0,
+    };
     use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
     use windows_sys::Win32::Graphics::Gdi::{
         GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITOR_DEFAULTTONEAREST, MONITORINFO,
@@ -242,8 +410,10 @@ mod win_imp {
     };
     use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
     use windows_sys::Win32::System::Threading::{
-        OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
-        QueryFullProcessImageNameW,
+        CreateEventW, CreateMutexW, EVENT_MODIFY_STATE, INFINITE, OpenEventW, OpenProcess,
+        PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+        QueryFullProcessImageNameW, SYNCHRONIZATION_SYNCHRONIZE, SetEvent, WaitForMultipleObjects,
+        WaitForSingleObject,
     };
     use windows_sys::Win32::UI::HiDpi::{
         DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForSystem, SetProcessDpiAwarenessContext,
@@ -708,12 +878,187 @@ mod win_imp {
         restore_work_area();
     }
 
+    static CLEAN_EXIT_SIGNAL: Mutex<Option<CleanExitSignal>> = Mutex::new(None);
+    static EMERGENCY_RESTORE_FN: AtomicUsize = AtomicUsize::new(0);
+
+    fn encode_wide_nul(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    pub fn create_clean_exit_signal(name: &str) -> Option<isize> {
+        if name.is_empty() {
+            return None;
+        }
+        let wide = encode_wide_nul(name);
+        // SAFETY: Creating a manual-reset, initially unsignaled named Win32 event with valid NUL-terminated UTF-16 name.
+        let handle = unsafe { CreateEventW(std::ptr::null(), 1, 0, wide.as_ptr()) };
+        if handle.is_null() {
+            None
+        } else {
+            Some(handle as isize)
+        }
+    }
+
+    pub fn signal_clean_exit_handle(handle_raw: isize) {
+        if handle_raw == 0 {
+            return;
+        }
+        // SAFETY: `handle_raw` is an open Win32 event handle owned by `CleanExitSignal`.
+        unsafe {
+            SetEvent(handle_raw as HANDLE);
+        }
+    }
+
+    pub fn close_handle_raw(handle_raw: isize) {
+        if handle_raw == 0 {
+            return;
+        }
+        // SAFETY: Closing an owned Win32 kernel handle on drop.
+        unsafe {
+            CloseHandle(handle_raw as HANDLE);
+        }
+    }
+
+    pub fn try_acquire_named_mutex(name: &str) -> Option<isize> {
+        if name.is_empty() {
+            return None;
+        }
+        let wide = encode_wide_nul(name);
+        // SAFETY: Creating a named local mutex and atomically checking `ERROR_ALREADY_EXISTS`.
+        unsafe {
+            let handle = CreateMutexW(std::ptr::null(), 0, wide.as_ptr());
+            if handle.is_null() {
+                return None;
+            }
+            if GetLastError() == ERROR_ALREADY_EXISTS {
+                CloseHandle(handle);
+                return None;
+            }
+            Some(handle as isize)
+        }
+    }
+
+    pub fn register_process_clean_exit_signal(signal: CleanExitSignal) {
+        let mut guard = CLEAN_EXIT_SIGNAL.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(signal);
+    }
+
+    pub fn mark_process_clean_exit() {
+        let guard = CLEAN_EXIT_SIGNAL.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref sig) = *guard {
+            sig.mark_clean_exit();
+        }
+    }
+
+    fn is_event_signaled(event_handle: HANDLE) -> bool {
+        if event_handle.is_null() {
+            return false;
+        }
+        // SAFETY: Zero-timeout poll on a valid Win32 event handle opened with `SYNCHRONIZATION_SYNCHRONIZE`.
+        unsafe { WaitForSingleObject(event_handle, 0) == WAIT_OBJECT_0 }
+    }
+
+    pub fn run_watchdog_wait<F: FnOnce()>(
+        parent_pid: u32,
+        clean_event_name: &str,
+        instance_mutex_name: &str,
+        on_recover: F,
+    ) -> WatchdogOutcome {
+        if parent_pid == 0 || clean_event_name.is_empty() || instance_mutex_name.is_empty() {
+            return WatchdogOutcome::InvalidConfiguration;
+        }
+
+        let event_wide = encode_wide_nul(clean_event_name);
+        // SAFETY: Opening the parent's named clean-exit event and process handle for synchronization.
+        let clean_event: HANDLE = unsafe {
+            OpenEventW(
+                SYNCHRONIZATION_SYNCHRONIZE | EVENT_MODIFY_STATE,
+                0,
+                event_wide.as_ptr(),
+            )
+        };
+        // SAFETY: Opening the parent process handle with `PROCESS_SYNCHRONIZE` to wait for exit.
+        let parent_handle: HANDLE = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, parent_pid) };
+
+        struct HandleGuard(HANDLE);
+        impl Drop for HandleGuard {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    // SAFETY: Closing owned kernel handle opened in `run_watchdog_wait`.
+                    unsafe {
+                        CloseHandle(self.0);
+                    }
+                }
+            }
+        }
+        let _clean_guard = HandleGuard(clean_event);
+        let _parent_guard = HandleGuard(parent_handle);
+
+        if !parent_handle.is_null() && !clean_event.is_null() {
+            let handles = [parent_handle, clean_event];
+            // SAFETY: Waiting passively on two valid kernel handles (`parent_handle`, `clean_event`).
+            let wait_res = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) };
+            if wait_res == WAIT_OBJECT_0 + 1 || is_event_signaled(clean_event) {
+                return WatchdogOutcome::ParentExitedCleanly;
+            }
+        } else if !parent_handle.is_null() {
+            // SAFETY: Waiting passively on valid parent process handle.
+            unsafe {
+                WaitForSingleObject(parent_handle, INFINITE);
+            }
+        } else if !clean_event.is_null() && is_event_signaled(clean_event) {
+            return WatchdogOutcome::ParentExitedCleanly;
+        }
+
+        // Parent has terminated without signaling clean exit. Acquire exclusive shell ownership
+        // before mutating the taskbar so we never race a newly started daemon or sibling watchdog.
+        let Some(_lock) = ShellControllerLock::try_acquire(instance_mutex_name) else {
+            return WatchdogOutcome::SkippedCompetingController;
+        };
+
+        // Re-check clean-exit signal inside the exclusive critical section so two concurrent
+        // watchdogs or a late clean-exit signal can never double-restore.
+        if is_event_signaled(clean_event) {
+            return WatchdogOutcome::ParentExitedCleanly;
+        }
+        if !clean_event.is_null() {
+            // SAFETY: Marking the session event handled under the exclusive mutex before releasing it.
+            unsafe {
+                SetEvent(clean_event);
+            }
+        }
+
+        on_recover();
+        WatchdogOutcome::RecoveredAfterAbnormalExit
+    }
+
+    fn run_registered_emergency_restore() {
+        let ptr = EMERGENCY_RESTORE_FN.load(Ordering::Acquire);
+        if ptr != 0 {
+            // SAFETY: `ptr` was stored from a valid `fn()` pointer in `install_emergency_restore_hooks_with`.
+            let callback: fn() = unsafe { std::mem::transmute(ptr) };
+            callback();
+        } else {
+            restore_native_taskbar_now();
+        }
+        mark_process_clean_exit();
+    }
+
     unsafe extern "system" fn console_ctrl_handler(_ctrl_type: u32) -> BOOL {
-        restore_native_taskbar_now();
+        run_registered_emergency_restore();
         0 // Pass through to default termination after restoring taskbar
     }
 
+    fn restore_native_taskbar_callback() {
+        restore_native_taskbar_now();
+    }
+
     pub fn install_emergency_restore_hooks() {
+        install_emergency_restore_hooks_with(restore_native_taskbar_callback);
+    }
+
+    pub fn install_emergency_restore_hooks_with(on_restore: fn()) {
+        EMERGENCY_RESTORE_FN.store(on_restore as usize, Ordering::Release);
         static ONCE: Once = Once::new();
         ONCE.call_once(|| {
             // SAFETY: Static extern "system" handler valid for the lifetime of the process.
@@ -722,7 +1067,7 @@ mod win_imp {
             }
             let prev = std::panic::take_hook();
             std::panic::set_hook(Box::new(move |info| {
-                restore_native_taskbar_now();
+                run_registered_emergency_restore();
                 prev(info);
             }));
         });
