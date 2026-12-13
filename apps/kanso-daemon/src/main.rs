@@ -504,6 +504,59 @@ impl ShutdownSignal {
     }
 }
 
+/// Saturating decrement for `hold_open_count` so unbalanced release paths can never underflow
+/// to `usize::MAX` and permanently wedge auto-hide open.
+fn decrement_hold_open(counter: &AtomicUsize) {
+    let _ = counter.try_update(Ordering::AcqRel, Ordering::Acquire, |v| {
+        Some(v.saturating_sub(1))
+    });
+}
+
+/// Applies buffered `EntriesUpdated` snapshots once a press/drag finishes, preserving any
+/// custom order changes made during the drag instead of silently dropping poller updates.
+fn reconcile_pending_entries(
+    is_dragging: bool,
+    entries: &mut Vec<TaskbarEntry>,
+    pending_entries: &mut Option<Vec<TaskbarEntry>>,
+    custom_order: &[String],
+) -> bool {
+    if is_dragging {
+        return false;
+    }
+    if let Some(mut next) = pending_entries.take() {
+        apply_custom_order(&mut next, custom_order);
+        *entries = next;
+        return true;
+    }
+    false
+}
+
+/// Sequences `WDA_EXCLUDEFROMCAPTURE` toggles against the backdrop capturer gate so Invariant #3
+/// has zero TOCTOU window in either direction:
+/// - `false -> true`: apply `WDA_EXCLUDEFROMCAPTURE` FIRST, then allow captures.
+/// - `true -> false`: disallow captures and drain any in-flight capture via `capture_gate` FIRST,
+///   then clear `WDA_EXCLUDEFROMCAPTURE` (`WDA_NONE`).
+fn sequence_screenshot_exclusion_toggle(
+    hide_in_screenshots: bool,
+    capture_allowed: &AtomicBool,
+    capture_gate: &Mutex<()>,
+    mut set_window_exclusion: impl FnMut(bool),
+    mut publish_config: impl FnMut(),
+) {
+    if hide_in_screenshots {
+        set_window_exclusion(true);
+        publish_config();
+        capture_allowed.store(true, Ordering::Release);
+    } else {
+        capture_allowed.store(false, Ordering::Release);
+        publish_config();
+        // Wait for any in-flight `GetDC`/`BitBlt` to finish while `WDA_EXCLUDEFROMCAPTURE` is still on.
+        let _drain = capture_gate.lock().unwrap_or_else(|e| e.into_inner());
+        drop(_drain);
+        set_window_exclusion(false);
+    }
+}
+
 /// Joins all daemon background workers cleanly before running the shell-restoration callback
 /// so no worker thread can re-hide `Shell_TrayWnd` or re-apply `SPI_SETWORKAREA` after exit.
 fn shutdown_workers_before_restore(
@@ -813,6 +866,8 @@ fn spawn_backdrop_capturer(
     shared_notch_config: Arc<Mutex<NotchConfig>>,
     auto_hide_revealed: Arc<AtomicBool>,
     notch_glass_visible: Arc<AtomicBool>,
+    capture_allowed: Arc<AtomicBool>,
+    capture_gate: Arc<Mutex<()>>,
     shared_backdrop: Arc<Mutex<BackdropFrame>>,
     backdrop_gen: Arc<AtomicU64>,
     shared_notch_backdrop: Arc<Mutex<BackdropFrame>>,
@@ -834,7 +889,7 @@ fn spawn_backdrop_capturer(
 
                 // Invariant #3: pause continuous capture whenever overlays are visible in screenshots
                 // to prevent feedback loops.
-                if !cfg.hide_in_screenshots {
+                if !cfg.hide_in_screenshots || !capture_allowed.load(Ordering::Acquire) {
                     if !shutdown.sleep_or_exit(Duration::from_millis(100)) {
                         break;
                     }
@@ -857,50 +912,57 @@ fn spawn_backdrop_capturer(
                 let now_ms = started.elapsed().as_millis() as u64;
                 let mut captured_any = false;
 
-                if capture_bar
-                    && capture_strip_into(
-                        &mut capturer,
-                        &cfg,
-                        monitor,
-                        &shared_backdrop,
-                        &mut last_bgra,
-                        &backdrop_gen,
-                    )
                 {
-                    captured_any = true;
-                } else if !capture_bar {
-                    last_bgra.clear();
-                }
-
-                if capture_notch {
-                    let notch_cfg = shared_notch_config
-                        .lock()
-                        .map(|g| g.clone())
-                        .unwrap_or_default();
-                    let (nx, ny, nw, nh, _, _) = NotchHost::compute_bounds_px(&notch_cfg, monitor);
-                    let dst_w = (nw as u32 / 2).clamp(160, 512);
-                    let dst_h = (nh as u32 / 2).clamp(64, 192);
-                    if capturer.capture_bgra_into(
-                        nx,
-                        ny,
-                        nw,
-                        nh,
-                        dst_w,
-                        dst_h,
-                        &mut last_notch_bgra,
-                    ) {
-                        let next_gen = notch_backdrop_gen.fetch_add(1, Ordering::AcqRel) + 1;
-                        if let Ok(mut guard) = shared_notch_backdrop.lock() {
-                            guard.generation = next_gen;
-                            guard.width = dst_w;
-                            guard.height = dst_h;
-                            guard.bgra.clear();
-                            guard.bgra.extend_from_slice(&last_notch_bgra);
-                        }
-                        captured_any = true;
+                    let _cap_guard = capture_gate.lock().unwrap_or_else(|e| e.into_inner());
+                    if !capture_allowed.load(Ordering::Acquire) {
+                        continue;
                     }
-                } else {
-                    last_notch_bgra.clear();
+
+                    if capture_bar
+                        && capture_strip_into(
+                            &mut capturer,
+                            &cfg,
+                            monitor,
+                            &shared_backdrop,
+                            &mut last_bgra,
+                            &backdrop_gen,
+                        )
+                    {
+                        captured_any = true;
+                    } else if !capture_bar {
+                        last_bgra.clear();
+                    }
+
+                    if capture_notch {
+                        let notch_cfg = shared_notch_config
+                            .lock()
+                            .map(|g| g.clone())
+                            .unwrap_or_default();
+                        let (nx, ny, nw, nh, _, _) = NotchHost::compute_bounds_px(&notch_cfg, monitor);
+                        let dst_w = (nw as u32 / 2).clamp(160, 512);
+                        let dst_h = (nh as u32 / 2).clamp(64, 192);
+                        if capturer.capture_bgra_into(
+                            nx,
+                            ny,
+                            nw,
+                            nh,
+                            dst_w,
+                            dst_h,
+                            &mut last_notch_bgra,
+                        ) {
+                            let next_gen = notch_backdrop_gen.fetch_add(1, Ordering::AcqRel) + 1;
+                            if let Ok(mut guard) = shared_notch_backdrop.lock() {
+                                guard.generation = next_gen;
+                                guard.width = dst_w;
+                                guard.height = dst_h;
+                                guard.bgra.clear();
+                                guard.bgra.extend_from_slice(&last_notch_bgra);
+                            }
+                            captured_any = true;
+                        }
+                    } else {
+                        last_notch_bgra.clear();
+                    }
                 }
 
                 if captured_any {
@@ -935,6 +997,8 @@ fn spawn_auto_hide_monitor(
     shared_notch_config: Arc<Mutex<NotchConfig>>,
     auto_hide_revealed: Arc<AtomicBool>,
     hold_open_count: Arc<AtomicUsize>,
+    capture_allowed: Arc<AtomicBool>,
+    capture_gate: Arc<Mutex<()>>,
     shared_backdrop: Arc<Mutex<BackdropFrame>>,
     backdrop_gen: Arc<AtomicU64>,
     running: Arc<AtomicBool>,
@@ -980,7 +1044,19 @@ fn spawn_auto_hide_monitor(
                     notch_in_trigger = false;
                 }
 
+                let now_ms = started.elapsed().as_millis() as u64;
                 if !cfg.auto_hide {
+                    // Always step `AutoHideController` with `enabled = false` so its internal
+                    // `is_revealed` stays synchronized across auto-hide OFF -> ON toggles.
+                    let _ = ctrl.step(
+                        false,
+                        cfg.position,
+                        cursor,
+                        monitor,
+                        cfg.reserved_height_pt(),
+                        false,
+                        now_ms,
+                    );
                     if !auto_hide_revealed.swap(true, Ordering::AcqRel) {
                         let _ = tx.send(WorkerMsg::AutoHideChanged(true));
                         OverlayWindow::post_wake(hwnd_raw);
@@ -994,7 +1070,6 @@ fn spawn_auto_hide_monitor(
 
                 let hold = hold_open_count.load(Ordering::Acquire) > 0
                     || shell::is_windows_shell_flyout_open();
-                let now_ms = started.elapsed().as_millis() as u64;
 
                 match ctrl.step(
                     cfg.auto_hide,
@@ -1006,16 +1081,24 @@ fn spawn_auto_hide_monitor(
                     now_ms,
                 ) {
                     AutoHideTransition::Reveal => {
-                        // Invariant #3: pre-capture clean desktop pixels before revealing the bar.
-                        reveal_scratch.clear();
-                        let _ = capture_strip_into(
-                            &mut reveal_capturer,
-                            &cfg,
-                            monitor,
-                            &shared_backdrop,
-                            &mut reveal_scratch,
-                            &backdrop_gen,
-                        );
+                        // Invariant #3: pre-capture clean desktop pixels before revealing the bar,
+                        // synchronized with `capture_gate` so we never race `WDA_NONE`.
+                        {
+                            let _cap_guard = capture_gate.lock().unwrap_or_else(|e| e.into_inner());
+                            if capture_allowed.load(Ordering::Acquire)
+                                || !auto_hide_revealed.load(Ordering::Acquire)
+                            {
+                                reveal_scratch.clear();
+                                let _ = capture_strip_into(
+                                    &mut reveal_capturer,
+                                    &cfg,
+                                    monitor,
+                                    &shared_backdrop,
+                                    &mut reveal_scratch,
+                                    &backdrop_gen,
+                                );
+                            }
+                        }
                         auto_hide_revealed.store(true, Ordering::Release);
                         let _ = tx.send(WorkerMsg::AutoHideChanged(true));
                         OverlayWindow::post_wake(hwnd_raw);
@@ -1192,6 +1275,8 @@ fn main() {
     ));
     let notch_glass_visible = Arc::new(AtomicBool::new(false));
     let auto_hide_revealed = Arc::new(AtomicBool::new(!cfg.auto_hide));
+    let capture_allowed = Arc::new(AtomicBool::new(cfg.hide_in_screenshots));
+    let capture_gate = Arc::new(Mutex::new(()));
     let hold_open_count = Arc::new(AtomicUsize::new(0));
     let running = Arc::new(AtomicBool::new(true));
     let backdrop_gen = Arc::new(AtomicU64::new(0));
@@ -1324,6 +1409,8 @@ fn main() {
         shared_notch_config.clone(),
         auto_hide_revealed.clone(),
         notch_glass_visible.clone(),
+        capture_allowed.clone(),
+        capture_gate.clone(),
         shared_backdrop.clone(),
         backdrop_gen.clone(),
         shared_notch_backdrop.clone(),
@@ -1340,6 +1427,8 @@ fn main() {
         shared_notch_config.clone(),
         auto_hide_revealed.clone(),
         hold_open_count.clone(),
+        capture_allowed.clone(),
+        capture_gate.clone(),
         shared_backdrop.clone(),
         backdrop_gen.clone(),
         running.clone(),
@@ -1349,6 +1438,7 @@ fn main() {
     }
 
     let mut entries: Vec<TaskbarEntry> = Vec::new();
+    let mut pending_entries: Option<Vec<TaskbarEntry>> = None;
     let mut telemetry = SystemMetricsSnapshot::deterministic_default();
     let mut media_info = MediaTrackInfo::default();
     let mut fullscreen_active = false;
@@ -1421,8 +1511,13 @@ fn main() {
         while let Ok(msg) = rx.try_recv() {
             match msg {
                 WorkerMsg::EntriesUpdated(next) => {
-                    if !bar_input.is_dragging() {
+                    if bar_input.is_dragging() {
+                        // Buffer rather than drop so window open/close/focus updates arriving
+                        // during any click or drag are applied immediately upon release.
+                        pending_entries = Some(next);
+                    } else {
                         entries = next;
+                        pending_entries = None;
                         dirty = true;
                     }
                 }
@@ -1621,7 +1716,7 @@ fn main() {
                         hold_open_count.fetch_add(1, Ordering::AcqRel);
                         let menu = build_entry_context_menu(&entry, idx, entries.len().min(15));
                         let picked = window.show_popup_menu(&menu, screen_x, screen_y);
-                        hold_open_count.fetch_sub(1, Ordering::AcqRel);
+                        decrement_hold_open(&hold_open_count);
                         let hwnd = entry.windows.first().map(|w| w.hwnd);
                         match picked {
                             Some(CMD_ENTRY_FOCUS) => {
@@ -1695,6 +1790,25 @@ fn main() {
                         studio = StudioHost::open(&cfg, shell::primary_monitor_geometry());
                     }
                 }
+            }
+        }
+
+        // Flush any `EntriesUpdated` snapshot buffered while an icon press/drag was active.
+        if !bar_input.is_dragging() && pending_entries.is_some() {
+            let order_snap = shared_order
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_default();
+            if reconcile_pending_entries(
+                bar_input.is_dragging(),
+                &mut entries,
+                &mut pending_entries,
+                &order_snap,
+            ) {
+                if let Ok(mut guard) = shared_entries.lock() {
+                    *guard = entries.clone();
+                }
+                dirty = true;
             }
         }
 
@@ -1821,6 +1935,8 @@ fn main() {
                                 &notch_hotkey_enabled,
                                 &notch_media_enabled,
                                 &auto_hide_revealed,
+                                &capture_allowed,
+                                &capture_gate,
                                 &mut bar_visible,
                                 &mut canvas_w_pt,
                                 &mut canvas_h_pt,
@@ -1862,6 +1978,8 @@ fn main() {
                                 &notch_hotkey_enabled,
                                 &notch_media_enabled,
                                 &auto_hide_revealed,
+                                &capture_allowed,
+                                &capture_gate,
                                 &mut bar_visible,
                                 &mut canvas_w_pt,
                                 &mut canvas_h_pt,
@@ -1903,6 +2021,8 @@ fn main() {
                                 &notch_hotkey_enabled,
                                 &notch_media_enabled,
                                 &auto_hide_revealed,
+                                &capture_allowed,
+                                &capture_gate,
                                 &mut bar_visible,
                                 &mut canvas_w_pt,
                                 &mut canvas_h_pt,
@@ -2044,7 +2164,7 @@ fn apply_bar_commands(
                 hold_open_count.fetch_add(1, Ordering::AcqRel);
             }
             TaskbarCommand::HoldOpenDec => {
-                hold_open_count.fetch_sub(1, Ordering::AcqRel);
+                decrement_hold_open(hold_open_count);
             }
             TaskbarCommand::MarkDirty => {
                 *dirty = true;
@@ -2147,6 +2267,8 @@ fn apply_studio_side_effects(
     notch_hotkey_enabled: &Arc<AtomicBool>,
     notch_media_enabled: &Arc<AtomicBool>,
     auto_hide_revealed: &Arc<AtomicBool>,
+    capture_allowed: &Arc<AtomicBool>,
+    capture_gate: &Arc<Mutex<()>>,
     bar_visible: &mut bool,
     canvas_w_pt: &mut f32,
     canvas_h_pt: &mut f32,
@@ -2202,18 +2324,29 @@ fn apply_studio_side_effects(
     if !act.config_changed {
         return;
     }
-    if let Ok(mut guard) = shared_config.lock() {
+    if act.screenshots_changed {
+        sequence_screenshot_exclusion_toggle(
+            cfg.hide_in_screenshots,
+            capture_allowed,
+            capture_gate,
+            |exclude| {
+                window.set_exclude_from_capture(exclude);
+                if let Some(ref mut n) = notch {
+                    n.window.set_exclude_from_capture(exclude);
+                }
+            },
+            || {
+                if let Ok(mut guard) = shared_config.lock() {
+                    *guard = cfg.clone();
+                }
+            },
+        );
+    } else if let Ok(mut guard) = shared_config.lock() {
         *guard = cfg.clone();
     }
     if !cfg.auto_hide {
         *bar_visible = true;
         auto_hide_revealed.store(true, Ordering::Release);
-    }
-    if act.screenshots_changed {
-        window.set_exclude_from_capture(cfg.hide_in_screenshots);
-        if let Some(ref mut n) = notch {
-            n.window.set_exclude_from_capture(cfg.hide_in_screenshots);
-        }
     }
     if act.hotkeys_changed {
         hotkeys_enabled.store(cfg.enable_win_number_shortcuts, Ordering::Release);
@@ -2412,5 +2545,103 @@ mod tests {
             elapsed < Duration::from_millis(500),
             "shutdown must wake sleeping workers immediately, took {elapsed:?}"
         );
+    }
+
+    #[test]
+    fn issue47_auto_hide_toggle_pending_entries_hold_open_and_screenshot_order() {
+        // 1. Auto-hide OFF -> ON synchronization: stepping with enabled=false while hidden
+        // updates internal `is_revealed = true`, so toggling back ON hides properly.
+        let mon = MonitorGeometry::default();
+        let mut ctrl = AutoHideController::new(false);
+        assert_eq!(
+            ctrl.step(false, BarPosition::Bottom, Some((500, 400)), mon, 56.0, false, 0),
+            AutoHideTransition::Reveal
+        );
+        assert_eq!(
+            ctrl.step(true, BarPosition::Bottom, Some((500, 400)), mon, 56.0, false, 100),
+            AutoHideTransition::Unchanged
+        );
+        assert_eq!(
+            ctrl.step(true, BarPosition::Bottom, Some((500, 400)), mon, 56.0, false, 400),
+            AutoHideTransition::Hide
+        );
+
+        // 2. Buffered EntriesUpdated during drag is preserved and custom-ordered on release.
+        let mut entries = sample_taskbar_entries();
+        let mut updated = entries.clone();
+        updated.push(TaskbarEntry {
+            id: "exe:newapp".to_owned(),
+            label: "NewApp".to_owned(),
+            tooltip: "NewApp".to_owned(),
+            icon_key: "C:\\newapp.exe".to_owned(),
+            launch_path: None,
+            accent_hue: 0.0,
+            is_focused: true,
+            is_minimized: false,
+            windows: Vec::new(),
+        });
+        let mut pending = Some(updated);
+        let custom_order = vec!["exe:newapp".to_owned()];
+        assert!(!reconcile_pending_entries(true, &mut entries, &mut pending, &custom_order));
+        assert!(pending.is_some());
+        assert!(reconcile_pending_entries(false, &mut entries, &mut pending, &custom_order));
+        assert!(pending.is_none());
+        assert_eq!(entries[0].id, "exe:newapp");
+
+        // 3. Saturating hold_open decrement never underflows below 0.
+        let hold = AtomicUsize::new(0);
+        decrement_hold_open(&hold);
+        assert_eq!(hold.load(Ordering::Acquire), 0);
+        hold.store(2, Ordering::Release);
+        decrement_hold_open(&hold);
+        assert_eq!(hold.load(Ordering::Acquire), 1);
+
+        // 4. Screenshot-exclusion toggle order: false -> true sets WDA_EXCLUDEFROMCAPTURE before
+        // enabling captures; true -> false disables captures before clearing WDA_EXCLUDEFROMCAPTURE.
+        let capture_allowed = AtomicBool::new(false);
+        let capture_gate = Mutex::new(());
+        let trace = std::cell::RefCell::new(Vec::new());
+        sequence_screenshot_exclusion_toggle(
+            true,
+            &capture_allowed,
+            &capture_gate,
+            |ex| {
+                trace
+                    .borrow_mut()
+                    .push(("set_exclude", ex, capture_allowed.load(Ordering::Acquire)))
+            },
+            || {
+                trace
+                    .borrow_mut()
+                    .push(("publish", true, capture_allowed.load(Ordering::Acquire)))
+            },
+        );
+        assert_eq!(
+            *trace.borrow(),
+            vec![("set_exclude", true, false), ("publish", true, false)]
+        );
+        assert!(capture_allowed.load(Ordering::Acquire));
+
+        trace.borrow_mut().clear();
+        sequence_screenshot_exclusion_toggle(
+            false,
+            &capture_allowed,
+            &capture_gate,
+            |ex| {
+                trace
+                    .borrow_mut()
+                    .push(("set_exclude", ex, capture_allowed.load(Ordering::Acquire)))
+            },
+            || {
+                trace
+                    .borrow_mut()
+                    .push(("publish", false, capture_allowed.load(Ordering::Acquire)))
+            },
+        );
+        assert_eq!(
+            *trace.borrow(),
+            vec![("publish", false, false), ("set_exclude", false, false)]
+        );
+        assert!(!capture_allowed.load(Ordering::Acquire));
     }
 }

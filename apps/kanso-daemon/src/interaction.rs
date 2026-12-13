@@ -117,9 +117,17 @@ impl TaskbarInteractionState {
         layout: &LayoutResult,
         entries: &[TaskbarEntry],
     ) -> Vec<TaskbarCommand> {
+        let mut cmds = Vec::new();
+        // Guard against duplicate `LeftDown` while a prior drag is still active so
+        // `hold_open_count` is never leaked without a matching `HoldOpenDec`.
+        if self.dragging.take().is_some() {
+            cmds.push(TaskbarCommand::HoldOpenDec);
+            cmds.push(TaskbarCommand::MarkDirty);
+        }
+
         let Some(hit) = layout.hit_test(x_pt, y_pt) else {
             self.pressed_button = None;
-            return Vec::new();
+            return cmds;
         };
 
         if let Some(entry_id) = hit.id.strip_prefix("entry:") {
@@ -132,10 +140,12 @@ impl TaskbarInteractionState {
                     current_idx: orig_idx,
                     moved: false,
                 });
-                return vec![TaskbarCommand::HoldOpenInc, TaskbarCommand::MarkDirty];
+                cmds.push(TaskbarCommand::HoldOpenInc);
+                cmds.push(TaskbarCommand::MarkDirty);
+                return cmds;
             }
             self.pressed_button = None;
-            return Vec::new();
+            return cmds;
         }
 
         if hit.id.starts_with("btn-") {
@@ -143,7 +153,7 @@ impl TaskbarInteractionState {
         } else {
             self.pressed_button = None;
         }
-        Vec::new()
+        cmds
     }
 
     pub fn handle_left_up(
@@ -937,5 +947,49 @@ mod tests {
             st2.handle_left_up(1.0, 1.0, &layout, &entries),
             vec![TaskbarCommand::HoldOpenDec, TaskbarCommand::MarkDirty]
         );
+    }
+
+    #[test]
+    fn duplicate_left_down_balances_hold_open_without_leaking() {
+        let cfg = ReplacementTaskbarConfig::default();
+        let entries = sample_taskbar_entries();
+        let telemetry = SystemMetricsSnapshot::deterministic_default();
+        let canvas_h = cfg.canvas_height_pt();
+        let tree = build_taskbar_tree(&cfg, &entries, &telemetry, None, None, true, 1707.0, canvas_h);
+        let layout = compute_layout(&tree, 1707.0, canvas_h);
+        let first_hit = layout
+            .hit_regions
+            .iter()
+            .find(|h| h.id.starts_with("entry:"))
+            .expect("entry hit region");
+        let cx = first_hit.rect.x + first_hit.rect.w * 0.5;
+        let cy = first_hit.rect.y + first_hit.rect.h * 0.5;
+
+        let mut state = TaskbarInteractionState::default();
+        let mut hold_balance: isize = 0;
+        let apply = |cmds: &[TaskbarCommand], bal: &mut isize| {
+            for c in cmds {
+                match c {
+                    TaskbarCommand::HoldOpenInc => *bal += 1,
+                    TaskbarCommand::HoldOpenDec => *bal -= 1,
+                    _ => {}
+                }
+            }
+        };
+
+        let c1 = state.handle_left_down(cx, cy, &layout, &entries);
+        apply(&c1, &mut hold_balance);
+        assert_eq!(hold_balance, 1);
+
+        // Duplicate LeftDown on entry before LeftUp must decrement prior drag before incrementing.
+        let c2 = state.handle_left_down(cx, cy, &layout, &entries);
+        apply(&c2, &mut hold_balance);
+        assert_eq!(hold_balance, 1);
+
+        // Duplicate LeftDown on background must cancel active drag and drop balance back to 0.
+        let c3 = state.handle_left_down(0.5, 0.5, &layout, &entries);
+        apply(&c3, &mut hold_balance);
+        assert_eq!(hold_balance, 0);
+        assert!(!state.is_dragging());
     }
 }
