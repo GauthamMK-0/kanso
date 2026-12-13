@@ -213,7 +213,7 @@ pub fn apply_studio_interaction(
             act.config_changed = true;
         }
         "slider-margin" => {
-            cfg.margin = (t * 20.0).round();
+            cfg.margin = (t * 16.0).round();
             act.config_changed = true;
             act.reposition = true;
             act.sync_shell = true;
@@ -345,7 +345,7 @@ pub fn apply_studio_interaction(
         "btn-close-studio" => {
             act.close_studio = true;
         }
-        "btn-restore-quit" => {
+        "btn-restore-quit" | "btn-diag-restore-quit" => {
             act.restore_and_quit = true;
         }
         _ => {}
@@ -770,12 +770,12 @@ fn build_tab_body(
                     setting_row(
                         p,
                         "Floating Margin",
-                        "Screen-edge inset for Split Islands & Floating Dock (0–20 pt)",
+                        "Screen-edge inset for Split Islands & Floating Dock (0–16 pt)",
                         slider_control(
                             p,
                             "slider-margin",
-                            cfg.margin / 20.0,
-                            format!("{:.0} pt", cfg.margin),
+                            cfg.margin.clamp(0.0, 16.0) / 16.0,
+                            format!("{:.0} pt", cfg.margin.clamp(0.0, 16.0)),
                         ),
                     ),
                     setting_row(
@@ -1176,7 +1176,7 @@ fn build_tab_body(
                         "Unhook shortcuts, restore Shell_TrayWnd & screen work area, and exit Kanso",
                         action_button(
                             p,
-                            "btn-restore-quit",
+                            "btn-diag-restore-quit",
                             "Restore Taskbar & Quit",
                             hovered_id,
                             true,
@@ -1412,6 +1412,17 @@ mod tests {
                 assert!(res.hit_regions.iter().any(|h| h.id == "btn-close-studio"));
                 assert!(res.hit_regions.iter().any(|h| h.id == "btn-restore-quit"));
                 assert!(res.hit_regions.iter().any(|h| h.id == tab.hit_id()));
+
+                // Issue #49: every HitRegion ID within a Studio tab must be unique (no coupled hover/clicks).
+                let mut seen_ids = std::collections::HashSet::new();
+                for hr in &res.hit_regions {
+                    assert!(
+                        seen_ids.insert(hr.id.as_str()),
+                        "duplicate hit_id '{}' found on Studio tab {:?}",
+                        hr.id,
+                        tab
+                    );
+                }
                 if tab == StudioTab::Notch {
                     for hr in &res.hit_regions {
                         if !hr.id.starts_with("nav-") && hr.id != "btn-restore-quit" {
@@ -1444,6 +1455,21 @@ mod tests {
 
         let _ = apply_studio_interaction("slider-height", Some(1.0), &mut cfg, &mut notch, &mut tab);
         assert!((cfg.bar_height - 64.0).abs() < 0.01);
+
+        // Issue #49: Floating Margin slider max (t = 1.0) must match `effective_margin()` ceiling (16 pt).
+        let _ = apply_studio_interaction("slider-margin", Some(1.0), &mut cfg, &mut notch, &mut tab);
+        assert!((cfg.margin - 16.0).abs() < 0.01);
+        assert!((cfg.effective_margin() - 16.0).abs() < 0.01);
+
+        // Diagnostics emergency restore button uses distinct hit ID and still triggers restore_and_quit.
+        let diag_quit = apply_studio_interaction(
+            "btn-diag-restore-quit",
+            None,
+            &mut cfg,
+            &mut notch,
+            &mut tab,
+        );
+        assert!(diag_quit.restore_and_quit);
 
         let _ = apply_studio_interaction("slider-frost", Some(0.25), &mut cfg, &mut notch, &mut tab);
         assert!((cfg.glass_frost - 0.25).abs() < 0.01);

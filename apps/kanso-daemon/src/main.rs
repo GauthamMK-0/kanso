@@ -66,6 +66,9 @@ struct StudioHost {
     dirty: bool,
 }
 
+const STUDIO_MIN_WIDTH_PT: f32 = 760.0;
+const STUDIO_MIN_HEIGHT_PT: f32 = 480.0;
+
 impl StudioHost {
     fn open(cfg: &ReplacementTaskbarConfig, monitor: MonitorGeometry) -> Option<Self> {
         let initial_scale = monitor.scale.max(1.0);
@@ -78,8 +81,8 @@ impl StudioHost {
             window,
             renderer,
             state: StudioInteractionState::default(),
-            width_pt: (w_px as f32 / scale).max(640.0),
-            height_pt: (h_px as f32 / scale).max(480.0),
+            width_pt: (w_px as f32 / scale).max(STUDIO_MIN_WIDTH_PT),
+            height_pt: (h_px as f32 / scale).max(STUDIO_MIN_HEIGHT_PT),
             scale,
             last_layout: LayoutResult::default(),
             dirty: true,
@@ -1155,6 +1158,28 @@ fn build_tray_context_menu() -> Vec<MenuItem> {
     ]
 }
 
+/// Returns the preferred target window for an entry's context menu (focused window first,
+/// falling back to the first live window).
+fn active_window_for_entry(entry: &TaskbarEntry) -> Option<&kanso_win32::DesktopWindow> {
+    entry
+        .windows
+        .iter()
+        .find(|w| w.is_focused)
+        .or_else(|| entry.windows.first())
+}
+
+/// Returns the launchable path for "Open New Window" (pinned `.lnk` or active window's `.exe`).
+fn launch_target_for_entry(entry: &TaskbarEntry) -> Option<&str> {
+    if let Some(ref p) = entry.launch_path
+        && !p.trim().is_empty()
+    {
+        return Some(p.as_str());
+    }
+    active_window_for_entry(entry)
+        .map(|w| w.exe_path.as_str())
+        .filter(|p| !p.trim().is_empty())
+}
+
 fn build_entry_context_menu(entry: &TaskbarEntry, idx: usize, total: usize) -> Vec<MenuItem> {
     let mut items = Vec::new();
     if !entry.windows.is_empty() {
@@ -1168,7 +1193,7 @@ fn build_entry_context_menu(entry: &TaskbarEntry, idx: usize, total: usize) -> V
             label: "Minimize".to_owned(),
             checked: false,
         });
-        if entry.launch_path.is_some() {
+        if launch_target_for_entry(entry).is_some() {
             items.push(MenuItem::Action {
                 id: CMD_ENTRY_LAUNCH,
                 label: "Open New Window".to_owned(),
@@ -1181,7 +1206,7 @@ fn build_entry_context_menu(entry: &TaskbarEntry, idx: usize, total: usize) -> V
             label: "Close Window".to_owned(),
             checked: false,
         });
-    } else if entry.launch_path.is_some() {
+    } else if launch_target_for_entry(entry).is_some() {
         items.push(MenuItem::Action {
             id: CMD_ENTRY_LAUNCH,
             label: format!("Open {}", entry.label),
@@ -1209,14 +1234,26 @@ fn build_entry_context_menu(entry: &TaskbarEntry, idx: usize, total: usize) -> V
     items
 }
 
-fn parse_config_from_args<'a>(
-    args: impl IntoIterator<Item = &'a str>,
-) -> ReplacementTaskbarConfig {
+#[derive(Clone, Debug, PartialEq)]
+struct ParsedCliArgs {
+    config: ReplacementTaskbarConfig,
+    restore: bool,
+    no_notch: bool,
+    open_studio: bool,
+}
+
+fn parse_cli_args<'a>(args: impl IntoIterator<Item = &'a str>) -> ParsedCliArgs {
     let mut cfg = ReplacementTaskbarConfig::default();
+    let mut restore = false;
+    let mut no_notch = false;
+    let mut open_studio = false;
     let list: Vec<&'a str> = args.into_iter().collect();
     let mut i = 0usize;
     while i < list.len() {
         match list[i] {
+            "--restore" => restore = true,
+            "--no-notch" => no_notch = true,
+            "--settings" => open_studio = true,
             "--auto-hide" => cfg.auto_hide = true,
             "--show-in-screenshots" => cfg.hide_in_screenshots = false,
             "--top" => cfg.position = BarPosition::Top,
@@ -1251,16 +1288,26 @@ fn parse_config_from_args<'a>(
         }
         i += 1;
     }
-    cfg
+    ParsedCliArgs {
+        config: cfg,
+        restore,
+        no_notch,
+        open_studio,
+    }
 }
 
-fn parse_initial_config() -> ReplacementTaskbarConfig {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    parse_config_from_args(args.iter().map(String::as_str))
+#[cfg(test)]
+fn parse_config_from_args<'a>(
+    args: impl IntoIterator<Item = &'a str>,
+) -> ReplacementTaskbarConfig {
+    parse_cli_args(args).config
 }
 
 fn main() {
-    if std::env::args().any(|a| a == "--restore") {
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    let cli = parse_cli_args(raw_args.iter().map(String::as_str));
+
+    if cli.restore {
         shell::restore_native_taskbar_now();
         println!("Restored native Windows taskbar and screen work area.");
         return;
@@ -1274,12 +1321,12 @@ fn main() {
     shell::init_dpi_awareness();
     shell::install_emergency_restore_hooks();
 
-    let mut cfg = parse_initial_config();
+    let mut cfg = cli.config;
     let mut notch_cfg = NotchConfig::default();
-    if std::env::args().any(|a| a == "--no-notch") {
+    if cli.no_notch {
         notch_cfg.enabled = false;
     }
-    let open_studio_now = std::env::args().any(|a| a == "--settings");
+    let open_studio_now = cli.open_studio;
     let monitor = shell::primary_monitor_geometry();
 
     let shared_config = Arc::new(Mutex::new(cfg.clone()));
@@ -1734,7 +1781,7 @@ fn main() {
                         let menu = build_entry_context_menu(&entry, idx, entries.len().min(15));
                         let picked = window.show_popup_menu(&menu, screen_x, screen_y);
                         decrement_hold_open(&hold_open_count);
-                        let hwnd = entry.windows.first().map(|w| w.hwnd);
+                        let hwnd = active_window_for_entry(&entry).map(|w| w.hwnd);
                         match picked {
                             Some(CMD_ENTRY_FOCUS) => {
                                 if let Some(h) = hwnd {
@@ -1752,7 +1799,7 @@ fn main() {
                                 }
                             }
                             Some(CMD_ENTRY_LAUNCH) => {
-                                if let Some(ref p) = entry.launch_path {
+                                if let Some(p) = launch_target_for_entry(&entry) {
                                     actions::launch_shortcut(p);
                                 }
                             }
@@ -1901,16 +1948,16 @@ fn main() {
                         close_studio_now = true;
                     }
                     AppWindowEvent::Resized { width_px, height_px } => {
-                        st.width_pt = (width_px as f32 / st.scale).max(640.0);
-                        st.height_pt = (height_px as f32 / st.scale).max(480.0);
+                        st.width_pt = (width_px as f32 / st.scale).max(STUDIO_MIN_WIDTH_PT);
+                        st.height_pt = (height_px as f32 / st.scale).max(STUDIO_MIN_HEIGHT_PT);
                         let _ = st.renderer.resize(width_px, height_px, st.scale);
                         st.dirty = true;
                     }
                     AppWindowEvent::DpiChanged { scale } => {
                         st.scale = scale;
                         let (w_px, h_px) = st.window.client_size_px();
-                        st.width_pt = (w_px as f32 / scale).max(640.0);
-                        st.height_pt = (h_px as f32 / scale).max(480.0);
+                        st.width_pt = (w_px as f32 / scale).max(STUDIO_MIN_WIDTH_PT);
+                        st.height_pt = (h_px as f32 / scale).max(STUDIO_MIN_HEIGHT_PT);
                         let _ = st.renderer.resize(w_px, h_px, scale);
                         st.dirty = true;
                     }
@@ -2248,7 +2295,8 @@ fn reposition_overlay_and_recapture(
     *canvas_h_pt = ch;
 
     if !cfg.hide_in_screenshots {
-        // Hide overlay briefly before recapturing the new edge strip so it never captures itself.
+        // Hide overlay briefly before recapturing the new edge strip so it never captures itself,
+        // and reposition + resize BEFORE showing again so the bar never flashes at the old edge.
         window.set_visible(false);
         std::thread::sleep(Duration::from_millis(25));
         let mut cap = DesktopStripCapturer::new();
@@ -2261,12 +2309,16 @@ fn reposition_overlay_and_recapture(
             renderer.upload_backdrop_bgra(bd.width, bd.height, &bd.bgra);
             *uploaded_backdrop_gen = bd.generation;
         }
+        window.set_bounds(x, y, w, h, monitor.scale);
+        if size_or_scale_changed {
+            let _ = renderer.resize(w as u32, h as u32, monitor.scale);
+        }
         window.set_visible(bar_visible);
-    }
-
-    window.set_bounds(x, y, w, h, monitor.scale);
-    if size_or_scale_changed {
-        let _ = renderer.resize(w as u32, h as u32, monitor.scale);
+    } else {
+        window.set_bounds(x, y, w, h, monitor.scale);
+        if size_or_scale_changed {
+            let _ = renderer.resize(w as u32, h as u32, monitor.scale);
+        }
     }
 }
 
@@ -2684,5 +2736,57 @@ mod tests {
         // Active animation clamps normal elapsed dt cleanly.
         assert!((compute_animation_dt(true, 0.016) - 0.016).abs() < 1e-5);
         assert!((compute_animation_dt(true, 0.25) - 0.033).abs() < 1e-5);
+    }
+
+    #[test]
+    fn issue49_unified_cli_parsing_and_context_menu_active_window_resolution() {
+        // `--theme --no-notch` must consume `--no-notch` as the value of `--theme`, NOT disable Notch.
+        let cli_leak = parse_cli_args(["--theme", "--no-notch"]);
+        assert!(!cli_leak.no_notch);
+        assert!(!cli_leak.restore);
+        assert!(!cli_leak.open_studio);
+
+        let cli_full = parse_cli_args(["--no-notch", "--settings", "--restore", "--top"]);
+        assert!(cli_full.no_notch);
+        assert!(cli_full.open_studio);
+        assert!(cli_full.restore);
+        assert_eq!(cli_full.config.position, BarPosition::Top);
+
+        // Context menu targets the focused window (not blindly windows[0]) and offers Open New Window
+        // for unpinned running apps with an `exe_path`.
+        let entry = TaskbarEntry {
+            id: "exe:code".to_owned(),
+            label: "Code".to_owned(),
+            tooltip: "Code".to_owned(),
+            icon_key: "C:\\Code.exe".to_owned(),
+            launch_path: None,
+            accent_hue: 210.0,
+            is_focused: true,
+            is_minimized: false,
+            windows: vec![
+                kanso_win32::DesktopWindow {
+                    hwnd: 1001,
+                    pid: 10,
+                    title: "Old Window".to_owned(),
+                    exe_path: "C:\\Code.exe".to_owned(),
+                    exe_stem: "code".to_owned(),
+                    is_focused: false,
+                    is_minimized: false,
+                },
+                kanso_win32::DesktopWindow {
+                    hwnd: 2002,
+                    pid: 10,
+                    title: "Active Window".to_owned(),
+                    exe_path: "C:\\Code.exe".to_owned(),
+                    exe_stem: "code".to_owned(),
+                    is_focused: true,
+                    is_minimized: false,
+                },
+            ],
+        };
+        assert_eq!(active_window_for_entry(&entry).map(|w| w.hwnd), Some(2002));
+        assert_eq!(launch_target_for_entry(&entry), Some("C:\\Code.exe"));
+        let menu = build_entry_context_menu(&entry, 0, 1);
+        assert!(menu.iter().any(|m| matches!(m, MenuItem::Action { id, .. } if *id == CMD_ENTRY_LAUNCH)));
     }
 }

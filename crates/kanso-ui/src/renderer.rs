@@ -318,20 +318,25 @@ impl D2dOverlayRenderer {
     }
 
     /// Resizes the composition swapchain if the physical pixel bounds or DPI scale changed.
+    ///
+    /// Transactional: only updates cached `width_px`/`height_px`/`scale` after `ResizeBuffers`,
+    /// `bind_swapchain_target`, and `dcomp.Commit` all succeed, and attempts to rebind the
+    /// previous swapchain target on non-device-lost failure so the renderer is never left headless.
     pub fn resize(&mut self, width_px: u32, height_px: u32, scale: f32) -> WinResult<()> {
         let width_px = width_px.max(1);
         let height_px = height_px.max(1);
         let scale = scale.max(1.0);
-        if self.width_px == width_px
+        if self.gpu.rtv.is_some()
+            && self.width_px == width_px
             && self.height_px == height_px
             && (self.scale - scale).abs() < 0.001
         {
             return Ok(());
         }
 
-        self.width_px = width_px;
-        self.height_px = height_px;
-        self.scale = scale;
+        let prev_w = self.width_px;
+        let prev_h = self.height_px;
+        let prev_scale = self.scale;
 
         // SAFETY: Detaching D2D/D3D11 targets before resizing DXGI swapchain buffers.
         let res = unsafe {
@@ -349,16 +354,32 @@ impl D2dOverlayRenderer {
         };
         if let Err(err) = res {
             if is_device_lost(err.code()) {
-                return self.recover_device();
+                self.width_px = width_px;
+                self.height_px = height_px;
+                self.scale = scale;
+                let recover_res = self.recover_device();
+                if recover_res.is_err() {
+                    self.width_px = prev_w;
+                    self.height_px = prev_h;
+                    self.scale = prev_scale;
+                }
+                return recover_res;
             }
+            // Attempt to restore previous swapchain binding so subsequent frames can still render.
+            let _ = self.gpu.bind_swapchain_target(prev_scale);
             return Err(err);
         }
 
-        self.gpu.bind_swapchain_target(scale)?;
+        if let Err(err) = self.gpu.bind_swapchain_target(scale) {
+            return Err(err);
+        }
         // SAFETY: Committing DirectComposition visual tree after resize.
         unsafe {
             self.gpu.dcomp.Commit()?;
         }
+        self.width_px = width_px;
+        self.height_px = height_px;
+        self.scale = scale;
         Ok(())
     }
 
@@ -746,27 +767,30 @@ impl D2dOverlayRenderer {
         }
 
         if opacity > 0.005 {
-            match first_glass_pill_index(commands) {
-                Some(idx) if idx > 0 => {
-                    self.draw_d2d_batch(&commands[..idx], y_offset_pt, opacity, true)?;
-                    let glass_drawn = self.draw_glass_pills_range(
-                        &commands[idx..],
-                        canvas_w_pt,
-                        canvas_h_pt,
-                        y_offset_pt,
-                        opacity,
-                    );
-                    self.draw_d2d_batch(&commands[idx..], y_offset_pt, opacity, glass_drawn)?;
-                }
-                _ => {
-                    let glass_drawn = self.draw_glass_pills_range(
-                        commands,
-                        canvas_w_pt,
-                        canvas_h_pt,
-                        y_offset_pt,
-                        opacity,
-                    );
-                    self.draw_d2d_batch(commands, y_offset_pt, opacity, glass_drawn)?;
+            // Execute alternating D3D11 HLSL glass runs and Direct2D runs in exact command order
+            // so interleaved layers (e.g. a glass popover over D2D text) composite in true z-order.
+            for run in partition_render_passes(commands) {
+                match run {
+                    RenderPassRun::Glass(range) => {
+                        let glass_drawn = self.draw_glass_pills_range(
+                            &commands[range.clone()],
+                            canvas_w_pt,
+                            canvas_h_pt,
+                            y_offset_pt,
+                            opacity,
+                        );
+                        // Draw border/fallback frosted fill for the glass run (or fallback tint when
+                        // no backdrop texture is uploaded yet) before subsequent layers paint over it.
+                        self.draw_d2d_batch(
+                            &commands[range],
+                            y_offset_pt,
+                            opacity,
+                            glass_drawn,
+                        )?;
+                    }
+                    RenderPassRun::D2d(range) => {
+                        self.draw_d2d_batch(&commands[range], y_offset_pt, opacity, true)?;
+                    }
                 }
             }
         }
@@ -799,6 +823,35 @@ impl D2dOverlayRenderer {
             );
         }
     }
+}
+
+/// Contiguous render-pass run preserving exact z-order across interleaved HLSL glass and D2D commands.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RenderPassRun {
+    Glass(std::ops::Range<usize>),
+    D2d(std::ops::Range<usize>),
+}
+
+/// Partitions `commands` into maximal contiguous runs of [`DrawCmd::GlassPill`] vs non-glass D2D
+/// commands so interleaved layers (e.g. `[Glass_1, Text_1, Glass_2, Text_2]`) composite in exact order.
+#[must_use]
+pub fn partition_render_passes(commands: &[DrawCmd]) -> Vec<RenderPassRun> {
+    let mut runs = Vec::new();
+    let mut i = 0usize;
+    while i < commands.len() {
+        let is_glass = matches!(commands[i], DrawCmd::GlassPill { .. });
+        let start = i;
+        i += 1;
+        while i < commands.len() && matches!(commands[i], DrawCmd::GlassPill { .. }) == is_glass {
+            i += 1;
+        }
+        if is_glass {
+            runs.push(RenderPassRun::Glass(start..i));
+        } else {
+            runs.push(RenderPassRun::D2d(start..i));
+        }
+    }
+    runs
 }
 
 /// Returns the index of the first [`DrawCmd::GlassPill`] so opaque background primitives before it
@@ -867,5 +920,32 @@ mod tests {
             },
         ];
         assert_eq!(first_glass_pill_index(&studio), Some(2));
+    }
+
+    #[test]
+    fn partition_render_passes_preserves_interleaved_glass_and_d2d_z_order() {
+        assert!(partition_render_passes(&[]).is_empty());
+        let rect = Rect::new(0.0, 0.0, 100.0, 40.0);
+        let glass_cmd = || DrawCmd::GlassPill {
+            rect,
+            radius: 12.0,
+            appearance: dummy_glass(),
+        };
+        let text_cmd = || DrawCmd::Text {
+            rect,
+            text: "Item".into(),
+            style: TextStyle::new(12.0, 500, RgbaColor::rgb(255, 255, 255)),
+        };
+
+        let interleaved = [glass_cmd(), text_cmd(), glass_cmd(), glass_cmd(), text_cmd()];
+        assert_eq!(
+            partition_render_passes(&interleaved),
+            vec![
+                RenderPassRun::Glass(0..1),
+                RenderPassRun::D2d(1..2),
+                RenderPassRun::Glass(2..4),
+                RenderPassRun::D2d(4..5),
+            ]
+        );
     }
 }

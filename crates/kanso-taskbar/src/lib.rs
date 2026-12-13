@@ -366,7 +366,8 @@ impl ReplacementTaskbarConfig {
         match self.layout {
             BarLayout::FullBar => 0.0,
             BarLayout::SplitIslands | BarLayout::FloatingDock => {
-                self.corner_radius.clamp(6.0, self.bar_height / 2.0)
+                let max_radius = (self.bar_height.clamp(42.0, 64.0) / 2.0).max(6.0);
+                self.corner_radius.clamp(6.0, max_radius)
             }
         }
     }
@@ -583,24 +584,40 @@ fn deterministic_hue(seed: &str) -> f32 {
 }
 
 fn shortcut_matches_window(pinned: &PinnedShortcut, win: &DesktopWindow) -> bool {
-    if let Some(ref target_stem) = pinned.target_exe_stem
-        && !target_stem.is_empty()
-        && !win.exe_stem.is_empty()
-        && target_stem == &win.exe_stem
-    {
-        return true;
+    let win_stem = win.exe_stem.trim().to_ascii_lowercase();
+    if win_stem.is_empty() {
+        return false;
     }
+
+    // When the `.lnk` specifies an explicit target executable stem, trust it instead of falling
+    // through to substring heuristics (prevents false merges like `obs.exe` -> "Obsidian").
+    if let Some(ref raw_target) = pinned.target_exe_stem {
+        let target_stem = raw_target.trim().to_ascii_lowercase();
+        if !target_stem.is_empty() {
+            if target_stem == win_stem {
+                return true;
+            }
+            if matches!(target_stem.as_str(), "wt" | "windowsterminal")
+                && matches!(win_stem.as_str(), "wt" | "windowsterminal")
+            {
+                return true;
+            }
+            return false;
+        }
+    }
+
     let pname = pinned.name.to_ascii_lowercase();
-    if pname.contains("file explorer") && win.exe_stem == "explorer" {
+    if pname.contains("file explorer") && win_stem == "explorer" {
         return true;
     }
-    if pname.contains("terminal") && matches!(win.exe_stem.as_str(), "windowsterminal" | "wt") {
+    if pname.contains("terminal") && matches!(win_stem.as_str(), "windowsterminal" | "wt") {
         return true;
     }
-    if !win.exe_stem.is_empty() && pname.contains(&win.exe_stem) {
-        return true;
-    }
-    false
+    // Require exact whole-word token match (never arbitrary substring like "obs" in "obsidian"
+    // or "go" in "google chrome").
+    pname
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|tok| !tok.is_empty() && tok == win_stem)
 }
 
 /// Merges Windows pinned taskbar shortcuts with live open desktop windows into unified taskbar entries.
@@ -826,10 +843,10 @@ fn parse_order_lines(contents: &str) -> Vec<String> {
         .collect()
 }
 
-fn write_order_to_path(path: &std::path::Path, order: &[String]) {
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
+fn try_write_order_to_path(path: &std::path::Path, order: &[String]) -> std::io::Result<()> {
+    use std::io::Write;
+    let parent = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+    std::fs::create_dir_all(parent)?;
     let body = if order.is_empty() {
         String::new()
     } else {
@@ -837,7 +854,32 @@ fn write_order_to_path(path: &std::path::Path, order: &[String]) {
         s.push('\n');
         s
     };
-    let _ = std::fs::write(path, body);
+    // Write to a sibling temp file, fsync, and atomically rename over `path` so a crash mid-write
+    // never truncates or corrupts `%LOCALAPPDATA%\Kanso\taskbar_order.txt`.
+    let tmp_name = format!(
+        ".taskbar_order_{}_{}.tmp",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    );
+    let tmp_path = parent.join(tmp_name);
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = std::fs::File::create(&tmp_path)?;
+        file.write_all(body.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp_path, path)?;
+        Ok(())
+    })();
+    if write_res.is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+    write_res
+}
+
+fn write_order_to_path(path: &std::path::Path, order: &[String]) {
+    let _ = try_write_order_to_path(path, order);
 }
 
 /// Loads saved taskbar entry IDs from `primary`, transparently migrating from `legacy` if
@@ -1351,5 +1393,82 @@ mod tests {
             resolve_entry_activation(&merged[0], false),
             EntryAction::FocusOrToggle(studio_hwnd)
         );
+    }
+
+    #[test]
+    fn issue49_effective_radius_shortcut_matching_and_atomic_order_write() {
+        // 1. `effective_radius()` must never panic when `bar_height < 12.0` (or negative/zero).
+        for bad_h in [-10.0, 0.0, 4.0, 11.9] {
+            let mut cfg = ReplacementTaskbarConfig::default();
+            cfg.bar_height = bad_h;
+            cfg.corner_radius = 18.0;
+            let r = cfg.effective_radius();
+            assert!((6.0..=32.0).contains(&r), "unexpected radius {r} for bar_height={bad_h}");
+        }
+
+        // 2. `shortcut_matches_window`: reject false substring merges (`obs` -> "Obsidian",
+        //    `go` -> "Google Chrome") and respect explicit target_exe_stem mismatches & case-insensitivity.
+        let obsidian = PinnedShortcut {
+            name: "Obsidian".to_owned(),
+            lnk_path: "C:\\Obsidian.lnk".to_owned(),
+            target_exe_stem: Some("Obsidian".to_owned()),
+        };
+        let obs_win = DesktopWindow {
+            hwnd: 1,
+            pid: 1,
+            title: "OBS Studio".to_owned(),
+            exe_path: "C:\\obs.exe".to_owned(),
+            exe_stem: "obs".to_owned(),
+            is_focused: false,
+            is_minimized: false,
+        };
+        assert!(!shortcut_matches_window(&obsidian, &obs_win));
+
+        let chrome_no_target = PinnedShortcut {
+            name: "Google Chrome".to_owned(),
+            lnk_path: "C:\\Chrome.lnk".to_owned(),
+            target_exe_stem: None,
+        };
+        let go_win = DesktopWindow {
+            hwnd: 2,
+            pid: 2,
+            title: "Go Tool".to_owned(),
+            exe_path: "C:\\go.exe".to_owned(),
+            exe_stem: "go".to_owned(),
+            is_focused: false,
+            is_minimized: false,
+        };
+        assert!(!shortcut_matches_window(&chrome_no_target, &go_win));
+
+        // Case-insensitive match when target_exe_stem matches exe_stem.
+        let obsidian_win = DesktopWindow {
+            hwnd: 3,
+            pid: 3,
+            title: "Vault - Obsidian".to_owned(),
+            exe_path: "C:\\Obsidian.exe".to_owned(),
+            exe_stem: "obsidian".to_owned(),
+            is_focused: false,
+            is_minimized: false,
+        };
+        assert!(shortcut_matches_window(&obsidian, &obsidian_win));
+
+        // 3. Atomic order write leaves no leftover temp files and overwrites cleanly.
+        let dir = std::env::temp_dir().join(format!("kanso-order-atomic-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("taskbar_order.txt");
+        try_write_order_to_path(&path, &["pin:a".to_owned(), "exe:b".to_owned()])
+            .expect("atomic write 1");
+        try_write_order_to_path(&path, &["exe:c".to_owned()]).expect("atomic write 2");
+        assert_eq!(
+            load_custom_order_from_paths(&path, &dir.join("none.txt")),
+            vec!["exe:c".to_owned()]
+        );
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "atomic write must leave zero .tmp files");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
