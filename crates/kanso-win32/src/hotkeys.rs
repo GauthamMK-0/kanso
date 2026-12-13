@@ -1,11 +1,33 @@
-//! Zero-registry global `Win + 1`..`Win + 0` (and `Win + Shift + 1..0`) keyboard hook.
+//! Zero-registry global `Win + 1`..`Win + 0` (and `Win + Shift + 1..0`) and `Win + A` keyboard hook.
 //!
-//! Uses a purely in-memory `WH_KEYBOARD_LL` hook that only intercepts `Win + <digit>`
-//! when Kanso's shortcut toggle is active, never touches the Windows Registry,
-//! and cleanly unhooks on quit, crash, or `restore_native_taskbar_now()`.
+//! ## Lifecycle Contract
+//!
+//! - Uses a single process-wide in-memory `WH_KEYBOARD_LL` hook thread paired with dedicated
+//!   off-thread dispatch workers so `low_level_kb_proc` never blocks on application work or locks.
+//! - [`try_start_win_number_hook`] / [`start_win_number_hook`] are idempotent: calling start while
+//!   already active replaces the dispatch handler cleanly (joining the old dispatch worker first)
+//!   without installing a second OS hook or leaking threads.
+//! - [`set_notch_toggle_handler`] replaces any prior `Win + A` dispatch worker deterministically.
+//! - [`stop_win_number_hook`] is idempotent, clears all global channels/flags, posts `WM_QUIT`
+//!   to the hook thread, unhooks `WH_KEYBOARD_LL`, and joins the hook and dispatch threads before
+//!   returning. Never invoke it from `shell::restore_native_taskbar_now()` (Invariant #4).
 
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use thiserror::Error;
+
+/// Structured error returned by [`try_start_win_number_hook`].
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
+pub enum HotkeyError {
+    #[error("global keyboard hook requires Windows")]
+    UnsupportedPlatform,
+    #[error("failed to spawn keyboard hook thread: {0}")]
+    ThreadSpawnFailed(String),
+    #[error("SetWindowsHookExW(WH_KEYBOARD_LL) failed (os_error={os_error:?})")]
+    HookInstallFailed { os_error: Option<u32> },
+    #[error("keyboard hook thread terminated before confirming installation")]
+    StartupInterrupted,
+}
 
 /// Trigger emitted when the user presses `Win + 1..0` (or `Win + Shift + 1..0`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,7 +51,20 @@ pub const fn map_vk_to_taskbar_slot(vk: u32) -> Option<usize> {
     }
 }
 
-/// Registers an optional `Win + A` toggle handler for **Kanso Notch** on the shared
+/// Returns `true` while the background `WH_KEYBOARD_LL` hook thread is installed and active.
+#[must_use]
+pub fn is_hook_active() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        win_imp::is_hook_active()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
+/// Registers or replaces an optional `Win + A` toggle handler for **Kanso Notch** on the shared
 /// `WH_KEYBOARD_LL` hook, suppressing Windows' native Quick Settings flyout while enabled.
 pub fn set_notch_toggle_handler<F>(enabled: Arc<AtomicBool>, on_toggle: F)
 where
@@ -45,22 +80,37 @@ where
     }
 }
 
-/// Starts the background `WH_KEYBOARD_LL` thread and invokes `on_trigger` off the hook thread.
-pub fn start_win_number_hook<F>(enabled: Arc<AtomicBool>, on_trigger: F)
+/// Starts (or replaces the handler of) the background `WH_KEYBOARD_LL` thread, waiting until the
+/// hook is installed and reporting any OS or thread startup failure explicitly.
+pub fn try_start_win_number_hook<F>(
+    enabled: Arc<AtomicBool>,
+    on_trigger: F,
+) -> Result<(), HotkeyError>
 where
     F: Fn(WinNumberHotkey) + Send + Sync + 'static,
 {
     #[cfg(target_os = "windows")]
     {
-        win_imp::start_win_number_hook(enabled, on_trigger);
+        win_imp::try_start_win_number_hook(enabled, on_trigger)
     }
     #[cfg(not(target_os = "windows"))]
     {
         let _ = (enabled, on_trigger);
+        Err(HotkeyError::UnsupportedPlatform)
     }
 }
 
-/// Stops and unhooks the `WH_KEYBOARD_LL` listener cleanly.
+/// Starts the background `WH_KEYBOARD_LL` thread and invokes `on_trigger` off the hook thread.
+pub fn start_win_number_hook<F>(enabled: Arc<AtomicBool>, on_trigger: F)
+where
+    F: Fn(WinNumberHotkey) + Send + Sync + 'static,
+{
+    let _ = try_start_win_number_hook(enabled, on_trigger);
+}
+
+/// Stops, unhooks, and joins the `WH_KEYBOARD_LL` hook and all dispatch threads cleanly.
+///
+/// Strictly idempotent and safe to invoke multiple times.
 pub fn stop_win_number_hook() {
     #[cfg(target_os = "windows")]
     {
@@ -76,18 +126,37 @@ mod win_imp {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::mpsc::{self, Sender};
-    use windows_sys::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+    use std::thread::JoinHandle;
+    use std::time::Duration;
+    use windows_sys::Win32::Foundation::{GetLastError, LPARAM, LRESULT, WPARAM};
     use windows_sys::Win32::System::Threading::GetCurrentThreadId;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput,
         VK_CONTROL, VK_LWIN, VK_MENU, VK_NONAME, VK_RWIN, VK_SHIFT,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CallNextHookEx, GetMessageW, KBDLLHOOKSTRUCT, LLKHF_INJECTED, MSG, PostThreadMessageW,
-        SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_QUIT,
-        WM_SYSKEYDOWN, WM_SYSKEYUP,
+        CallNextHookEx, GetMessageW, KBDLLHOOKSTRUCT, LLKHF_INJECTED, MSG, PM_NOREMOVE,
+        PeekMessageW, PostThreadMessageW, SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL,
+        WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
     };
 
+    struct HookLifecycle {
+        hook_thread: Option<JoinHandle<()>>,
+        win_dispatch_thread: Option<JoinHandle<()>>,
+        notch_dispatch_thread: Option<JoinHandle<()>>,
+    }
+
+    impl HookLifecycle {
+        const fn new() -> Self {
+            Self {
+                hook_thread: None,
+                win_dispatch_thread: None,
+                notch_dispatch_thread: None,
+            }
+        }
+    }
+
+    static LIFECYCLE: Mutex<HookLifecycle> = Mutex::new(HookLifecycle::new());
     static HOOK_ENABLED: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
     static HOTKEY_TX: Mutex<Option<Sender<WinNumberHotkey>>> = Mutex::new(None);
     static NOTCH_ENABLED: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
@@ -95,9 +164,14 @@ mod win_imp {
     static NOTCH_KEY_HELD: AtomicBool = AtomicBool::new(false);
     static HOOK_THREAD_ID: AtomicU32 = AtomicU32::new(0);
 
+    pub fn is_hook_active() -> bool {
+        HOOK_THREAD_ID.load(Ordering::Acquire) != 0
+    }
+
     fn is_enabled() -> bool {
+        // Non-blocking try_lock inside low-level keyboard hook prevents ever stalling OS input.
         HOOK_ENABLED
-            .lock()
+            .try_lock()
             .ok()
             .and_then(|guard| guard.as_ref().map(|flag| flag.load(Ordering::Relaxed)))
             .unwrap_or(false)
@@ -105,7 +179,7 @@ mod win_imp {
 
     fn is_notch_enabled() -> bool {
         NOTCH_ENABLED
-            .lock()
+            .try_lock()
             .ok()
             .and_then(|guard| guard.as_ref().map(|flag| flag.load(Ordering::Relaxed)))
             .unwrap_or(false)
@@ -150,6 +224,38 @@ mod win_imp {
         }
     }
 
+    /// Dispatches a `WinNumberHotkey` non-blockingly from the hook callback (or tests).
+    /// Returns `true` if a live receiver accepted the message, `false` if disconnected/absent.
+    pub(super) fn try_dispatch_win_hotkey(hotkey: WinNumberHotkey) -> bool {
+        let Ok(mut guard) = HOTKEY_TX.try_lock() else {
+            return false;
+        };
+        let Some(tx) = guard.as_ref() else {
+            return false;
+        };
+        if tx.send(hotkey).is_err() {
+            // Receiver disconnected; clear stale Sender immediately.
+            *guard = None;
+            return false;
+        }
+        true
+    }
+
+    /// Dispatches a `Win + A` notch toggle non-blockingly from the hook callback (or tests).
+    pub(super) fn try_dispatch_notch_toggle() -> bool {
+        let Ok(mut guard) = NOTCH_TX.try_lock() else {
+            return false;
+        };
+        let Some(tx) = guard.as_ref() else {
+            return false;
+        };
+        if tx.send(()).is_err() {
+            *guard = None;
+            return false;
+        }
+        true
+    }
+
     unsafe extern "system" fn low_level_kb_proc(
         code: i32,
         wparam: WPARAM,
@@ -171,11 +277,8 @@ mod win_imp {
                         && !key_down(VK_SHIFT)
                         && is_notch_enabled()
                     {
-                        if !NOTCH_KEY_HELD.swap(true, Ordering::AcqRel)
-                            && let Ok(guard) = NOTCH_TX.lock()
-                            && let Some(tx) = guard.as_ref()
-                        {
-                            let _ = tx.send(());
+                        if !NOTCH_KEY_HELD.swap(true, Ordering::AcqRel) {
+                            let _ = try_dispatch_notch_toggle();
                         }
                         suppress_start_menu_on_win_release();
                         return 1;
@@ -184,14 +287,10 @@ mod win_imp {
                         && let Some(slot_index) = map_vk_to_taskbar_slot(kb.vkCode)
                     {
                         let new_instance = key_down(VK_SHIFT);
-                        if let Ok(guard) = HOTKEY_TX.lock()
-                            && let Some(tx) = guard.as_ref()
-                        {
-                            let _ = tx.send(WinNumberHotkey {
-                                slot_index,
-                                new_instance,
-                            });
-                        }
+                        let _ = try_dispatch_win_hotkey(WinNumberHotkey {
+                            slot_index,
+                            new_instance,
+                        });
                         suppress_start_menu_on_win_release();
                         return 1;
                     }
@@ -207,65 +306,96 @@ mod win_imp {
     where
         F: Fn() + Send + Sync + 'static,
     {
-        if let Ok(mut guard) = NOTCH_ENABLED.lock() {
-            *guard = Some(enabled);
+        let mut lc = LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner());
+        // Drop old Sender and join prior dispatch thread before installing the replacement.
+        *NOTCH_TX.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        if let Some(old) = lc.notch_dispatch_thread.take() {
+            let _ = old.join();
         }
+        *NOTCH_ENABLED.lock().unwrap_or_else(|e| e.into_inner()) = Some(enabled);
+
         let (tx, rx) = mpsc::channel::<()>();
-        if let Ok(mut guard) = NOTCH_TX.lock() {
-            *guard = Some(tx);
-        }
-        let _ = std::thread::Builder::new()
+        if let Ok(handle) = std::thread::Builder::new()
             .name("kanso-notch-hotkey-dispatch".to_owned())
             .spawn(move || {
                 while rx.recv().is_ok() {
                     on_toggle();
                 }
-            });
+            })
+        {
+            *NOTCH_TX.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
+            lc.notch_dispatch_thread = Some(handle);
+        }
     }
 
-    pub fn start_win_number_hook<F>(enabled: Arc<AtomicBool>, on_trigger: F)
+    pub fn try_start_win_number_hook<F>(
+        enabled: Arc<AtomicBool>,
+        on_trigger: F,
+    ) -> Result<(), HotkeyError>
     where
         F: Fn(WinNumberHotkey) + Send + Sync + 'static,
     {
-        if let Ok(mut guard) = HOOK_ENABLED.lock() {
-            *guard = Some(enabled);
+        let mut lc = LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner());
+
+        // Replace any previous Win-number dispatch worker cleanly before publishing the new Sender.
+        *HOTKEY_TX.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        if let Some(old_dispatch) = lc.win_dispatch_thread.take() {
+            let _ = old_dispatch.join();
         }
 
         let (tx, rx) = mpsc::channel::<WinNumberHotkey>();
-        if let Ok(mut guard) = HOTKEY_TX.lock() {
-            *guard = Some(tx);
-        }
-
-        if HOOK_THREAD_ID.load(Ordering::Acquire) != 0 {
-            return;
-        }
-
-        let _ = std::thread::Builder::new()
+        let dispatch_handle = std::thread::Builder::new()
             .name("kanso-win-hotkey-dispatch".to_owned())
             .spawn(move || {
                 while let Ok(hotkey) = rx.recv() {
                     on_trigger(hotkey);
                 }
-            });
+            })
+            .map_err(|e| HotkeyError::ThreadSpawnFailed(e.to_string()))?;
 
-        let _ = std::thread::Builder::new()
+        *HOOK_ENABLED.lock().unwrap_or_else(|e| e.into_inner()) = Some(enabled);
+        *HOTKEY_TX.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
+        lc.win_dispatch_thread = Some(dispatch_handle);
+
+        // If the OS hook thread is already active, we replaced the handler cleanly without
+        // spawning a duplicate hook thread.
+        if lc.hook_thread.is_some() && HOOK_THREAD_ID.load(Ordering::Acquire) != 0 {
+            return Ok(());
+        }
+        // Clean up any finished stale hook thread handle before spawning a new one.
+        if let Some(stale) = lc.hook_thread.take() {
+            let _ = stale.join();
+        }
+
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<u32, u32>>(1);
+        let hook_handle = std::thread::Builder::new()
             .name("kanso-win-hotkey-hook".to_owned())
-            .spawn(|| {
+            .spawn(move || {
                 // SAFETY: `GetCurrentThreadId` returns this thread's OS ID.
                 let tid = unsafe { GetCurrentThreadId() };
-                HOOK_THREAD_ID.store(tid, Ordering::Release);
+                // Force creation of this thread's Win32 message queue BEFORE reporting readiness
+                // so a subsequent `PostThreadMessageW(tid, WM_QUIT, ...)` never fails with ERROR_INVALID_THREAD_ID.
+                // SAFETY: `MSG` is a POD struct where zero-initialization is valid.
+                let mut msg: MSG = unsafe { std::mem::zeroed() };
+                // SAFETY: `PeekMessageW` with `PM_NOREMOVE` initializes the thread message queue.
+                unsafe {
+                    let _ = PeekMessageW(&raw mut msg, null_mut(), 0, 0, PM_NOREMOVE);
+                }
 
                 // SAFETY: Installing a process-wide low-level keyboard hook serviced by this message loop.
                 let hook = unsafe {
                     SetWindowsHookExW(WH_KEYBOARD_LL, Some(low_level_kb_proc), null_mut(), 0)
                 };
                 if hook.is_null() {
-                    HOOK_THREAD_ID.store(0, Ordering::Release);
+                    // SAFETY: Thread-local Win32 error code immediately after failed call.
+                    let err = unsafe { GetLastError() };
+                    let _ = ready_tx.send(Err(err));
                     return;
                 }
 
-                // SAFETY: `MSG` is a plain Win32 C struct where all-zeros is valid before `GetMessageW` fills it.
-                let mut msg: MSG = unsafe { std::mem::zeroed() };
+                HOOK_THREAD_ID.store(tid, Ordering::Release);
+                let _ = ready_tx.send(Ok(tid));
+
                 loop {
                     // SAFETY: Pumping thread messages until `WM_QUIT` or fatal error (`-1`).
                     let ret = unsafe { GetMessageW(&raw mut msg, null_mut(), 0, 0) };
@@ -279,27 +409,90 @@ mod win_imp {
                     UnhookWindowsHookEx(hook);
                 }
                 HOOK_THREAD_ID.store(0, Ordering::Release);
-            });
+            })
+            .map_err(|e| {
+                // Roll back newly installed dispatch worker on hook-thread spawn failure.
+                *HOTKEY_TX.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                *HOOK_ENABLED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                if let Some(d) = lc.win_dispatch_thread.take() {
+                    let _ = d.join();
+                }
+                HotkeyError::ThreadSpawnFailed(e.to_string())
+            })?;
+
+        match ready_rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(Ok(_tid)) => {
+                lc.hook_thread = Some(hook_handle);
+                Ok(())
+            }
+            Ok(Err(os_err)) => {
+                let _ = hook_handle.join();
+                *HOTKEY_TX.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                *HOOK_ENABLED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                if let Some(d) = lc.win_dispatch_thread.take() {
+                    let _ = d.join();
+                }
+                Err(HotkeyError::HookInstallFailed {
+                    os_error: Some(os_err),
+                })
+            }
+            Err(_) => {
+                let _ = hook_handle.join();
+                *HOTKEY_TX.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                *HOOK_ENABLED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                if let Some(d) = lc.win_dispatch_thread.take() {
+                    let _ = d.join();
+                }
+                Err(HotkeyError::StartupInterrupted)
+            }
+        }
     }
 
     pub fn stop_win_number_hook() {
-        if let Ok(mut guard) = HOTKEY_TX.lock() {
-            *guard = None;
-        }
-        if let Ok(mut guard) = NOTCH_TX.lock() {
-            *guard = None;
-        }
-        if let Ok(mut guard) = NOTCH_ENABLED.lock() {
-            *guard = None;
-        }
+        let mut lc = LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner());
+        *HOOK_ENABLED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *HOTKEY_TX.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *NOTCH_TX.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *NOTCH_ENABLED.lock().unwrap_or_else(|e| e.into_inner()) = None;
         NOTCH_KEY_HELD.store(false, Ordering::Release);
+
         let tid = HOOK_THREAD_ID.swap(0, Ordering::AcqRel);
         if tid != 0 {
-            // SAFETY: Posting `WM_QUIT` to our own hook thread ID to exit `GetMessageW` and unhook cleanly.
+            // SAFETY: Posting `WM_QUIT` to our own hook thread ID whose message queue was created
+            // prior to startup confirmation.
             unsafe {
-                PostThreadMessageW(tid, WM_QUIT, 0, 0);
+                let _ = PostThreadMessageW(tid, WM_QUIT, 0, 0);
             }
         }
+        if let Some(hook_handle) = lc.hook_thread.take() {
+            let _ = hook_handle.join();
+        }
+        if let Some(dispatch_handle) = lc.win_dispatch_thread.take() {
+            let _ = dispatch_handle.join();
+        }
+        if let Some(notch_handle) = lc.notch_dispatch_thread.take() {
+            let _ = notch_handle.join();
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn current_hook_tid() -> u32 {
+        HOOK_THREAD_ID.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(super) fn install_disconnected_sender_for_test() {
+        let (tx, rx) = mpsc::channel::<WinNumberHotkey>();
+        drop(rx);
+        *HOTKEY_TX.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_live_threads() -> bool {
+        let lc = LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner());
+        lc.hook_thread.is_some()
+            || lc.win_dispatch_thread.is_some()
+            || lc.notch_dispatch_thread.is_some()
     }
 }
 
@@ -314,5 +507,102 @@ mod tests {
         assert_eq!(map_vk_to_taskbar_slot(0x39), Some(8)); // '9'
         assert_eq!(map_vk_to_taskbar_slot(0x30), Some(9)); // '0'
         assert_eq!(map_vk_to_taskbar_slot(0x41), None); // 'A'
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn hook_lifecycle_supports_repeated_start_replacement_disconnect_and_clean_stop() {
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        static HOTKEY_TEST_LOCK: Mutex<()> = Mutex::new(());
+        let _guard = HOTKEY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        // Idempotent stop before any start.
+        stop_win_number_hook();
+        stop_win_number_hook();
+        assert!(!is_hook_active());
+        assert!(!win_imp::has_live_threads());
+
+        let enabled = Arc::new(AtomicBool::new(true));
+        let hits_v1 = Arc::new(AtomicUsize::new(0));
+        let hits_v1_bg = Arc::clone(&hits_v1);
+        try_start_win_number_hook(Arc::clone(&enabled), move |_hk| {
+            hits_v1_bg.fetch_add(1, Ordering::AcqRel);
+        })
+        .expect("initial hook start must succeed");
+        assert!(is_hook_active());
+        let tid1 = win_imp::current_hook_tid();
+        assert_ne!(tid1, 0);
+
+        assert!(win_imp::try_dispatch_win_hotkey(WinNumberHotkey {
+            slot_index: 0,
+            new_instance: false,
+        }));
+        for _ in 0..50 {
+            if hits_v1.load(Ordering::Acquire) >= 1 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(hits_v1.load(Ordering::Acquire), 1);
+
+        // Repeated start replaces handler cleanly WITHOUT spawning a duplicate OS hook thread.
+        let hits_v2 = Arc::new(AtomicUsize::new(0));
+        let hits_v2_bg = Arc::clone(&hits_v2);
+        try_start_win_number_hook(Arc::clone(&enabled), move |_hk| {
+            // Simulate non-trivial dispatch work so shutdown during dispatch is exercised too.
+            std::thread::sleep(Duration::from_millis(15));
+            hits_v2_bg.fetch_add(1, Ordering::AcqRel);
+        })
+        .expect("handler replacement must succeed");
+        assert_eq!(
+            win_imp::current_hook_tid(),
+            tid1,
+            "repeated start must reuse existing hook thread (no duplicate hook)"
+        );
+
+        // Notch handler registration + replacement.
+        let notch_hits = Arc::new(AtomicUsize::new(0));
+        let nh1 = Arc::clone(&notch_hits);
+        set_notch_toggle_handler(Arc::clone(&enabled), move || {
+            nh1.fetch_add(1, Ordering::AcqRel);
+        });
+        let nh2 = Arc::clone(&notch_hits);
+        set_notch_toggle_handler(Arc::clone(&enabled), move || {
+            nh2.fetch_add(10, Ordering::AcqRel);
+        });
+        assert!(win_imp::try_dispatch_notch_toggle());
+        for _ in 0..50 {
+            if notch_hits.load(Ordering::Acquire) >= 10 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(notch_hits.load(Ordering::Acquire), 10);
+
+        // Trigger key dispatch and call stop_win_number_hook() while dispatch work is in flight.
+        assert!(win_imp::try_dispatch_win_hotkey(WinNumberHotkey {
+            slot_index: 2,
+            new_instance: true,
+        }));
+        stop_win_number_hook();
+        assert_eq!(hits_v2.load(Ordering::Acquire), 1);
+        assert_eq!(hits_v1.load(Ordering::Acquire), 1);
+        assert!(!is_hook_active());
+        assert!(!win_imp::has_live_threads());
+
+        // Receiver disconnect clears stale sender cleanly without panicking or blocking.
+        win_imp::install_disconnected_sender_for_test();
+        assert!(!win_imp::try_dispatch_win_hotkey(WinNumberHotkey {
+            slot_index: 1,
+            new_instance: false,
+        }));
+
+        // Repeated stop after shutdown remains strictly idempotent.
+        stop_win_number_hook();
+        assert!(!is_hook_active());
+        assert!(!win_imp::has_live_threads());
     }
 }

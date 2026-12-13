@@ -26,8 +26,9 @@ pub use fs_crawl::{
     WatcherError, crawl_directory_parallel,
 };
 pub use hotkeys::{
-    VK_NOTCH_TOGGLE, WinNumberHotkey, map_vk_to_taskbar_slot, set_notch_toggle_handler,
-    start_win_number_hook, stop_win_number_hook,
+    HotkeyError, VK_NOTCH_TOGGLE, WinNumberHotkey, is_hook_active, map_vk_to_taskbar_slot,
+    set_notch_toggle_handler, start_win_number_hook, stop_win_number_hook,
+    try_start_win_number_hook,
 };
 pub use media::{MediaCommand, MediaSessionPoller, MediaSnapshot, friendly_media_app_name};
 pub use mft::{
