@@ -1402,12 +1402,25 @@ impl FileIndex {
         }
         let n = self.len();
 
+        // Slots still referenced by an in-flight `pending_renames` entry (`RenameOld` seen,
+        // `RenameNew` not yet processed) must be retained across compaction so their live
+        // descendants are not cascade-deleted and `reparent_children` still finds them.
+        let mut pinned_pending = vec![false; n];
+        for renames in &self.pending_renames {
+            for pr in renames.values() {
+                if (pr.old_slot as usize) < n {
+                    pinned_pending[pr.old_slot as usize] = true;
+                }
+            }
+        }
+
         // Determine transitive liveness: an entry is alive iff neither it nor any ancestor is
-        // tombstoned, out-of-bounds, or cyclic.
+        // genuinely tombstoned (excluding pinned pending-rename placeholders), out-of-bounds,
+        // or cyclic.
         // State: 0 = unknown, 1 = visiting (cycle guard), 2 = alive, 3 = dead.
         let mut state = vec![0u8; n];
         for i in 0..n {
-            if (self.flags[i] & FLAG_TOMBSTONE) != 0 {
+            if (self.flags[i] & FLAG_TOMBSTONE) != 0 && !pinned_pending[i] {
                 state[i] = 3;
             }
         }
@@ -1443,6 +1456,10 @@ impl FileIndex {
         }
 
         let live_count = state.iter().filter(|&&s| s == 2).count();
+        if live_count == n {
+            // Every tombstone is currently pinned by an unresolved pending rename; nothing to reclaim.
+            return;
+        }
         let mut rebuilt = Self::with_capacity(live_count, 22);
         let mut remap = vec![ROOT_PARENT; n];
 
@@ -1461,6 +1478,9 @@ impl FileIndex {
                     base_flags,
                 )
                 .expect("compaction shrinks index and cannot exceed capacity");
+            if pinned_pending[old_slot] && (self.flags[old_slot] & FLAG_TOMBSTONE) != 0 {
+                rebuilt.mark_tombstone_slot(new_slot);
+            }
             remap[old_slot] = new_slot;
         }
 
@@ -2019,5 +2039,110 @@ mod tests {
         let child_slot2 = idx.slot_for_file_id(0, 11).unwrap();
         idx.try_resolve_path(child_slot2, &mut path).unwrap();
         assert_eq!(path, "C:\\NewDir\\inside.rs");
+    }
+
+    #[test]
+    fn compact_tombstones_between_split_rename_old_and_new_preserves_subtree() {
+        let recs = vec![
+            RawFileRecord {
+                file_id: 9,
+                parent_id: NTFS_ROOT_RECORD_ID,
+                name: "doomed.tmp".to_owned(),
+                size: 10,
+                mtime_unix_secs: 90,
+                flags: 0,
+            },
+            RawFileRecord {
+                file_id: 10,
+                parent_id: NTFS_ROOT_RECORD_ID,
+                name: "Projects".to_owned(),
+                size: 0,
+                mtime_unix_secs: 100,
+                flags: FLAG_IS_DIR,
+            },
+            RawFileRecord {
+                file_id: 11,
+                parent_id: 10,
+                name: "Nested".to_owned(),
+                size: 0,
+                mtime_unix_secs: 101,
+                flags: FLAG_IS_DIR,
+            },
+            RawFileRecord {
+                file_id: 12,
+                parent_id: 11,
+                name: "deep.rs".to_owned(),
+                size: 2048,
+                mtime_unix_secs: 102,
+                flags: 0,
+            },
+        ];
+        let mut idx = FileIndex::from_mft_records('C', recs, None);
+
+        // Batch 1: delete an unrelated file (so compaction genuinely shrinks slots) AND emit
+        // RenameOld for `Projects` without its matching RenameNew yet.
+        idx.apply_usn_events_with_metadata(
+            0,
+            &[
+                UsnChangeEvent {
+                    usn: 1,
+                    file_id: 9,
+                    parent_id: NTFS_ROOT_RECORD_ID,
+                    name: "doomed.tmp".to_owned(),
+                    is_dir: false,
+                    flags: 0,
+                    reason: 0,
+                    kind: UsnChangeKind::Delete,
+                },
+                UsnChangeEvent {
+                    usn: 2,
+                    file_id: 10,
+                    parent_id: NTFS_ROOT_RECORD_ID,
+                    name: "Projects".to_owned(),
+                    is_dir: true,
+                    flags: FLAG_IS_DIR,
+                    reason: 0,
+                    kind: UsnChangeKind::RenameOld,
+                },
+            ],
+            None,
+        )
+        .unwrap();
+
+        // Compact tombstones while `Projects` rename is in flight: `doomed.tmp` is reclaimed,
+        // while `Projects`'s placeholder and its entire subtree MUST remain intact.
+        idx.compact_tombstones();
+        assert!(idx.slot_for_file_id(0, 9).is_none());
+        assert!(idx.slot_for_file_id(0, 11).is_some());
+        assert!(idx.slot_for_file_id(0, 12).is_some());
+
+        // Batch 2: matching RenameNew arrives and renames `Projects` -> `Workspace`.
+        idx.apply_usn_events_with_metadata(
+            0,
+            &[UsnChangeEvent {
+                usn: 3,
+                file_id: 10,
+                parent_id: NTFS_ROOT_RECORD_ID,
+                name: "Workspace".to_owned(),
+                is_dir: true,
+                flags: FLAG_IS_DIR,
+                reason: 0,
+                kind: UsnChangeKind::RenameNew,
+            }],
+            None,
+        )
+        .unwrap();
+
+        let deep_slot = idx.slot_for_file_id(0, 12).expect("descendant must survive");
+        let mut path = String::new();
+        idx.try_resolve_path(deep_slot, &mut path).unwrap();
+        assert_eq!(path, "C:\\Workspace\\Nested\\deep.rs");
+
+        // Next compaction cleanly reclaims the now-resolved placeholder tombstone.
+        idx.compact_tombstones();
+        assert_eq!(idx.tombstone_count(), 0);
+        let deep_slot2 = idx.slot_for_file_id(0, 12).expect("descendant after final compact");
+        idx.try_resolve_path(deep_slot2, &mut path).unwrap();
+        assert_eq!(path, "C:\\Workspace\\Nested\\deep.rs");
     }
 }

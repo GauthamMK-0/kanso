@@ -305,7 +305,16 @@ fn encode_snapshot_bytes(index: &FileIndex) -> Result<([u8; HEADER_SIZE], Vec<u8
         payload.extend_from_slice(&vol.journal_id.to_le_bytes());
         payload.extend_from_slice(&vol.first_usn.to_le_bytes());
         payload.extend_from_slice(&vol.last_usn.to_le_bytes());
-        payload.push(vol.sync_state.as_u8());
+        // KIDX v2 does not serialize transient in-flight pending renames/orphans; degrade
+        // persisted sync_state to NeedsRescan if any are unresolved so reload never claims InSync.
+        let has_unresolved_pending = !index.pending_renames[vi].is_empty()
+            || !index.pending_orphans[vi].is_empty();
+        let persisted_sync_state = if has_unresolved_pending {
+            VolumeSyncState::NeedsRescan
+        } else {
+            vol.sync_state
+        };
+        payload.push(persisted_sync_state.as_u8());
         payload.extend_from_slice(&[0u8; 3]); // reserved padding
         payload.extend_from_slice(&map_len.to_le_bytes());
     }
@@ -1045,6 +1054,47 @@ mod tests {
             assert!(MmapSnapshotView::open(&path).is_err());
         }
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn snapshot_marks_volume_needs_rescan_when_saved_with_unresolved_pending_rename() {
+        let dir = unique_test_dir("pending_rename_save");
+        let path = dir.join("split_rename.bin");
+        let cp = UsnJournalCheckpoint {
+            journal_id: 42,
+            first_usn: 0,
+            next_usn: 10,
+        };
+        let recs = vec![RawFileRecord {
+            file_id: 10,
+            parent_id: NTFS_ROOT_RECORD_ID,
+            name: "Folder".to_owned(),
+            size: 0,
+            mtime_unix_secs: 100,
+            flags: FLAG_IS_DIR,
+        }];
+        let mut idx = FileIndex::from_mft_records('C', recs, Some(cp));
+        idx.apply_usn_events_with_metadata(
+            0,
+            &[UsnChangeEvent {
+                usn: 11,
+                file_id: 10,
+                parent_id: NTFS_ROOT_RECORD_ID,
+                name: "Folder".to_owned(),
+                is_dir: true,
+                flags: FLAG_IS_DIR,
+                reason: 0,
+                kind: UsnChangeKind::RenameOld,
+            }],
+            None,
+        )
+        .unwrap();
+        assert_eq!(idx.volume_sync_state(0), Some(VolumeSyncState::InSync));
+
+        save_snapshot(&idx, &path).expect("save snapshot with pending rename");
+        let reloaded = load_snapshot_checked(&path).expect("load snapshot");
+        assert_eq!(reloaded.volume_sync_state(0), Some(VolumeSyncState::NeedsRescan));
         let _ = fs::remove_dir_all(&dir);
     }
 }
