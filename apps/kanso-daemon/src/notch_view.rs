@@ -57,13 +57,13 @@ pub fn build_notch_tree(
 
     // Minimal faded top-bezel indicator (non-interactive, 100% click-through so Chrome tabs
     // and window titlebars are never obstructed).
-    if pill_h <= 12.0 {
+    if pill_h <= 10.0 {
         let ind_w = if media_active && media.is_playing {
             (pill_w * 1.18).max(96.0)
         } else {
             pill_w.max(72.0)
         };
-        let ind_h = pill_h.clamp(3.0, 6.0);
+        let ind_h = pill_h.clamp(3.0, 10.0);
         let fill_col = if media_active && media.is_playing {
             emerald.with_alpha(0.46)
         } else if pal.dark {
@@ -122,39 +122,22 @@ pub fn build_notch_tree(
     };
 
     let top_pad = cfg.top_offset_pt();
-
-    let content = if expand_t >= 0.45 {
-        build_expanded_hub(
-            cfg,
-            media,
-            telemetry,
-            hovered_id,
-            text_primary,
-            text_muted,
-            chip_bg,
-            chip_hover,
-            border_col,
-            accent,
-            emerald,
-            eq_phase,
-        )
-    } else if media_active {
-        build_media_compact(media, text_primary, accent, emerald, eq_phase)
-    } else {
-        build_idle_compact(telemetry, text_primary, text_muted, emerald)
-    };
+    let clamped_w = pill_w.max(60.0);
+    let clamped_h = pill_h.max(10.0);
 
     let mut pill = UiNode::col()
         .hit_id("notch-surface")
         .interactive()
-        .size(pill_w.max(60.0), pill_h.max(24.0))
-        .radius(pill_r.clamp(0.0, pill_h * 0.5))
+        .size(clamped_w, clamped_h)
+        .radius(pill_r.clamp(0.0, clamped_h * 0.5))
         .justify(Align::Center)
         .align_items(Align::Stretch)
         .pad(if expand_t >= 0.45 {
             Insets::xy(16.0, 12.0)
-        } else {
+        } else if clamped_h >= 22.0 {
             Insets::xy(14.0, 0.0)
+        } else {
+            Insets::all(0.0)
         });
 
     if use_glass {
@@ -165,7 +148,32 @@ pub fn build_notch_tree(
             .border(0.75, border_col);
     }
 
-    pill = pill.child(content);
+    // Only mount interior text/buttons once the spring has opened past 22 pt so intermediate
+    // frames (10..22 pt) expand smoothly without snapping height or clipping labels.
+    if clamped_h >= 22.0 {
+        let content = if expand_t >= 0.45 {
+            build_expanded_hub(
+                cfg,
+                media,
+                telemetry,
+                hovered_id,
+                clamped_w,
+                text_primary,
+                text_muted,
+                chip_bg,
+                chip_hover,
+                border_col,
+                accent,
+                emerald,
+                eq_phase,
+            )
+        } else if media_active {
+            build_media_compact(media, clamped_w, text_primary, accent, emerald, eq_phase)
+        } else {
+            build_idle_compact(telemetry, text_primary, text_muted, emerald)
+        };
+        pill = pill.child(content);
+    }
 
     let top_inset = match cfg.style {
         NotchStyle::MacBookNotch => 0.0,
@@ -259,12 +267,14 @@ fn build_eq_bars(accent: RgbaColor, is_playing: bool, phase: f32) -> UiNode {
 
 fn build_media_compact(
     media: &MediaTrackInfo,
+    pill_w: f32,
     text_primary: RgbaColor,
     accent: RgbaColor,
     emerald: RgbaColor,
     eq_phase: f32,
 ) -> UiNode {
-    let badge_col = if media.is_playing { emerald } else { accent };
+    let is_playing = media.is_active() && media.is_playing;
+    let badge_col = if is_playing { emerald } else { accent };
     let art_badge = UiNode::row()
         .size(20.0, 20.0)
         .radius(6.0)
@@ -273,11 +283,14 @@ fn build_media_compact(
         .justify(Align::Center)
         .align_items(Align::Center)
         .child(UiNode::label(
-            if media.is_playing { "♪" } else { "❚❚" },
+            if is_playing { "♪" } else { "❚❚" },
             TextStyle::new(10.0, 700, badge_col).centered(),
         ));
 
-    let title = truncate_chars(&media.title, 22);
+    let inner_w = (pill_w - 28.0).max(120.0);
+    let title_budget = (inner_w - 56.0).max(60.0);
+    let max_title_chars = ((title_budget / 7.2).floor() as usize).clamp(8, 28);
+    let title = truncate_chars(&media.title, max_title_chars);
 
     UiNode::row()
         .justify(Align::SpaceBetween)
@@ -286,11 +299,13 @@ fn build_media_compact(
         .child(
             UiNode::row()
                 .gap(8.0)
+                .min_w(0.0)
+                .max_w(title_budget + 28.0)
                 .align_items(Align::Center)
                 .child(art_badge)
                 .child(UiNode::label(title, TextStyle::new(11.5, 600, text_primary))),
         )
-        .child(build_eq_bars(badge_col, media.is_playing, eq_phase))
+        .child(build_eq_bars(badge_col, is_playing, eq_phase))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -299,6 +314,7 @@ fn build_expanded_hub(
     media: &MediaTrackInfo,
     telemetry: &SystemMetricsSnapshot,
     hovered_id: Option<&str>,
+    pill_w: f32,
     text_primary: RgbaColor,
     text_muted: RgbaColor,
     chip_bg: RgbaColor,
@@ -316,103 +332,160 @@ fn build_expanded_hub(
         }
     };
 
-    let has_media = media.is_active();
-    let title_str = if has_media {
-        truncate_chars(&media.title, 28)
-    } else {
-        "Nothing Playing".to_owned()
-    };
-    let subtitle_str = if has_media {
-        if media.artist.is_empty() {
-            media.app_name.clone()
+    let inner_w = (pill_w - 32.0).max(200.0);
+    let top_row = if cfg.show_media {
+        let has_media = media.is_active();
+        let is_playing = has_media && media.is_playing;
+
+        // Reserve fixed widths for art_card (42) + gap (10) + eq_bars (13) + gap (10)
+        // + transport (32+6+36+6+32 = 112) + gap (10) = 197 pt so transport buttons
+        // never overflow the pill or SetWindowRgn at any width_scale (0.85..=1.25).
+        let meta_w = (inner_w - 205.0).max(96.0);
+        let max_title_chars = ((meta_w / 8.6).floor() as usize).clamp(10, 32);
+        let max_sub_chars = ((meta_w / 7.0).floor() as usize).clamp(12, 38);
+
+        let title_str = if has_media {
+            truncate_chars(&media.title, max_title_chars)
         } else {
-            format!("{} · {}", truncate_chars(&media.artist, 22), media.app_name)
-        }
+            "Nothing Playing".to_owned()
+        };
+        let subtitle_str = if has_media {
+            let raw = if media.artist.is_empty() {
+                media.app_name.clone()
+            } else {
+                format!("{} · {}", media.artist, media.app_name)
+            };
+            truncate_chars(&raw, max_sub_chars)
+        } else {
+            truncate_chars(
+                &format!("{} · {}", telemetry.date_short, telemetry.clock_hm),
+                max_sub_chars,
+            )
+        };
+
+        let art_accent = if is_playing { emerald } else { accent };
+        let art_card = UiNode::row()
+            .size(42.0, 42.0)
+            .radius(11.0)
+            .fill(art_accent.with_alpha(0.22))
+            .border(0.75, art_accent.with_alpha(0.65))
+            .justify(Align::Center)
+            .align_items(Align::Center)
+            .child(UiNode::label(
+                if is_playing { "♫" } else { "♪" },
+                TextStyle::new(18.0, 700, art_accent).centered(),
+            ));
+
+        let track_meta = UiNode::col()
+            .gap(3.0)
+            .w(meta_w)
+            .min_w(0.0)
+            .max_w(meta_w)
+            .child(UiNode::label(
+                title_str,
+                TextStyle::new(13.0, 600, text_primary),
+            ))
+            .child(UiNode::label(
+                subtitle_str,
+                TextStyle::new(10.5, 500, text_muted),
+            ));
+
+        let transport = UiNode::row()
+            .gap(6.0)
+            .align_items(Align::Center)
+            .child(
+                UiNode::row()
+                    .hit_id("notch-prev")
+                    .size(32.0, 32.0)
+                    .radius(10.0)
+                    .fill(btn_fill("notch-prev", chip_bg))
+                    .border(0.5, border_col)
+                    .justify(Align::Center)
+                    .align_items(Align::Center)
+                    .child(UiNode::label("⏮", TextStyle::new(12.0, 600, text_primary).centered())),
+            )
+            .child(
+                UiNode::row()
+                    .hit_id("notch-play-pause")
+                    .size(36.0, 36.0)
+                    .radius(12.0)
+                    .fill(btn_fill("notch-play-pause", art_accent.with_alpha(0.28)))
+                    .border(0.75, art_accent.with_alpha(0.8))
+                    .justify(Align::Center)
+                    .align_items(Align::Center)
+                    .child(UiNode::label(
+                        if is_playing { "⏸" } else { "▶" },
+                        TextStyle::new(13.5, 700, text_primary).centered(),
+                    )),
+            )
+            .child(
+                UiNode::row()
+                    .hit_id("notch-next")
+                    .size(32.0, 32.0)
+                    .radius(10.0)
+                    .fill(btn_fill("notch-next", chip_bg))
+                    .border(0.5, border_col)
+                    .justify(Align::Center)
+                    .align_items(Align::Center)
+                    .child(UiNode::label("⏭", TextStyle::new(12.0, 600, text_primary).centered())),
+            );
+
+        UiNode::row()
+            .w(inner_w)
+            .gap(10.0)
+            .align_items(Align::Center)
+            .justify(Align::SpaceBetween)
+            .child(
+                UiNode::row()
+                    .gap(10.0)
+                    .min_w(0.0)
+                    .align_items(Align::Center)
+                    .child(art_card)
+                    .child(track_meta),
+            )
+            .child(build_eq_bars(art_accent, is_playing, eq_phase))
+            .child(transport)
     } else {
-        format!("{} · {}", telemetry.date_short, telemetry.clock_hm)
+        // When `show_media == false`, show a clean clock/status header without media transport.
+        UiNode::row()
+            .w(inner_w)
+            .h(42.0)
+            .align_items(Align::Center)
+            .justify(Align::SpaceBetween)
+            .child(
+                UiNode::row()
+                    .gap(10.0)
+                    .align_items(Align::Center)
+                    .child(
+                        UiNode::row()
+                            .size(10.0, 10.0)
+                            .radius(5.0)
+                            .fill(emerald.with_alpha(0.92)),
+                    )
+                    .child(
+                        UiNode::col()
+                            .gap(2.0)
+                            .child(UiNode::label(
+                                "Kanso Notch",
+                                TextStyle::new(13.0, 600, text_primary),
+                            ))
+                            .child(UiNode::label(
+                                &telemetry.date_short,
+                                TextStyle::new(10.5, 500, text_muted),
+                            )),
+                    ),
+            )
+            .child(UiNode::label(
+                &telemetry.clock_hm,
+                TextStyle::new(18.0, 700, text_primary).tabular(),
+            ))
     };
 
-    let art_accent = if media.is_playing { emerald } else { accent };
-    let art_card = UiNode::row()
-        .size(46.0, 46.0)
-        .radius(12.0)
-        .fill(art_accent.with_alpha(0.22))
-        .border(0.75, art_accent.with_alpha(0.65))
-        .justify(Align::Center)
-        .align_items(Align::Center)
-        .child(UiNode::label(
-            if media.is_playing { "♫" } else { "♪" },
-            TextStyle::new(19.0, 700, art_accent).centered(),
-        ));
-
-    let track_meta = UiNode::col()
-        .gap(3.0)
-        .grow(1.0)
-        .child(UiNode::label(
-            title_str,
-            TextStyle::new(13.5, 600, text_primary),
-        ))
-        .child(UiNode::label(
-            subtitle_str,
-            TextStyle::new(11.0, 500, text_muted),
-        ));
-
-    let transport = UiNode::row()
-        .gap(6.0)
-        .align_items(Align::Center)
-        .child(
-            UiNode::row()
-                .hit_id("notch-prev")
-                .size(32.0, 32.0)
-                .radius(10.0)
-                .fill(btn_fill("notch-prev", chip_bg))
-                .border(0.5, border_col)
-                .justify(Align::Center)
-                .align_items(Align::Center)
-                .child(UiNode::label("⏮", TextStyle::new(12.0, 600, text_primary).centered())),
-        )
-        .child(
-            UiNode::row()
-                .hit_id("notch-play-pause")
-                .size(36.0, 36.0)
-                .radius(12.0)
-                .fill(btn_fill("notch-play-pause", art_accent.with_alpha(0.28)))
-                .border(0.75, art_accent.with_alpha(0.8))
-                .justify(Align::Center)
-                .align_items(Align::Center)
-                .child(UiNode::label(
-                    if media.is_playing { "⏸" } else { "▶" },
-                    TextStyle::new(13.5, 700, text_primary).centered(),
-                )),
-        )
-        .child(
-            UiNode::row()
-                .hit_id("notch-next")
-                .size(32.0, 32.0)
-                .radius(10.0)
-                .fill(btn_fill("notch-next", chip_bg))
-                .border(0.5, border_col)
-                .justify(Align::Center)
-                .align_items(Align::Center)
-                .child(UiNode::label("⏭", TextStyle::new(12.0, 600, text_primary).centered())),
-        );
-
-    let media_row = UiNode::row()
+    let mut hub = UiNode::col()
+        .w(inner_w)
         .gap(12.0)
-        .align_items(Align::Center)
-        .justify(Align::SpaceBetween)
-        .child(
-            UiNode::row()
-                .gap(12.0)
-                .grow(1.0)
-                .align_items(Align::Center)
-                .child(art_card)
-                .child(track_meta),
-        )
-        .child(build_eq_bars(art_accent, media.is_playing, eq_phase))
-        .child(transport);
-
-    let mut hub = UiNode::col().gap(12.0).align_items(Align::Stretch).child(media_row);
+        .align_items(Align::Stretch)
+        .child(top_row);
 
     if cfg.show_system_strip {
         let mut sys_chips = UiNode::row()
@@ -619,7 +692,205 @@ mod tests {
             let actual = exp_layout
                 .hit_test(cx, cy)
                 .unwrap_or_else(|| panic!("hit_test missed center of '{id}'"));
-            assert_eq!(actual.id, id, "control '{id}' obstructed by '{}'", actual.id);
+        assert_eq!(actual.id, id, "control '{id}' obstructed by '{}'", actual.id);
+        }
+    }
+
+    #[test]
+    fn expanded_hub_never_overflows_pill_with_40_char_titles_across_width_scales() {
+        let bar_cfg = ReplacementTaskbarConfig::default();
+        let telemetry = sample_telemetry();
+        let long_media = MediaTrackInfo {
+            title: "A Very Long Forty Character Track Title!".to_owned(),
+            artist: "An Equally Long Forty Character Artist!!".to_owned(),
+            app_name: "Spotify".to_owned(),
+            is_playing: true,
+            has_session: true,
+        };
+
+        for width_scale in [0.85_f32, 1.0, 1.25] {
+            let notch_cfg = NotchConfig {
+                width_scale,
+                ..NotchConfig::default()
+            };
+            let (cw, ch) = notch_cfg.canvas_size_pt();
+            let exp = notch_cfg.dimensions_for(NotchMode::Expanded);
+            let tree = build_notch_tree(
+                &notch_cfg,
+                &bar_cfg,
+                &long_media,
+                &telemetry,
+                None,
+                exp.width_pt,
+                exp.height_pt,
+                exp.radius_pt,
+                1.0,
+                0.7,
+                cw,
+                ch,
+            );
+            let layout = compute_layout(&tree, cw, ch);
+            let pill_rect = layout
+                .interactive_rects
+                .first()
+                .copied()
+                .expect("pill interactive rect");
+            // Mirrors SetWindowRgn computation in main.rs (+10 pt shadow pad)
+            let rgn = kanso_ui::Rect::new(
+                (pill_rect.x - 10.0).max(0.0),
+                (pill_rect.y - 10.0).max(0.0),
+                ((pill_rect.x + pill_rect.w + 10.0).min(cw) - (pill_rect.x - 10.0).max(0.0)).max(0.0),
+                ((pill_rect.y + pill_rect.h + 10.0).min(ch) - (pill_rect.y - 10.0).max(0.0)).max(0.0),
+            );
+
+            for id in [
+                "notch-prev",
+                "notch-play-pause",
+                "notch-next",
+                "notch-mute",
+                "notch-studio",
+            ] {
+                let hr = layout
+                    .hit_regions
+                    .iter()
+                    .find(|h| h.id == id)
+                    .unwrap_or_else(|| panic!("missing '{id}' at width_scale={width_scale}"));
+                let cx = hr.rect.x + hr.rect.w * 0.5;
+                let cy = hr.rect.y + hr.rect.h * 0.5;
+                assert!(
+                    hr.rect.x >= pill_rect.x - 0.5
+                        && hr.rect.x + hr.rect.w <= pill_rect.x + pill_rect.w + 0.5
+                        && hr.rect.y >= pill_rect.y - 0.5
+                        && hr.rect.y + hr.rect.h <= pill_rect.y + pill_rect.h + 0.5,
+                    "control '{id}' ({:?}) overflowed pill ({:?}) at width_scale={width_scale}",
+                    hr.rect,
+                    pill_rect
+                );
+                assert!(
+                    rgn.contains(cx, cy),
+                    "control '{id}' center ({cx}, {cy}) outside SetWindowRgn ({rgn:?})"
+                );
+                assert_eq!(layout.hit_test(cx, cy).map(|h| h.id.as_str()), Some(id));
+            }
+        }
+    }
+
+    #[test]
+    fn expanded_hub_respects_show_media_false_and_empty_title_playing_state() {
+        let bar_cfg = ReplacementTaskbarConfig::default();
+        let telemetry = sample_telemetry();
+        let (cw, ch) = NotchConfig::default().canvas_size_pt();
+
+        // 1. show_media = false omits media transport buttons while keeping quick actions
+        let no_media_cfg = NotchConfig {
+            show_media: false,
+            ..NotchConfig::default()
+        };
+        let exp = no_media_cfg.dimensions_for(NotchMode::Expanded);
+        let playing_media = MediaTrackInfo {
+            title: "Midnight City".to_owned(),
+            artist: "M83".to_owned(),
+            app_name: "Spotify".to_owned(),
+            is_playing: true,
+            has_session: true,
+        };
+        let tree = build_notch_tree(
+            &no_media_cfg,
+            &bar_cfg,
+            &playing_media,
+            &telemetry,
+            None,
+            exp.width_pt,
+            exp.height_pt,
+            exp.radius_pt,
+            1.0,
+            0.0,
+            cw,
+            ch,
+        );
+        let layout = compute_layout(&tree, cw, ch);
+        assert!(!layout.hit_regions.iter().any(|h| h.id == "notch-play-pause"));
+        assert!(!layout.hit_regions.iter().any(|h| h.id == "notch-prev"));
+        assert!(!layout.hit_regions.iter().any(|h| h.id == "notch-next"));
+        assert!(layout.hit_regions.iter().any(|h| h.id == "notch-mute"));
+        assert!(layout.hit_regions.iter().any(|h| h.id == "notch-studio"));
+
+        // 2. Empty title with raw is_playing = true must show "Nothing Playing" and "▶", NOT "⏸"
+        let empty_playing = MediaTrackInfo {
+            title: String::new(),
+            artist: String::new(),
+            app_name: "Chrome".to_owned(),
+            is_playing: true,
+            has_session: true,
+        };
+        let default_cfg = NotchConfig::default();
+        let tree2 = build_notch_tree(
+            &default_cfg,
+            &bar_cfg,
+            &empty_playing,
+            &telemetry,
+            None,
+            exp.width_pt,
+            exp.height_pt,
+            exp.radius_pt,
+            1.0,
+            0.5,
+            cw,
+            ch,
+        );
+        let layout2 = compute_layout(&tree2, cw, ch);
+        let texts: Vec<&str> = layout2
+            .commands
+            .iter()
+            .filter_map(|cmd| match cmd {
+                kanso_ui::DrawCmd::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(texts.contains(&"Nothing Playing"));
+        assert!(texts.contains(&"▶"));
+        assert!(!texts.contains(&"⏸"));
+    }
+
+    #[test]
+    fn intermediate_spring_heights_transition_smoothly_without_snapping() {
+        let notch_cfg = NotchConfig::default();
+        let bar_cfg = ReplacementTaskbarConfig::default();
+        let telemetry = sample_telemetry();
+        let media = MediaTrackInfo::default();
+        let (cw, ch) = notch_cfg.canvas_size_pt();
+
+        let mut prev_h = 0.0_f32;
+        for h in [4.5_f32, 8.0, 12.0, 16.0, 20.0, 28.0] {
+            let tree = build_notch_tree(
+                &notch_cfg,
+                &bar_cfg,
+                &media,
+                &telemetry,
+                None,
+                160.0,
+                h,
+                h * 0.5,
+                0.0,
+                0.0,
+                cw,
+                ch,
+            );
+            let layout = compute_layout(&tree, cw, ch);
+            let rendered_h = layout
+                .commands
+                .iter()
+                .filter_map(|c| match c {
+                    kanso_ui::DrawCmd::FillRoundedRect { rect, .. }
+                    | kanso_ui::DrawCmd::GlassPill { rect, .. } => Some(rect.h),
+                    _ => None,
+                })
+                .fold(0.0_f32, f32::max);
+            assert!(
+                rendered_h >= prev_h - 0.5 && (rendered_h - h).abs() <= 1.5,
+                "height jumped at target h={h}: rendered_h={rendered_h}, prev_h={prev_h}"
+            );
+            prev_h = rendered_h;
         }
     }
 }

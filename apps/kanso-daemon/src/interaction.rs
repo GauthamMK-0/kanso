@@ -270,6 +270,17 @@ impl NotchInteractionState {
     pub fn handle_capture_lost(&mut self) -> bool {
         self.pressed_id.take().is_some()
     }
+
+    /// Resets all hover and press state when the Notch HWND becomes hidden (`SW_HIDE`) or
+    /// click-through (`WS_EX_TRANSPARENT`), since Win32 does not deliver `WM_MOUSELEAVE`.
+    pub fn reset_pointer_state(&mut self) -> bool {
+        let had_any =
+            self.hovered_surface || self.hovered_id.is_some() || self.pressed_id.is_some();
+        self.hovered_surface = false;
+        self.hovered_id = None;
+        self.pressed_id = None;
+        had_any
+    }
 }
 
 /// Pure-Rust pointer interaction state for the on-demand **Kanso Studio** window.
@@ -721,6 +732,14 @@ mod tests {
         // Normal press + release on mute fires ToggleMute.
         st.handle_left_down(mx, my, &layout);
         assert_eq!(st.handle_left_up(mx, my, &layout), Some(NotchCommand::ToggleMute));
+
+        // Reset pointer state (called when hiding or going click-through) clears all hover/press state.
+        assert!(st.handle_mouse_move(mx, my, &layout));
+        st.handle_left_down(mx, my, &layout);
+        assert!(st.hovered_surface && st.hovered_id.is_some() && st.pressed_id.is_some());
+        assert!(st.reset_pointer_state());
+        assert!(!st.hovered_surface && st.hovered_id.is_none() && st.pressed_id.is_none());
+        assert!(!st.reset_pointer_state());
     }
 
     #[test]
