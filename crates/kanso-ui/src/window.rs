@@ -33,9 +33,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     TPM_LEFTALIGN, TPM_RETURNCMD, TrackPopupMenuEx, TranslateMessage, WDA_EXCLUDEFROMCAPTURE,
     WDA_NONE, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE,
     WM_DPICHANGED, WM_ENDSESSION, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST,
-    WM_NULL, WM_QUIT, WM_RBUTTONUP, WM_SETICON, WM_SIZE, WM_USER, WNDCLASSEXW, WS_EX_NOACTIVATE,
-    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
-    WS_OVERLAPPEDWINDOW, WS_POPUP,
+    WM_NULL, WM_QUIT, WM_RBUTTONUP, WM_SETICON, WM_SIZE, WM_USER, WNDCLASSEXW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_OVERLAPPEDWINDOW, WS_POPUP,
 };
 use windows::core::{PCWSTR, Result as WinResult};
 
@@ -355,11 +355,13 @@ impl OverlayWindow {
         if self.click_through.get() == transparent {
             return;
         }
-        // SAFETY: Toggling `WS_EX_TRANSPARENT` on our own overlay HWND and flushing Win32's
-        // cached extended style via `SWP_FRAMECHANGED` so hit-testing updates immediately.
+        // SAFETY: Toggling `WS_EX_LAYERED | WS_EX_TRANSPARENT` on our own overlay HWND and
+        // flushing Win32's cached extended style via `SWP_FRAMECHANGED`. On Windows 10/11,
+        // `WS_EX_TRANSPARENT` alone does NOT pass clicks through across processes on a
+        // `WS_EX_NOREDIRECTIONBITMAP` window unless `WS_EX_LAYERED` is also set.
         unsafe {
             let cur = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE);
-            let flag = WS_EX_TRANSPARENT.0 as isize;
+            let flag = (WS_EX_LAYERED | WS_EX_TRANSPARENT).0 as isize;
             let next = if transparent { cur | flag } else { cur & !flag };
             if next != cur {
                 SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, next);
@@ -1210,7 +1212,7 @@ mod tests {
     use super::*;
     use std::sync::Mutex;
     use std::time::Instant;
-    use windows::Win32::UI::WindowsAndMessaging::{SW_MINIMIZE, WM_GETICON};
+    use windows::Win32::UI::WindowsAndMessaging::{SW_MINIMIZE, WM_GETICON, WindowFromPoint};
 
     static WIN32_TEST_LOCK: Mutex<()> = Mutex::new(());
 
@@ -1456,28 +1458,62 @@ mod tests {
     fn apply_click_through_style_toggles_ws_ex_transparent_cleanly() {
         let _guard = WIN32_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let overlay =
-            OverlayWindow::new_secondary("Kanso ClickThrough Test", 0, 0, 300, 60, 1.0, true)
+            OverlayWindow::new_secondary("Kanso ClickThrough Test", 40, 40, 300, 160, 1.0, true)
                 .expect("create secondary OverlayWindow");
-        let flag = WS_EX_TRANSPARENT.0 as isize;
+        let flag = (WS_EX_LAYERED | WS_EX_TRANSPARENT).0 as isize;
 
         overlay.set_interactive_regions(Vec::new(), &[], false);
-        // SAFETY: Reading extended window style on our own live test HWND.
-        let style_transparent = unsafe { GetWindowLongPtrW(overlay.hwnd(), GWL_EXSTYLE) };
-        assert_ne!(
-            style_transparent & flag,
-            0,
-            "expected WS_EX_TRANSPARENT to be set when allow_input is false"
-        );
+        // SAFETY: Reading extended window style and querying `WindowFromPoint` on our live test HWND.
+        unsafe {
+            let style_transparent = GetWindowLongPtrW(overlay.hwnd(), GWL_EXSTYLE);
+            assert_eq!(
+                style_transparent & flag,
+                flag,
+                "expected WS_EX_LAYERED | WS_EX_TRANSPARENT when allow_input is false"
+            );
+            let hit_hidden = WindowFromPoint(POINT { x: 100, y: 100 });
+            assert_ne!(
+                hit_hidden,
+                overlay.hwnd(),
+                "click-through overlay must NOT intercept WindowFromPoint when allow_input is false"
+            );
+        }
 
         let rect = Rect::new(10.0, 10.0, 120.0, 40.0);
         overlay.set_interactive_regions(vec![rect], &[rect], true);
-        // SAFETY: Reading extended window style after clearing click-through.
-        let style_interactive = unsafe { GetWindowLongPtrW(overlay.hwnd(), GWL_EXSTYLE) };
-        assert_eq!(
-            style_interactive & flag,
-            0,
-            "expected WS_EX_TRANSPARENT to be cleared when allow_input is true"
-        );
+        // SAFETY: Verifying extended style cleared and `WindowFromPoint` hits inside region only.
+        unsafe {
+            let style_interactive = GetWindowLongPtrW(overlay.hwnd(), GWL_EXSTYLE);
+            assert_eq!(
+                style_interactive & flag,
+                0,
+                "expected WS_EX_LAYERED | WS_EX_TRANSPARENT cleared when allow_input is true"
+            );
+            let hit_inside = WindowFromPoint(POINT { x: 80, y: 65 });
+            assert_eq!(
+                hit_inside,
+                overlay.hwnd(),
+                "interactive region should receive hits via WindowFromPoint"
+            );
+            let hit_outside = WindowFromPoint(POINT { x: 250, y: 150 });
+            assert_ne!(
+                hit_outside,
+                overlay.hwnd(),
+                "area outside SetWindowRgn must pass clicks through"
+            );
+        }
+
+        // Collapsing back to click-through must immediately stop intercepting the previously expanded area.
+        overlay.set_interactive_regions(Vec::new(), &[], false);
+        // SAFETY: Querying `WindowFromPoint` after collapsing back to click-through.
+        unsafe {
+            let hit_after_collapse = WindowFromPoint(POINT { x: 80, y: 65 });
+            assert_ne!(
+                hit_after_collapse,
+                overlay.hwnd(),
+                "expanded area must become click-through again immediately after collapse"
+            );
+        }
     }
 
     #[test]

@@ -340,9 +340,21 @@ impl NotchHost {
         let animating = anim_w || anim_h || anim_r || anim_e;
 
         let visible = mode != NotchMode::Hidden || self.spring_h.value >= 1.5;
+        let allow_input = visible
+            && mode != NotchMode::Hidden
+            && mode != NotchMode::MinimalIndicator
+            && (!cfg.auto_hide || self.spring_expand.value >= 0.35);
+
+        // Win32 omits WM_MOUSELEAVE for hidden or WS_EX_TRANSPARENT HWNDs; reset pointer state
+        // whenever the notch hides or becomes click-through so hover/press never gets stuck.
+        if (!visible || !allow_input) && self.input.reset_pointer_state() {
+            self.dirty = true;
+        }
+
         if visible
             && mode != NotchMode::MinimalIndicator
             && cfg.show_media
+            && media.is_active()
             && media.is_playing
         {
             self.eq_phase = (self.eq_phase + dt_sec * 6.5) % std::f32::consts::TAU;
@@ -354,6 +366,7 @@ impl NotchHost {
 
         if self.dirty {
             if !visible {
+                let _ = self.input.reset_pointer_state();
                 self.window.set_interactive_regions(Vec::new(), &[], false);
                 self.window.set_visible(false);
                 self.dirty = false;
@@ -383,10 +396,6 @@ impl NotchHost {
 
             // In MinimalIndicator mode (or while collapsing), stay 100% click-through via
             // WS_EX_TRANSPARENT so Chrome tabs and window titlebars are never blocked.
-            let allow_input = mode != NotchMode::Hidden
-                && mode != NotchMode::MinimalIndicator
-                && (!cfg.auto_hide || self.spring_expand.value >= 0.35);
-
             if allow_input {
                 const PAD: f32 = 10.0;
                 let region_rects: Vec<kanso_ui::Rect> = self
@@ -1613,6 +1622,7 @@ fn main() {
                 || n.controller.mode() == NotchMode::Expanded
                 || (notch_cfg.enabled
                     && notch_cfg.show_media
+                    && media_info.is_active()
                     && media_info.is_playing
                     && n.controller.mode() != NotchMode::Hidden
                     && n.controller.mode() != NotchMode::MinimalIndicator)
