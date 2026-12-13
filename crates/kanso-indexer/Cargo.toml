@@ -9,7 +9,6 @@ description = "Ultra-fast zero-registry Windows file indexer for Kanso with SoA 
 blake3.workspace = true
 kanso-win32.workspace = true
 memchr.workspace = true
-memmap2.workspace = true
 rustc-hash.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true

@@ -28,7 +28,6 @@ kanso-ui = { path = "crates/kanso-ui" }
 kanso-indexer = { path = "crates/kanso-indexer" }
 blake3 = "1.8"
 memchr = "2"
-memmap2 = "0.9"
 ntfs-reader = "0.6"
 rustc-hash = "2"
 taffy = "0.15"
