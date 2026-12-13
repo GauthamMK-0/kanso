@@ -431,7 +431,7 @@ fn read_dir_fast(
 pub struct DirectoryWatcher {
     stop_flag: Arc<AtomicBool>,
     #[cfg(target_os = "windows")]
-    dir_handle_raw: usize,
+    dir_handle: Arc<Mutex<Option<usize>>>,
     buffer_bytes: usize,
     thread: Option<JoinHandle<()>>,
 }
@@ -475,11 +475,16 @@ impl DirectoryWatcher {
     }
 
     /// Signals the background watcher thread to stop and joins it cleanly.
+    ///
+    /// Safe and idempotent to call multiple times (including automatically from `Drop`).
     pub fn stop(&mut self) {
         self.stop_flag.store(true, Ordering::Release);
         #[cfg(target_os = "windows")]
-        if self.dir_handle_raw != 0 {
-            win_imp::cancel_handle_io(self.dir_handle_raw);
+        {
+            let guard = self.dir_handle.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(raw) = *guard {
+                win_imp::cancel_handle_io(raw);
+            }
         }
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
@@ -510,10 +515,9 @@ mod win_imp {
         FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SYSTEM,
         FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED, FILE_LIST_DIRECTORY,
         FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE,
-        FILE_NOTIFY_CHANGE_SIZE, FILE_NOTIFY_INFORMATION, FILE_SHARE_DELETE, FILE_SHARE_READ,
-        FILE_SHARE_WRITE, FIND_FIRST_EX_LARGE_FETCH, FindClose, FindExInfoBasic,
-        FindExSearchNameMatch, FindFirstFileExW, FindNextFileW, OPEN_EXISTING,
-        ReadDirectoryChangesW, WIN32_FIND_DATAW,
+        FILE_NOTIFY_CHANGE_SIZE, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        FIND_FIRST_EX_LARGE_FETCH, FindClose, FindExInfoBasic, FindExSearchNameMatch,
+        FindFirstFileExW, FindNextFileW, OPEN_EXISTING, ReadDirectoryChangesW, WIN32_FIND_DATAW,
     };
     use windows_sys::Win32::System::IO::{
         CancelIoEx, CreateIoCompletionPort, GetQueuedCompletionStatus, OVERLAPPED,
@@ -653,9 +657,45 @@ mod win_imp {
 
     pub fn cancel_handle_io(handle_raw: usize) {
         let handle = handle_raw as windows_sys::Win32::Foundation::HANDLE;
-        // SAFETY: Best-effort cancellation of pending overlapped `ReadDirectoryChangesW`.
+        // SAFETY: Caller holds the `dir_handle` mutex guaranteeing `handle` is still open
+        // and has not yet been closed by the watcher worker thread.
         unsafe {
             let _ = CancelIoEx(handle, ptr::null());
+        }
+    }
+
+    fn drain_pending_irp(
+        dir_h: windows_sys::Win32::Foundation::HANDLE,
+        iocp_h: windows_sys::Win32::Foundation::HANDLE,
+        overlapped: &mut OVERLAPPED,
+    ) {
+        // SAFETY: `dir_h` is owned exclusively by this worker until after draining, and
+        // `overlapped` remains at its stable heap address until its completion packet arrives.
+        unsafe {
+            let _ = CancelIoEx(dir_h, (&raw mut *overlapped).cast());
+        }
+        loop {
+            let mut transferred = 0u32;
+            let mut key = 0usize;
+            let mut ov_ptr: *mut OVERLAPPED = ptr::null_mut();
+            // SAFETY: `iocp_h` is open and both `overlapped` and the watcher buffer outlive
+            // this wait until a completion packet referencing the IRP is dequeued.
+            let _ok = unsafe {
+                GetQueuedCompletionStatus(
+                    iocp_h,
+                    &raw mut transferred,
+                    &raw mut key,
+                    &raw mut ov_ptr,
+                    250,
+                )
+            };
+            if !ov_ptr.is_null() {
+                break;
+            }
+            // SAFETY: Re-issue cancellation in case of a kernel-side race while still pending.
+            unsafe {
+                let _ = CancelIoEx(dir_h, (&raw mut *overlapped).cast());
+            }
         }
     }
 
@@ -706,31 +746,46 @@ mod win_imp {
         let stop_bg = Arc::clone(&stop_flag);
         let dir_raw = dir_handle as usize;
         let iocp_raw = iocp as usize;
+        let dir_handle_slot = Arc::new(Mutex::new(Some(dir_raw)));
+        let dir_handle_bg = Arc::clone(&dir_handle_slot);
 
         let thread = thread::spawn(move || {
             let dir_h = dir_raw as windows_sys::Win32::Foundation::HANDLE;
             let iocp_h = iocp_raw as windows_sys::Win32::Foundation::HANDLE;
             let mut buf = vec![0u8; buffer_bytes];
+            // Heap-allocate `OVERLAPPED` outside the loop so its address stays stable and
+            // alive until any pending overlapped IRP has been cancelled and drained.
+            // SAFETY: `OVERLAPPED` is a POD Win32 struct where all-zeroes is valid.
+            let mut overlapped = Box::new(unsafe { MaybeUninit::<OVERLAPPED>::zeroed().assume_init() });
+            let mut irp_pending = false;
             let notify_mask = FILE_NOTIFY_CHANGE_FILE_NAME
                 | FILE_NOTIFY_CHANGE_DIR_NAME
                 | FILE_NOTIFY_CHANGE_SIZE
                 | FILE_NOTIFY_CHANGE_LAST_WRITE;
 
-            while !stop_bg.load(Ordering::Acquire) {
-                let mut overlapped: OVERLAPPED = unsafe { MaybeUninit::zeroed().assume_init() };
+            'outer: while !stop_bg.load(Ordering::Acquire) {
+                // SAFETY: `irp_pending` is false here, so zeroing `overlapped` cannot race with kernel I/O.
+                *overlapped = unsafe { MaybeUninit::<OVERLAPPED>::zeroed().assume_init() };
                 let mut bytes_dummy = 0u32;
-                // SAFETY: `dir_h` is valid overlapped handle and `buf` lives across the queued wait.
-                let issued = unsafe {
-                    ReadDirectoryChangesW(
-                        dir_h,
-                        buf.as_mut_ptr().cast(),
-                        buf.len() as u32,
-                        1,
-                        notify_mask,
-                        &raw mut bytes_dummy,
-                        &raw mut overlapped,
-                        None,
-                    )
+                let issued = {
+                    let guard = dir_handle_bg.lock().unwrap_or_else(|e| e.into_inner());
+                    if stop_bg.load(Ordering::Acquire) || guard.is_none() {
+                        break 'outer;
+                    }
+                    // SAFETY: `dir_h` is valid while `guard` holds `Some`, and both `buf` and
+                    // `overlapped` outlive the IRP until dequeued from `iocp_h`.
+                    unsafe {
+                        ReadDirectoryChangesW(
+                            dir_h,
+                            buf.as_mut_ptr().cast(),
+                            buf.len() as u32,
+                            1,
+                            notify_mask,
+                            &raw mut bytes_dummy,
+                            (&raw mut *overlapped).cast(),
+                            None,
+                        )
+                    }
                 };
                 if issued == 0 {
                     // SAFETY: Thread-local Win32 error code.
@@ -746,17 +801,19 @@ mod win_imp {
                             rel_path: String::new(),
                         });
                     }
-                    break;
+                    break 'outer;
                 }
+                irp_pending = true;
 
                 loop {
                     if stop_bg.load(Ordering::Acquire) {
-                        break;
+                        break 'outer;
                     }
                     let mut transferred = 0u32;
                     let mut key = 0usize;
                     let mut ov_ptr: *mut OVERLAPPED = ptr::null_mut();
-                    // SAFETY: Waits on `iocp_h` with 250 ms timeout so stop requests wake promptly.
+                    // SAFETY: Waits on `iocp_h` with 250 ms timeout so stop requests wake promptly;
+                    // `buf` and `overlapped` stay alive across the wait.
                     let ok = unsafe {
                         GetQueuedCompletionStatus(
                             iocp_h,
@@ -767,41 +824,73 @@ mod win_imp {
                         )
                     };
                     if ok != 0 {
+                        irp_pending = false;
                         if transferred == 0 {
-                            let _ = tx.send(DirectoryWatchEvent {
-                                kind: WatchEventKind::Overflow,
-                                rel_path: String::new(),
-                            });
+                            if tx
+                                .send(DirectoryWatchEvent {
+                                    kind: WatchEventKind::Overflow,
+                                    rel_path: String::new(),
+                                })
+                                .is_err()
+                            {
+                                break 'outer;
+                            }
                         } else {
-                            parse_notify_buffer(&buf[..transferred as usize], &tx);
+                            let valid_len = (transferred as usize).min(buf.len());
+                            if !parse_notify_buffer(&buf[..valid_len], &tx) {
+                                break 'outer;
+                            }
                         }
                         break;
                     } else if ov_ptr.is_null() {
                         // WAIT_TIMEOUT — check stop_bg and continue waiting.
                         continue;
                     } else {
-                        // Overlapped operation completed with error (e.g. overflow or cancellation).
-                        if !stop_bg.load(Ordering::Acquire) {
-                            // SAFETY: Thread-local Win32 error code.
-                            let err = unsafe { GetLastError() };
-                            let kind = if err == ERROR_NOTIFY_ENUM_DIR {
-                                WatchEventKind::Overflow
-                            } else {
-                                WatchEventKind::Error
-                            };
+                        // Overlapped operation completed with error (e.g. overflow, cancellation, or fatal I/O).
+                        irp_pending = false;
+                        if stop_bg.load(Ordering::Acquire) {
+                            break 'outer;
+                        }
+                        // SAFETY: Thread-local Win32 error code immediately after failed GQCS.
+                        let err = unsafe { GetLastError() };
+                        if err == ERROR_NOTIFY_ENUM_DIR {
+                            if tx
+                                .send(DirectoryWatchEvent {
+                                    kind: WatchEventKind::Overflow,
+                                    rel_path: String::new(),
+                                })
+                                .is_err()
+                            {
+                                break 'outer;
+                            }
+                            break;
+                        } else {
                             let _ = tx.send(DirectoryWatchEvent {
-                                kind,
+                                kind: WatchEventKind::Error,
                                 rel_path: String::new(),
                             });
+                            break 'outer;
                         }
-                        break;
                     }
                 }
             }
 
-            // SAFETY: Close both Win32 handles when the watcher thread exits.
+            if irp_pending {
+                drain_pending_irp(dir_h, iocp_h, &mut overlapped);
+            }
+
+            // Clear the shared handle under the mutex BEFORE closing `dir_h` so concurrent or
+            // subsequent `stop()` calls never invoke `CancelIoEx` on a closed/recycled handle.
+            {
+                let mut guard = dir_handle_bg.lock().unwrap_or_else(|e| e.into_inner());
+                *guard = None;
+            }
+
+            drop(overlapped);
+            drop(buf);
+            // SAFETY: No overlapped IRP is pending and `dir_handle_bg` is `None`, so this
+            // thread exclusively owns both handles.
             unsafe {
-                let _ = CancelIoEx(dir_h, ptr::null());
                 let _ = CloseHandle(iocp_h);
                 let _ = CloseHandle(dir_h);
             }
@@ -809,44 +898,76 @@ mod win_imp {
 
         Ok(DirectoryWatcher {
             stop_flag,
-            dir_handle_raw: dir_raw,
+            dir_handle: dir_handle_slot,
             buffer_bytes,
             thread: Some(thread),
         })
     }
 
-    fn parse_notify_buffer(buf: &[u8], tx: &Sender<DirectoryWatchEvent>) {
+    /// Parses raw `FILE_NOTIFY_INFORMATION` records from `buf` without `unsafe` pointer casts.
+    ///
+    /// Returns `false` if the receiver disconnected while sending an event.
+    pub(super) fn parse_notify_buffer(buf: &[u8], tx: &Sender<DirectoryWatchEvent>) -> bool {
         let mut off = 0usize;
-        while off + 12 <= buf.len() {
-            // SAFETY: Bounds checked; `read_unaligned` handles arbitrary offsets.
-            let info = unsafe {
-                ptr::read_unaligned(buf[off..].as_ptr().cast::<FILE_NOTIFY_INFORMATION>())
-            };
-            let name_bytes = info.FileNameLength as usize;
-            let name_start = off + 12;
-            if name_start + name_bytes <= buf.len() {
-                let units: Vec<u16> = buf[name_start..name_start + name_bytes]
-                    .chunks_exact(2)
-                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
-                    .collect();
-                let rel_path = OsString::from_wide(&units).to_string_lossy().into_owned();
-                let kind = match info.Action {
-                    FILE_ACTION_ADDED => WatchEventKind::Added,
-                    FILE_ACTION_REMOVED => WatchEventKind::Removed,
-                    FILE_ACTION_MODIFIED => WatchEventKind::Modified,
-                    FILE_ACTION_RENAMED_OLD_NAME => WatchEventKind::RenamedOld,
-                    FILE_ACTION_RENAMED_NEW_NAME => WatchEventKind::RenamedNew,
-                    _ => WatchEventKind::Modified,
-                };
-                if tx.send(DirectoryWatchEvent { kind, rel_path }).is_err() {
-                    return;
-                }
-            }
-            if info.NextEntryOffset == 0 {
+        while let Some(header_end) = off.checked_add(12) {
+            if header_end > buf.len() {
                 break;
             }
-            off += info.NextEntryOffset as usize;
+            let next_entry_offset = u32::from_le_bytes([
+                buf[off],
+                buf[off + 1],
+                buf[off + 2],
+                buf[off + 3],
+            ]) as usize;
+            let action = u32::from_le_bytes([
+                buf[off + 4],
+                buf[off + 5],
+                buf[off + 6],
+                buf[off + 7],
+            ]);
+            let name_bytes = u32::from_le_bytes([
+                buf[off + 8],
+                buf[off + 9],
+                buf[off + 10],
+                buf[off + 11],
+            ]) as usize;
+
+            let Some(name_end) = header_end.checked_add(name_bytes) else {
+                break;
+            };
+            if name_end > buf.len() {
+                break;
+            }
+
+            let units: Vec<u16> = buf[header_end..name_end]
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect();
+            let rel_path = OsString::from_wide(&units).to_string_lossy().into_owned();
+            let kind = match action {
+                FILE_ACTION_ADDED => WatchEventKind::Added,
+                FILE_ACTION_REMOVED => WatchEventKind::Removed,
+                FILE_ACTION_MODIFIED => WatchEventKind::Modified,
+                FILE_ACTION_RENAMED_OLD_NAME => WatchEventKind::RenamedOld,
+                FILE_ACTION_RENAMED_NEW_NAME => WatchEventKind::RenamedNew,
+                _ => WatchEventKind::Modified,
+            };
+            if tx.send(DirectoryWatchEvent { kind, rel_path }).is_err() {
+                return false;
+            }
+
+            if next_entry_offset == 0 {
+                break;
+            }
+            let Some(next_off) = off.checked_add(next_entry_offset) else {
+                break;
+            };
+            if next_off <= off || next_off > buf.len() {
+                break;
+            }
+            off = next_off;
         }
+        true
     }
 }
 
@@ -911,5 +1032,102 @@ mod tests {
             DirectoryWatcher::start_with_buffer_size(root, tx, MAX_WATCHER_BUFFER_BYTES + 1),
             Err(WatcherError::InvalidBufferSize { .. })
         ));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn parse_notify_buffer_handles_one_char_name_and_malformed_offsets() {
+        // Exact 14-byte record: 12-byte header + 2-byte UTF-16 "a".
+        let mut buf = Vec::with_capacity(14);
+        buf.extend_from_slice(&0u32.to_le_bytes()); // NextEntryOffset
+        buf.extend_from_slice(&1u32.to_le_bytes()); // FILE_ACTION_ADDED
+        buf.extend_from_slice(&2u32.to_le_bytes()); // FileNameLength = 2 bytes
+        buf.extend_from_slice(&(b'a' as u16).to_le_bytes());
+        assert_eq!(buf.len(), 14);
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        assert!(win_imp::parse_notify_buffer(&buf, &tx));
+        let ev = rx.try_recv().expect("1-char filename event must be parsed");
+        assert_eq!(ev.kind, WatchEventKind::Added);
+        assert_eq!(ev.rel_path, "a");
+
+        // Truncated header (< 12 bytes) and truncated/overflowing FileNameLength / NextEntryOffset.
+        let mut bad = Vec::new();
+        bad.extend_from_slice(&u32::MAX.to_le_bytes());
+        bad.extend_from_slice(&1u32.to_le_bytes());
+        bad.extend_from_slice(&u32::MAX.to_le_bytes());
+        assert!(win_imp::parse_notify_buffer(&bad, &tx));
+        assert!(rx.try_recv().is_err());
+
+        // Chained valid entries followed by out-of-bounds NextEntryOffset.
+        let mut chained = Vec::new();
+        chained.extend_from_slice(&16u32.to_le_bytes()); // NextEntryOffset = 16 (aligned)
+        chained.extend_from_slice(&1u32.to_le_bytes()); // Added
+        chained.extend_from_slice(&2u32.to_le_bytes()); // "x"
+        chained.extend_from_slice(&(b'x' as u16).to_le_bytes());
+        chained.extend_from_slice(&[0, 0]); // 2 bytes alignment padding
+        chained.extend_from_slice(&u32::MAX.to_le_bytes()); // Huge NextEntryOffset
+        chained.extend_from_slice(&2u32.to_le_bytes()); // Removed
+        chained.extend_from_slice(&2u32.to_le_bytes()); // "y"
+        chained.extend_from_slice(&(b'y' as u16).to_le_bytes());
+        assert!(win_imp::parse_notify_buffer(&chained, &tx));
+        let first = rx.try_recv().expect("first chained entry");
+        let second = rx.try_recv().expect("second chained entry");
+        assert_eq!((first.kind, first.rel_path.as_str()), (WatchEventKind::Added, "x"));
+        assert_eq!((second.kind, second.rel_path.as_str()), (WatchEventKind::Removed, "y"));
+
+        // Receiver disconnect returns false cleanly.
+        drop(rx);
+        assert!(!win_imp::parse_notify_buffer(&buf, &tx));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn watcher_handles_one_char_file_and_idempotent_stop_then_drop() {
+        let dir = std::env::temp_dir().join(format!(
+            "kanso_watcher_issue36_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut watcher = DirectoryWatcher::start(dir.clone(), tx).expect("start watcher");
+
+        // Create a 1-character file ("a") to exercise exact 14-byte notify payloads.
+        let file_a = dir.join("a");
+        std::fs::write(&file_a, b"ok").expect("write 1-char file");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let mut saw_a = false;
+        while std::time::Instant::now() < deadline {
+            if let Ok(ev) = rx.recv_timeout(std::time::Duration::from_millis(100)) {
+                if ev.rel_path.eq_ignore_ascii_case("a") {
+                    saw_a = true;
+                    break;
+                }
+            }
+        }
+        assert!(saw_a, "expected watcher event for 1-char file 'a'");
+
+        // Explicit stop() followed by a second stop() and Drop must be strictly idempotent
+        // and never touch a closed handle.
+        watcher.stop();
+        assert!(
+            watcher.dir_handle.lock().unwrap_or_else(|e| e.into_inner()).is_none(),
+            "dir_handle must be cleared before CloseHandle on worker exit"
+        );
+        watcher.stop();
+        drop(watcher);
+
+        // Also verify worker exits cleanly when receiver drops and an event arrives.
+        let (tx2, rx2) = std::sync::mpsc::channel();
+        let mut watcher2 = DirectoryWatcher::start(dir.clone(), tx2).expect("start watcher2");
+        drop(rx2);
+        std::fs::write(dir.join("b"), b"disconnect").expect("write trigger file");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        watcher2.stop();
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
