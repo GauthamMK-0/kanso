@@ -11,6 +11,10 @@ pub struct Spring {
 }
 
 impl Spring {
+    /// Critically damped exit parameters (`zeta ≈ 1.0`) for crisp, zero-overshoot hide glides.
+    pub const EXIT_STIFFNESS: f32 = 340.0;
+    pub const EXIT_DAMPING: f32 = 36.9;
+
     /// Snappy iOS-style spring with a subtle organic pop-out settle.
     #[must_use]
     pub const fn snappy(initial: f32) -> Self {
@@ -20,6 +24,20 @@ impl Spring {
             target: initial,
             stiffness: 340.0,
             damping: 26.0,
+        }
+    }
+
+    /// Configures target and directional damping for reveal (`true` -> snappy pop-out) vs
+    /// hide (`false` -> critically-damped zero-overshoot exit).
+    pub fn set_reveal_target(&mut self, revealed: bool) {
+        if revealed {
+            self.stiffness = 340.0;
+            self.damping = 26.0;
+            self.target = 1.0;
+        } else {
+            self.stiffness = Self::EXIT_STIFFNESS;
+            self.damping = Self::EXIT_DAMPING;
+            self.target = 0.0;
         }
     }
 
@@ -76,5 +94,33 @@ mod tests {
         }
         assert!(!s.is_animating());
         assert!((s.value - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn reveal_and_critically_damped_hide_have_symmetric_duration_and_no_hide_overshoot() {
+        let mut reveal = Spring::snappy(0.0);
+        reveal.set_reveal_target(true);
+        let mut reveal_frames = 0usize;
+        while reveal.step(1.0 / 60.0) && reveal_frames < 240 {
+            reveal_frames += 1;
+        }
+        assert!(!reveal.is_animating());
+
+        let mut hide = Spring::snappy(1.0);
+        hide.set_reveal_target(false);
+        let mut hide_frames = 0usize;
+        let mut min_val = 1.0f32;
+        while hide.step(1.0 / 60.0) && hide_frames < 240 {
+            min_val = min_val.min(hide.value);
+            hide_frames += 1;
+        }
+        assert!(!hide.is_animating());
+        assert!(
+            min_val >= -0.002,
+            "critically-damped hide must not overshoot below 0, min_val={min_val}"
+        );
+        // Both directions should settle smoothly within comparable frame counts (~15..45 frames).
+        assert!((12..=50).contains(&reveal_frames), "reveal_frames={reveal_frames}");
+        assert!((12..=50).contains(&hide_frames), "hide_frames={hide_frames}");
     }
 }

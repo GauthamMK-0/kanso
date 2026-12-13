@@ -504,6 +504,26 @@ impl ShutdownSignal {
     }
 }
 
+/// Visible travel distance (in logical points) for auto-hide slide animations.
+///
+/// Uses the visible bar footprint (`reserved_height_pt() + 8.0`) instead of `canvas_height_pt()`
+/// so the 40 pt tooltip headroom never creates an off-screen dead-zone or opposite easing curves
+/// between Reveal and Hide.
+fn compute_auto_hide_slide_dist(cfg: &ReplacementTaskbarConfig) -> f32 {
+    cfg.reserved_height_pt() + 8.0
+}
+
+/// Computes the frame delta time for spring integration. When transitioning out of kernel-blocked
+/// idle (`!was_animating`), seeds frame 0 with a nominal 60 Hz step (`1/60 s`) so stale sleep
+/// time never causes a 33 ms first-frame jump on Reveal.
+fn compute_animation_dt(was_animating: bool, raw_dt_sec: f32) -> f32 {
+    if !was_animating {
+        1.0 / 60.0
+    } else {
+        raw_dt_sec.clamp(0.001, 0.033)
+    }
+}
+
 /// Saturating decrement for `hold_open_count` so unbalanced release paths can never underflow
 /// to `usize::MAX` and permanently wedge auto-hide open.
 fn decrement_hold_open(counter: &AtomicUsize) {
@@ -1491,22 +1511,19 @@ fn main() {
                     && n.controller.mode() != NotchMode::Hidden
                     && n.controller.mode() != NotchMode::MinimalIndicator)
         });
-        let events = if dirty || studio_needs_pump || notch_needs_pump {
+        // While animating, pump messages non-blockingly so DXGI VSync `Present(1)` paces both
+        // Reveal and Hide identically without double-waiting on Windows' ~15.6 ms timer quantum.
+        let events = if dirty || animating || notch_animating || studio_needs_pump || notch_needs_pump {
             window.poll_events()
         } else {
-            let timeout = if animating || notch_animating {
-                Some(6)
-            } else if notch_needs_timer {
-                Some(33)
-            } else {
-                None
-            };
+            let timeout = if notch_needs_timer { Some(33) } else { None };
             window.wait_for_events(timeout)
         };
 
         let now = Instant::now();
-        let dt_sec = now.duration_since(last_frame_time).as_secs_f32();
+        let raw_dt_sec = now.duration_since(last_frame_time).as_secs_f32();
         last_frame_time = now;
+        let dt_sec = compute_animation_dt(animating || notch_animating, raw_dt_sec);
 
         while let Ok(msg) = rx.try_recv() {
             match msg {
@@ -2063,14 +2080,19 @@ fn main() {
             false
         };
 
-        reveal_spring.set_target(if bar_visible { 1.0 } else { 0.0 });
+        reveal_spring.set_reveal_target(bar_visible);
         animating = reveal_spring.step(dt_sec);
-        if animating {
+        if !bar_visible && reveal_spring.value <= 0.005 {
+            reveal_spring.value = 0.0;
+            reveal_spring.velocity = 0.0;
+            animating = false;
+            dirty = true;
+        } else if animating {
             dirty = true;
         }
 
         if dirty {
-            let progress = reveal_spring.value;
+            let progress = reveal_spring.value.clamp(0.0, 1.0);
             let visible_for_draw = progress > 0.005 || bar_visible;
             if !visible_for_draw {
                 window.set_interactive_regions(Vec::new(), &[], false);
@@ -2098,7 +2120,7 @@ fn main() {
                 |s, st| renderer.measure_text(s, st),
             );
 
-            let slide_dist = canvas_h_pt + 14.0;
+            let slide_dist = compute_auto_hide_slide_dist(&cfg);
             let y_offset_pt = match cfg.position {
                 BarPosition::Bottom => (1.0 - progress) * slide_dist,
                 BarPosition::Top => -(1.0 - progress) * slide_dist,
@@ -2121,7 +2143,7 @@ fn main() {
                 window.set_interactive_regions(Vec::new(), &[], false);
             }
 
-            let global_opacity = (progress * 1.15).clamp(0.0, 1.0);
+            let global_opacity = progress.clamp(0.0, 1.0);
             let _ = renderer.render_with_transform(
                 &last_layout.commands,
                 canvas_w_pt,
@@ -2643,5 +2665,24 @@ mod tests {
             vec![("publish", false, false), ("set_exclude", false, false)]
         );
         assert!(!capture_allowed.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn issue3_auto_hide_slide_distance_idle_dt_and_symmetric_travel() {
+        let cfg = ReplacementTaskbarConfig::default();
+        let slide_dist = compute_auto_hide_slide_dist(&cfg);
+        assert!(
+            slide_dist < cfg.canvas_height_pt(),
+            "slide_dist ({slide_dist}) must exclude tooltip headroom (< canvas_height_pt {})",
+            cfg.canvas_height_pt()
+        );
+        assert!((slide_dist - (cfg.reserved_height_pt() + 8.0)).abs() < 1e-4);
+
+        // Idle -> animating transition seeds nominal 60 Hz dt instead of stale 33 ms jump.
+        let idle_dt = compute_animation_dt(false, 4.5);
+        assert!((idle_dt - (1.0 / 60.0)).abs() < 1e-5);
+        // Active animation clamps normal elapsed dt cleanly.
+        assert!((compute_animation_dt(true, 0.016) - 0.016).abs() < 1e-5);
+        assert!((compute_animation_dt(true, 0.25) - 0.033).abs() < 1e-5);
     }
 }
