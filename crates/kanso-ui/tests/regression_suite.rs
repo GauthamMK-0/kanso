@@ -2,7 +2,12 @@ use std::sync::Mutex;
 
 use kanso_core::RgbaColor;
 use kanso_ui::layout::compute_layout;
-use kanso_ui::renderer::D2dOverlayRenderer;
+use kanso_ui::renderer::{D2dOverlayRenderer, RendererFault, is_device_lost};
+use windows::Win32::Foundation::{D2DERR_RECREATE_TARGET, E_INVALIDARG, E_OUTOFMEMORY, S_OK};
+use windows::Win32::Graphics::Dxgi::{
+    DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
+    DXGI_ERROR_DRIVER_INTERNAL_ERROR,
+};
 use kanso_ui::window::{OverlayWindow, SingleInstanceGuard};
 use kanso_ui::{Align, DrawCmd, GlassAppearance, Insets, Rect, Spring, TextStyle, UiNode};
 
@@ -216,4 +221,180 @@ fn d3d11_d2d_directcomposition_and_hlsl_liquid_glass_end_to_end() {
     assert!(r.contains(10.0, 10.0));
     assert!(r.contains(30.0, 30.0));
     assert!(!r.contains(30.1, 15.0));
+}
+
+#[test]
+fn issue_22_device_loss_classification_covers_d2d_and_dxgi_codes() {
+    assert!(is_device_lost(D2DERR_RECREATE_TARGET));
+    assert!(is_device_lost(DXGI_ERROR_DEVICE_REMOVED));
+    assert!(is_device_lost(DXGI_ERROR_DEVICE_RESET));
+    assert!(is_device_lost(DXGI_ERROR_DEVICE_HUNG));
+    assert!(is_device_lost(DXGI_ERROR_DRIVER_INTERNAL_ERROR));
+
+    assert!(!is_device_lost(S_OK));
+    assert!(!is_device_lost(E_INVALIDARG));
+    assert!(!is_device_lost(E_OUTOFMEMORY));
+}
+
+#[test]
+fn issue_22_device_removed_reset_resize_failure_and_adapter_change_recovery() {
+    let _guard = GPU_WIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let win = OverlayWindow::new("Kanso GPU Recovery Test", -32000, -32000, 640, 80, 1.0, true)
+        .expect("create offscreen OverlayWindow");
+    win.set_visible(false);
+
+    let mut renderer =
+        D2dOverlayRenderer::new(win.hwnd(), 640, 80, 1.0).expect("create D2dOverlayRenderer");
+    assert!(renderer.is_device_ready());
+    assert_eq!(renderer.recovery_count(), 0);
+    assert_eq!(renderer.dimensions_px(), (640, 80));
+
+    let bgra = vec![140u8; 64 * 16 * 4];
+    renderer.upload_backdrop_bgra(64, 16, &bgra);
+    let icon_rgba = vec![220u8; 32 * 32 * 4];
+    renderer.upload_icon_rgba("app-recovery".to_owned(), 32, &icon_rgba);
+    assert!(renderer.has_icon("app-recovery"));
+
+    let style = TextStyle::new(12.0, 600, RgbaColor::rgb(248, 250, 255));
+    let tree = UiNode::row()
+        .size(640.0, 80.0)
+        .pad(Insets::xy(12.0, 10.0))
+        .justify(Align::Center)
+        .align_items(Align::Center)
+        .child(
+            UiNode::row()
+                .h(52.0)
+                .pad(Insets::xy(12.0, 0.0))
+                .gap(8.0)
+                .radius(16.0)
+                .glass(sample_glass())
+                .align_items(Align::Center)
+                .child(UiNode::icon("app-recovery", 28.0).radius(6.0))
+                .child(UiNode::label("Recovery", style)),
+        );
+    let layout = compute_layout(&tree, 640.0, 80.0);
+
+    // 1. D2DERR_RECREATE_TARGET during EndDraw triggers full D3D11/D2D/DComp rebuild and preserves icons + glass.
+    renderer.inject_fault(RendererFault::EndDraw(D2DERR_RECREATE_TARGET));
+    renderer
+        .render(&layout.commands, 640.0, 80.0)
+        .expect("EndDraw D2DERR_RECREATE_TARGET must auto-recover");
+    assert_eq!(renderer.recovery_count(), 1);
+    assert!(renderer.is_device_ready());
+    assert!(renderer.has_liquid_glass());
+    assert!(renderer.has_icon("app-recovery"));
+
+    // 2. DXGI Present device-lost errors (DEVICE_REMOVED, DEVICE_RESET, DEVICE_HUNG, DRIVER_INTERNAL_ERROR)
+    // all cleanly release the prior DirectComposition target and rebuild without WINDOW_ALREADY_COMPOSED.
+    for (idx, hr) in [
+        DXGI_ERROR_DEVICE_REMOVED,
+        DXGI_ERROR_DEVICE_RESET,
+        DXGI_ERROR_DEVICE_HUNG,
+        DXGI_ERROR_DRIVER_INTERNAL_ERROR,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        renderer.inject_fault(RendererFault::Present(hr));
+        renderer
+            .render(&layout.commands, 640.0, 80.0)
+            .unwrap_or_else(|e| panic!("Present fault {hr:?} must auto-recover, got {e:?}"));
+        assert_eq!(renderer.recovery_count(), 2 + idx as u64);
+        assert!(renderer.is_device_ready());
+        assert!(renderer.has_icon("app-recovery"));
+    }
+
+    // 3. Non-device-lost error surfaces cleanly without tearing down the device.
+    let recoveries_before = renderer.recovery_count();
+    renderer.inject_fault(RendererFault::Present(E_OUTOFMEMORY));
+    let err = renderer
+        .render(&layout.commands, 640.0, 80.0)
+        .expect_err("non-device-lost Present error must be surfaced");
+    assert_eq!(err.code(), E_OUTOFMEMORY);
+    assert_eq!(renderer.recovery_count(), recoveries_before);
+    assert!(renderer.is_device_ready());
+
+    // 4. Failed recovery (transient driver restart) returns a surfaced error without leaving broken COM state,
+    // preserves newly uploaded icons in recovery storage, and automatically recovers on the next render!
+    renderer.inject_fault(RendererFault::DeviceCreateOnce(DXGI_ERROR_DEVICE_REMOVED));
+    let create_err = renderer
+        .recover_device()
+        .expect_err("injected recovery creation failure must surface error");
+    assert_eq!(create_err.code(), DXGI_ERROR_DEVICE_REMOVED);
+    assert!(!renderer.is_device_ready());
+    assert!(!renderer.has_liquid_glass());
+    // Uploading an icon while device is lost caches it for recovery without panicking.
+    renderer.upload_icon_rgba("uploaded-while-lost".to_owned(), 32, &icon_rgba);
+    assert!(!renderer.has_icon("uploaded-while-lost"));
+    // Next render retries device creation, restores both icons + backdrop, and succeeds.
+    renderer
+        .render(&layout.commands, 640.0, 80.0)
+        .expect("subsequent render after transient recovery failure must recover");
+    assert!(renderer.is_device_ready());
+    assert!(renderer.has_liquid_glass());
+    assert!(renderer.has_icon("app-recovery"));
+    assert!(renderer.has_icon("uploaded-while-lost"));
+
+    // 5. Resize failures: real >16384 DXGI failure and injected E_OUTOFMEMORY must preserve prior
+    // dimensions, rebind swapchain target, and keep subsequent renders working.
+    let before_dims = renderer.dimensions_px();
+    let before_scale = renderer.scale();
+    assert!(
+        renderer.resize(32_768, 32_768, 2.0).is_err(),
+        "oversized swapchain resize (>16384) must return Err"
+    );
+    assert_eq!(renderer.dimensions_px(), before_dims);
+    assert!((renderer.scale() - before_scale).abs() < 1e-4);
+    assert!(renderer.is_device_ready(), "failed resize must rebind previous target");
+    renderer
+        .render(&layout.commands, 640.0, 80.0)
+        .expect("render must still succeed after failed oversized resize");
+
+    renderer.inject_fault(RendererFault::ResizeBuffers(E_OUTOFMEMORY));
+    let oom_resize = renderer
+        .resize(720, 90, 1.25)
+        .expect_err("injected OOM resize must return Err");
+    assert_eq!(oom_resize.code(), E_OUTOFMEMORY);
+    assert_eq!(renderer.dimensions_px(), before_dims);
+    assert!(renderer.is_device_ready());
+
+    // 6. Device-lost during ResizeBuffers triggers full recovery at the target dimensions.
+    let recoveries_before_resize = renderer.recovery_count();
+    renderer.inject_fault(RendererFault::ResizeBuffers(DXGI_ERROR_DEVICE_RESET));
+    renderer
+        .resize(800, 100, 1.25)
+        .expect("device-lost during ResizeBuffers must recover at new dimensions");
+    assert_eq!(renderer.recovery_count(), recoveries_before_resize + 1);
+    assert_eq!(renderer.dimensions_px(), (800, 100));
+    assert!((renderer.scale() - 1.25).abs() < 1e-4);
+    assert!(renderer.is_device_ready());
+    assert!(renderer.has_icon("app-recovery"));
+
+    // 7. Adapter / display / DPI changes: StaleDisplayAdapter forces rebuild on handle_display_change
+    // and resize, and multi-DPI transitions keep rendering cleanly.
+    let recoveries_before_disp = renderer.recovery_count();
+    assert!(
+        !renderer
+            .handle_display_change()
+            .expect("healthy display check must succeed")
+    );
+    renderer.inject_fault(RendererFault::StaleDisplayAdapter);
+    assert!(
+        renderer
+            .handle_display_change()
+            .expect("stale adapter display change must recover"),
+        "handle_display_change must report recovery on stale adapter"
+    );
+    assert_eq!(renderer.recovery_count(), recoveries_before_disp + 1);
+    assert!(renderer.is_device_ready());
+    assert!(renderer.has_icon("app-recovery"));
+
+    for (w, h, scale) in [(960, 120, 1.5), (1280, 160, 2.0), (640, 80, 1.0)] {
+        renderer
+            .resize(w, h, scale)
+            .unwrap_or_else(|e| panic!("DPI/resolution change {w}x{h}@{scale} failed: {e:?}"));
+        renderer
+            .render(&layout.commands, w as f32 / scale, h as f32 / scale)
+            .expect("render after DPI/resolution change");
+    }
 }

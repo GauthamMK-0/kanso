@@ -45,9 +45,10 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_SCALING_STRETCH,
-    DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT,
-    IDXGIDevice, IDXGIFactory2, IDXGISurface, IDXGISwapChain1,
+    DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
+    DXGI_ERROR_DRIVER_INTERNAL_ERROR, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
+    DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice,
+    IDXGIFactory2, IDXGISurface, IDXGISwapChain1,
 };
 use windows::core::{HRESULT, Interface, PCWSTR, Result as WinResult};
 use windows_numerics::{Matrix3x2, Vector2};
@@ -76,11 +77,32 @@ fn to_d2d_rect(r: Rect) -> D2D_RECT_F {
     }
 }
 
+/// Returns `true` for Direct2D / DXGI error codes that indicate GPU device loss,
+/// driver reset/hang, or render-target recreation requiring full pipeline rebuild.
 #[inline]
-fn is_device_lost(hr: HRESULT) -> bool {
+#[must_use]
+pub fn is_device_lost(hr: HRESULT) -> bool {
     hr == D2DERR_RECREATE_TARGET
         || hr == DXGI_ERROR_DEVICE_REMOVED
         || hr == DXGI_ERROR_DEVICE_RESET
+        || hr == DXGI_ERROR_DEVICE_HUNG
+        || hr == DXGI_ERROR_DRIVER_INTERNAL_ERROR
+}
+
+/// One-shot fault injection points used to verify device-loss, resize-failure,
+/// and adapter/display-change recovery deterministically without crashing the host GPU.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RendererFault {
+    /// Fail the next Direct2D `EndDraw` with the given `HRESULT` (e.g. `D2DERR_RECREATE_TARGET`).
+    EndDraw(HRESULT),
+    /// Fail the next DXGI `SwapChain::Present` with the given `HRESULT` (e.g. `DXGI_ERROR_DEVICE_REMOVED`).
+    Present(HRESULT),
+    /// Fail the next DXGI `SwapChain::ResizeBuffers` with the given `HRESULT`.
+    ResizeBuffers(HRESULT),
+    /// Fail the next `GpuResources::create` attempt during recovery (simulating transient driver restart).
+    DeviceCreateOnce(HRESULT),
+    /// Simulate a non-current `IDXGIFactory2` (`IsCurrent() == false`) after an adapter/display change.
+    StaleDisplayAdapter,
 }
 
 #[derive(Hash, PartialEq, Eq, Clone, Copy)]
@@ -90,20 +112,44 @@ struct TextFormatKey {
     align: u8,
 }
 
+/// GPU/DirectComposition COM pipeline.
+///
+/// Fields are declared in child-before-parent order so Rust drops dependent surfaces,
+/// targets, and visuals before their owning D2D/DComp/DXGI/D3D11 devices.
 struct GpuResources {
-    d3d_device: ID3D11Device,
-    d3d_ctx: ID3D11DeviceContext,
-    _d2d_factory: ID2D1Factory1,
-    _d2d_device: ID2D1Device,
-    dc: ID2D1DeviceContext,
-    solid_brush: ID2D1SolidColorBrush,
-    dcomp: IDCompositionDevice,
-    _dcomp_target: IDCompositionTarget,
-    _dcomp_visual: IDCompositionVisual,
-    swap_chain: IDXGISwapChain1,
-    rtv: Option<ID3D11RenderTargetView>,
-    target_bitmap: Option<ID2D1Bitmap1>,
     liquid_glass: Option<LiquidGlassPass>,
+    target_bitmap: Option<ID2D1Bitmap1>,
+    rtv: Option<ID3D11RenderTargetView>,
+    solid_brush: ID2D1SolidColorBrush,
+    dc: ID2D1DeviceContext,
+    _d2d_device: ID2D1Device,
+    _d2d_factory: ID2D1Factory1,
+    dcomp_visual: IDCompositionVisual,
+    dcomp_target: IDCompositionTarget,
+    dcomp: IDCompositionDevice,
+    swap_chain: IDXGISwapChain1,
+    dxgi_factory: IDXGIFactory2,
+    d3d_ctx: ID3D11DeviceContext,
+    d3d_device: ID3D11Device,
+}
+
+impl Drop for GpuResources {
+    fn drop(&mut self) {
+        // SAFETY: Explicitly unbind D2D/D3D11 render targets and detach DirectComposition
+        // visual/target from the HWND before releasing COM references so a subsequent
+        // `CreateTargetForHwnd` during device-loss recovery never collides with a stale tree.
+        unsafe {
+            self.dc.SetTarget(None);
+            self.target_bitmap = None;
+            self.rtv = None;
+            self.d3d_ctx.OMSetRenderTargets(None, None);
+            self.liquid_glass = None;
+            let _ = self.dcomp_visual.SetContent(None);
+            let _ = self.dcomp_target.SetRoot(None);
+            let _ = self.dcomp.Commit();
+            self.d3d_ctx.Flush();
+        }
+    }
 }
 
 impl GpuResources {
@@ -186,22 +232,31 @@ impl GpuResources {
             let liquid_glass = LiquidGlassPass::new(&d3d_device, &d3d_ctx).ok();
 
             let mut res = Self {
-                d3d_device,
-                d3d_ctx,
-                _d2d_factory: d2d_factory,
-                _d2d_device: d2d_device,
-                dc,
-                solid_brush,
-                dcomp,
-                _dcomp_target: dcomp_target,
-                _dcomp_visual: dcomp_visual,
-                swap_chain,
-                rtv: None,
-                target_bitmap: None,
                 liquid_glass,
+                target_bitmap: None,
+                rtv: None,
+                solid_brush,
+                dc,
+                _d2d_device: d2d_device,
+                _d2d_factory: d2d_factory,
+                dcomp_visual,
+                dcomp_target,
+                dcomp,
+                swap_chain,
+                dxgi_factory,
+                d3d_ctx,
+                d3d_device,
             };
             res.bind_swapchain_target(scale)?;
             Ok(res)
+        }
+    }
+
+    fn is_adapter_stale_or_removed(&self) -> bool {
+        // SAFETY: Querying DXGI factory currency and D3D11 device-removed status on live COM handles.
+        unsafe {
+            !self.dxgi_factory.IsCurrent().as_bool()
+                || self.d3d_device.GetDeviceRemovedReason().is_err()
         }
     }
 
@@ -242,10 +297,11 @@ impl GpuResources {
 /// Hardware-accelerated D3D11 Liquid Glass + Direct2D + DirectComposition overlay renderer.
 pub struct D2dOverlayRenderer {
     hwnd: HWND,
-    gpu: GpuResources,
+    /// Declared BEFORE `gpu` so `ID2D1Bitmap1` icon textures always drop before their owning D2D/D3D11 device.
+    icon_cache: HashMap<String, ID2D1Bitmap1>,
+    gpu: Option<GpuResources>,
     dwrite: IDWriteFactory,
     tabular_typography: Option<IDWriteTypography>,
-    icon_cache: HashMap<String, ID2D1Bitmap1>,
     /// Lightweight premultiplied-BGRA copy retained only so icons survive GPU device-lost recovery.
     icon_recovery_store: HashMap<String, (u32, Vec<u8>)>,
     last_backdrop: Option<(u32, u32, Vec<u8>)>,
@@ -253,6 +309,15 @@ pub struct D2dOverlayRenderer {
     width_px: u32,
     height_px: u32,
     scale: f32,
+    recovery_count: u64,
+    pending_fault: Option<RendererFault>,
+}
+
+impl Drop for D2dOverlayRenderer {
+    fn drop(&mut self) {
+        self.icon_cache.clear();
+        self.gpu = None;
+    }
 }
 
 impl D2dOverlayRenderer {
@@ -278,33 +343,107 @@ impl D2dOverlayRenderer {
 
         Ok(Self {
             hwnd,
-            gpu,
+            icon_cache: HashMap::new(),
+            gpu: Some(gpu),
             dwrite,
             tabular_typography,
-            icon_cache: HashMap::new(),
             icon_recovery_store: HashMap::new(),
             last_backdrop: None,
             text_formats: HashMap::new(),
             width_px,
             height_px,
             scale,
+            recovery_count: 0,
+            pending_fault: None,
         })
+    }
+
+    /// Arms a one-shot fault-injection trigger for device-loss / resize / display-change verification.
+    pub fn inject_fault(&mut self, fault: RendererFault) {
+        self.pending_fault = Some(fault);
+    }
+
+    /// Returns how many times the GPU/DirectComposition pipeline has been recreated after recovery.
+    #[must_use]
+    pub fn recovery_count(&self) -> u64 {
+        self.recovery_count
+    }
+
+    /// Returns `true` when the GPU device and bound swapchain render targets are healthy and ready.
+    #[must_use]
+    pub fn is_device_ready(&self) -> bool {
+        self.gpu
+            .as_ref()
+            .is_some_and(|g| g.rtv.is_some() && g.target_bitmap.is_some())
+    }
+
+    /// Returns the renderer's committed physical pixel dimensions `(width_px, height_px)`.
+    #[must_use]
+    pub fn dimensions_px(&self) -> (u32, u32) {
+        (self.width_px, self.height_px)
+    }
+
+    /// Returns the renderer's committed DPI scale factor.
+    #[must_use]
+    pub fn scale(&self) -> f32 {
+        self.scale
     }
 
     /// Returns `true` when the D3D11 HLSL Liquid Glass pass compiled and initialized successfully.
     #[must_use]
     pub fn has_liquid_glass(&self) -> bool {
-        self.gpu.liquid_glass.is_some()
+        self.gpu
+            .as_ref()
+            .is_some_and(|g| g.liquid_glass.is_some())
     }
 
-    /// Rebuilds D3D11/Direct2D/DirectComposition resources after `D2DERR_RECREATE_TARGET` or GPU reset.
-    fn recover_device(&mut self) -> WinResult<()> {
+    /// Checks whether the DXGI adapter/factory became stale or the D3D11 device was removed
+    /// (e.g. after monitor hotplug, GPU switch, or RDP transition) and rebuilds the pipeline if needed.
+    ///
+    /// Returns `Ok(true)` when a full recovery occurred, `Ok(false)` when the current device is still valid.
+    pub fn handle_display_change(&mut self) -> WinResult<bool> {
+        let fault_stale = matches!(self.pending_fault, Some(RendererFault::StaleDisplayAdapter));
+        if fault_stale {
+            self.pending_fault = None;
+        }
+        let needs_recovery = fault_stale
+            || self
+                .gpu
+                .as_ref()
+                .is_none_or(GpuResources::is_adapter_stale_or_removed);
+        if needs_recovery {
+            self.recover_device()?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Rebuilds D3D11/Direct2D/DirectComposition resources after `D2DERR_RECREATE_TARGET`,
+    /// DXGI device removal/reset/hang, or display-adapter invalidation.
+    ///
+    /// Releases all prior COM objects (including `IDCompositionTarget` on `self.hwnd` and cached
+    /// `ID2D1Bitmap1` textures) BEFORE creating the new device so `CreateTargetForHwnd` never
+    /// collides with a stale DirectComposition tree. If recreation fails, `self.gpu` remains
+    /// `None` (no half-initialized resources or leaked targets) and subsequent `render` / `resize`
+    /// calls retry recovery automatically.
+    pub fn recover_device(&mut self) -> WinResult<()> {
         self.icon_cache.clear();
-        self.gpu = GpuResources::create(self.hwnd, self.width_px, self.height_px, self.scale)?;
+        self.gpu = None;
+
+        if let Some(RendererFault::DeviceCreateOnce(hr)) = self.pending_fault {
+            self.pending_fault = None;
+            return Err(windows::core::Error::from(hr));
+        }
+
+        let new_gpu = GpuResources::create(self.hwnd, self.width_px, self.height_px, self.scale)?;
+        self.gpu = Some(new_gpu);
+        self.recovery_count = self.recovery_count.saturating_add(1);
+
         if let Some((w, h, ref bgra)) = self.last_backdrop
-            && let Some(ref mut lg) = self.gpu.liquid_glass
+            && let Some(ref mut gpu) = self.gpu
+            && let Some(ref mut lg) = gpu.liquid_glass
         {
-            lg.upload_backdrop(&self.gpu.d3d_device, &self.gpu.d3d_ctx, w, h, bgra);
+            lg.upload_backdrop(&gpu.d3d_device, &gpu.d3d_ctx, w, h, bgra);
         }
         let stored: Vec<(String, u32, Vec<u8>)> = self
             .icon_recovery_store
@@ -320,13 +459,44 @@ impl D2dOverlayRenderer {
     /// Resizes the composition swapchain if the physical pixel bounds or DPI scale changed.
     ///
     /// Transactional: only updates cached `width_px`/`height_px`/`scale` after `ResizeBuffers`,
-    /// `bind_swapchain_target`, and `dcomp.Commit` all succeed, and attempts to rebind the
-    /// previous swapchain target on non-device-lost failure so the renderer is never left headless.
+    /// `bind_swapchain_target`, and `dcomp.Commit` all succeed, triggers full device recovery on
+    /// device-loss or stale adapter, and attempts to rebind the previous swapchain target on
+    /// non-device-lost failure so the renderer is never left headless.
     pub fn resize(&mut self, width_px: u32, height_px: u32, scale: f32) -> WinResult<()> {
         let width_px = width_px.max(1);
         let height_px = height_px.max(1);
         let scale = scale.max(1.0);
-        if self.gpu.rtv.is_some()
+
+        let prev_w = self.width_px;
+        let prev_h = self.height_px;
+        let prev_scale = self.scale;
+
+        let fault_stale = matches!(self.pending_fault, Some(RendererFault::StaleDisplayAdapter));
+        if fault_stale {
+            self.pending_fault = None;
+        }
+        let need_full_recreate = fault_stale
+            || self
+                .gpu
+                .as_ref()
+                .is_none_or(GpuResources::is_adapter_stale_or_removed);
+        if need_full_recreate {
+            self.width_px = width_px;
+            self.height_px = height_px;
+            self.scale = scale;
+            let recover_res = self.recover_device();
+            if recover_res.is_err() {
+                self.width_px = prev_w;
+                self.height_px = prev_h;
+                self.scale = prev_scale;
+            }
+            return recover_res;
+        }
+
+        let has_injected_resize_fault =
+            matches!(self.pending_fault, Some(RendererFault::ResizeBuffers(_)));
+        if !has_injected_resize_fault
+            && self.is_device_ready()
             && self.width_px == width_px
             && self.height_px == height_px
             && (self.scale - scale).abs() < 0.001
@@ -334,23 +504,34 @@ impl D2dOverlayRenderer {
             return Ok(());
         }
 
-        let prev_w = self.width_px;
-        let prev_h = self.height_px;
-        let prev_scale = self.scale;
+        let injected_resize_err = match self.pending_fault {
+            Some(RendererFault::ResizeBuffers(hr)) => {
+                self.pending_fault = None;
+                Some(windows::core::Error::from(hr))
+            }
+            _ => None,
+        };
 
-        // SAFETY: Detaching D2D/D3D11 targets before resizing DXGI swapchain buffers.
-        let res = unsafe {
-            self.gpu.dc.SetTarget(None);
-            self.gpu.target_bitmap = None;
-            self.gpu.rtv = None;
-            self.gpu.d3d_ctx.OMSetRenderTargets(None, None);
-            self.gpu.swap_chain.ResizeBuffers(
-                2,
-                width_px,
-                height_px,
-                DXGI_FORMAT_B8G8R8A8_UNORM,
-                Default::default(),
-            )
+        let res = {
+            let gpu = self.gpu.as_mut().expect("gpu verified Some above");
+            // SAFETY: Detaching D2D/D3D11 targets before resizing DXGI swapchain buffers.
+            unsafe {
+                gpu.dc.SetTarget(None);
+                gpu.target_bitmap = None;
+                gpu.rtv = None;
+                gpu.d3d_ctx.OMSetRenderTargets(None, None);
+                if let Some(err) = injected_resize_err {
+                    Err(err)
+                } else {
+                    gpu.swap_chain.ResizeBuffers(
+                        2,
+                        width_px,
+                        height_px,
+                        DXGI_FORMAT_B8G8R8A8_UNORM,
+                        Default::default(),
+                    )
+                }
+            }
         };
         if let Err(err) = res {
             if is_device_lost(err.code()) {
@@ -366,17 +547,67 @@ impl D2dOverlayRenderer {
                 return recover_res;
             }
             // Attempt to restore previous swapchain binding so subsequent frames can still render.
-            let _ = self.gpu.bind_swapchain_target(prev_scale);
+            // Some DXGI implementations discard existing backbuffers on a failed `ResizeBuffers`;
+            // if a direct rebind fails, resize back to `(prev_w, prev_h)` and rebind, falling back
+            // to a full pipeline rebuild at `(prev_w, prev_h, prev_scale)` if needed.
+            let restored = if let Some(ref mut gpu) = self.gpu {
+                if gpu.bind_swapchain_target(prev_scale).is_ok() {
+                    true
+                } else {
+                    // SAFETY: Restoring previous valid swapchain dimensions after a failed resize.
+                    let rollback_res = unsafe {
+                        gpu.swap_chain.ResizeBuffers(
+                            2,
+                            prev_w,
+                            prev_h,
+                            DXGI_FORMAT_B8G8R8A8_UNORM,
+                            Default::default(),
+                        )
+                    };
+                    rollback_res
+                        .and_then(|()| gpu.bind_swapchain_target(prev_scale))
+                        .and_then(|()| {
+                            // SAFETY: Re-committing DirectComposition after rollback resize.
+                            unsafe { gpu.dcomp.Commit() }
+                        })
+                        .is_ok()
+                }
+            } else {
+                false
+            };
+            if !restored {
+                let _ = self.recover_device();
+            }
             return Err(err);
         }
 
-        if let Err(err) = self.gpu.bind_swapchain_target(scale) {
+        let bind_and_commit = {
+            let gpu = self.gpu.as_mut().expect("gpu verified Some above");
+            gpu.bind_swapchain_target(scale).and_then(|()| {
+                // SAFETY: Committing DirectComposition visual tree after resize.
+                unsafe { gpu.dcomp.Commit() }
+            })
+        };
+        if let Err(err) = bind_and_commit {
+            if is_device_lost(err.code()) {
+                self.width_px = width_px;
+                self.height_px = height_px;
+                self.scale = scale;
+                let recover_res = self.recover_device();
+                if recover_res.is_err() {
+                    self.width_px = prev_w;
+                    self.height_px = prev_h;
+                    self.scale = prev_scale;
+                }
+                return recover_res;
+            }
+            // ResizeBuffers succeeded, so update dimensions to match the live backbuffer and
+            // keep `self.gpu` intact (next render will retry binding if `rtv` is None).
+            self.width_px = width_px;
+            self.height_px = height_px;
             return Err(err);
         }
-        // SAFETY: Committing DirectComposition visual tree after resize.
-        unsafe {
-            self.gpu.dcomp.Commit()?;
-        }
+
         self.width_px = width_px;
         self.height_px = height_px;
         self.scale = scale;
@@ -395,8 +626,10 @@ impl D2dOverlayRenderer {
             return;
         }
         self.last_backdrop = Some((width, height, bgra[..needed].to_vec()));
-        if let Some(ref mut lg) = self.gpu.liquid_glass {
-            lg.upload_backdrop(&self.gpu.d3d_device, &self.gpu.d3d_ctx, width, height, bgra);
+        if let Some(ref mut gpu) = self.gpu
+            && let Some(ref mut lg) = gpu.liquid_glass
+        {
+            lg.upload_backdrop(&gpu.d3d_device, &gpu.d3d_ctx, width, height, bgra);
         }
     }
 
@@ -439,6 +672,9 @@ impl D2dOverlayRenderer {
         if size == 0 || premul_bgra.len() < expected {
             return;
         }
+        let Some(ref gpu) = self.gpu else {
+            return;
+        };
         // SAFETY: Creating a premultiplied-BGRA GPU bitmap for crisp icon rendering;
         // `premul_bgra` is bounds-checked for at least `size * size * 4` bytes.
         unsafe {
@@ -452,7 +688,7 @@ impl D2dOverlayRenderer {
                 bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
                 ..Default::default()
             };
-            if let Ok(bmp) = self.gpu.dc.CreateBitmap(
+            if let Ok(bmp) = gpu.dc.CreateBitmap(
                 D2D_SIZE_U {
                     width: size,
                     height: size,
@@ -567,6 +803,9 @@ impl D2dOverlayRenderer {
         y_offset_pt: f32,
         global_opacity: f32,
     ) -> WinResult<()> {
+        if self.gpu.is_none() {
+            self.recover_device()?;
+        }
         match self.render_once(commands, canvas_w_pt, canvas_h_pt, y_offset_pt, global_opacity) {
             Ok(()) => Ok(()),
             Err(err) if is_device_lost(err.code()) => {
@@ -599,14 +838,17 @@ impl D2dOverlayRenderer {
         if pills.is_empty() {
             return true;
         }
-        let Some(ref rtv) = self.gpu.rtv else {
+        let Some(ref gpu) = self.gpu else {
             return false;
         };
-        let Some(ref lg) = self.gpu.liquid_glass else {
+        let Some(ref rtv) = gpu.rtv else {
+            return false;
+        };
+        let Some(ref lg) = gpu.liquid_glass else {
             return false;
         };
         lg.draw_pills(
-            &self.gpu.d3d_ctx,
+            &gpu.d3d_ctx,
             rtv,
             self.width_px,
             self.height_px,
@@ -628,10 +870,22 @@ impl D2dOverlayRenderer {
         if commands.is_empty() {
             return Ok(());
         }
+        let dc = self
+            .gpu
+            .as_ref()
+            .ok_or_else(|| windows::core::Error::from(D2DERR_RECREATE_TARGET))?
+            .dc
+            .clone();
+        let solid_brush = self
+            .gpu
+            .as_ref()
+            .expect("gpu verified Some above")
+            .solid_brush
+            .clone();
         // SAFETY: Direct2D foreground/background batch onto the active composition swapchain backbuffer.
         unsafe {
-            self.gpu.dc.BeginDraw();
-            self.gpu.dc.SetTransform(&Matrix3x2 {
+            dc.BeginDraw();
+            dc.SetTransform(&Matrix3x2 {
                 M11: 1.0,
                 M12: 0.0,
                 M21: 0.0,
@@ -653,17 +907,15 @@ impl D2dOverlayRenderer {
                                 radiusX: *radius,
                                 radiusY: *radius,
                             };
-                            self.gpu.solid_brush.SetColor(&to_d2d_color(
+                            solid_brush.SetColor(&to_d2d_color(
                                 appearance.tint.with_alpha(0.75),
                                 opacity,
                             ));
-                            self.gpu.dc.FillRoundedRectangle(&rr, &self.gpu.solid_brush);
-                            self.gpu
-                                .solid_brush
-                                .SetColor(&to_d2d_color(appearance.border, opacity));
-                            self.gpu.dc.DrawRoundedRectangle(
+                            dc.FillRoundedRectangle(&rr, &solid_brush);
+                            solid_brush.SetColor(&to_d2d_color(appearance.border, opacity));
+                            dc.DrawRoundedRectangle(
                                 &rr,
-                                &self.gpu.solid_brush,
+                                &solid_brush,
                                 appearance.border_width,
                                 None,
                             );
@@ -679,10 +931,8 @@ impl D2dOverlayRenderer {
                             radiusX: *radius,
                             radiusY: *radius,
                         };
-                        self.gpu
-                            .solid_brush
-                            .SetColor(&to_d2d_color(*color, opacity));
-                        self.gpu.dc.FillRoundedRectangle(&rr, &self.gpu.solid_brush);
+                        solid_brush.SetColor(&to_d2d_color(*color, opacity));
+                        dc.FillRoundedRectangle(&rr, &solid_brush);
                     }
                     DrawCmd::StrokeRoundedRect {
                         rect,
@@ -695,12 +945,8 @@ impl D2dOverlayRenderer {
                             radiusX: *radius,
                             radiusY: *radius,
                         };
-                        self.gpu
-                            .solid_brush
-                            .SetColor(&to_d2d_color(*color, opacity));
-                        self.gpu
-                            .dc
-                            .DrawRoundedRectangle(&rr, &self.gpu.solid_brush, *width, None);
+                        solid_brush.SetColor(&to_d2d_color(*color, opacity));
+                        dc.DrawRoundedRectangle(&rr, &solid_brush, *width, None);
                     }
                     DrawCmd::Icon {
                         rect,
@@ -710,7 +956,7 @@ impl D2dOverlayRenderer {
                     } => {
                         if let Some(bmp) = self.icon_cache.get(icon_key) {
                             let dst = to_d2d_rect(*rect);
-                            self.gpu.dc.DrawBitmap(
+                            dc.DrawBitmap(
                                 bmp,
                                 Some(&dst),
                                 opacity,
@@ -724,8 +970,8 @@ impl D2dOverlayRenderer {
                                 radiusX: (*radius).max(7.0),
                                 radiusY: (*radius).max(7.0),
                             };
-                            self.gpu.solid_brush.SetColor(&to_d2d_color(*bg, opacity));
-                            self.gpu.dc.FillRoundedRectangle(&rr, &self.gpu.solid_brush);
+                            solid_brush.SetColor(&to_d2d_color(*bg, opacity));
+                            dc.FillRoundedRectangle(&rr, &solid_brush);
 
                             let style = TextStyle::new(
                                 (rect.h * 0.48).clamp(10.0, 14.0),
@@ -733,17 +979,21 @@ impl D2dOverlayRenderer {
                                 RgbaColor::rgb(255, 255, 255),
                             )
                             .centered();
-                            self.draw_text(*rect, letter, style, opacity);
+                            self.draw_text(&dc, &solid_brush, *rect, letter, style, opacity);
                         }
                     }
                     DrawCmd::Text { rect, text, style } => {
-                        self.draw_text(*rect, text, *style, opacity);
+                        self.draw_text(&dc, &solid_brush, *rect, text, *style, opacity);
                     }
                 }
             }
 
-            self.gpu.dc.SetTransform(&Matrix3x2::identity());
-            self.gpu.dc.EndDraw(None, None)?;
+            dc.SetTransform(&Matrix3x2::identity());
+            dc.EndDraw(None, None)?;
+            if let Some(RendererFault::EndDraw(hr)) = self.pending_fault {
+                self.pending_fault = None;
+                return Err(windows::core::Error::from(hr));
+            }
             Ok(())
         }
     }
@@ -757,12 +1007,22 @@ impl D2dOverlayRenderer {
         global_opacity: f32,
     ) -> WinResult<()> {
         let opacity = global_opacity.clamp(0.0, 1.0);
+        let scale = self.scale;
 
-        // SAFETY: Clear backbuffer -> optional pre-glass D2D backgrounds -> HLSL glass -> D2D foreground -> Present.
-        unsafe {
-            let clear = [0.0f32, 0.0, 0.0, 0.0];
-            if let Some(ref rtv) = self.gpu.rtv {
-                self.gpu.d3d_ctx.ClearRenderTargetView(rtv, &clear);
+        {
+            let gpu = self
+                .gpu
+                .as_mut()
+                .ok_or_else(|| windows::core::Error::from(D2DERR_RECREATE_TARGET))?;
+            if gpu.rtv.is_none() || gpu.target_bitmap.is_none() {
+                gpu.bind_swapchain_target(scale)?;
+            }
+            // SAFETY: Clear backbuffer before executing interleaved HLSL glass and D2D passes.
+            unsafe {
+                let clear = [0.0f32, 0.0, 0.0, 0.0];
+                if let Some(ref rtv) = gpu.rtv {
+                    gpu.d3d_ctx.ClearRenderTargetView(rtv, &clear);
+                }
             }
         }
 
@@ -795,30 +1055,45 @@ impl D2dOverlayRenderer {
             }
         }
 
+        if let Some(RendererFault::Present(hr)) = self.pending_fault {
+            self.pending_fault = None;
+            return Err(windows::core::Error::from(hr));
+        }
+
+        let gpu = self
+            .gpu
+            .as_ref()
+            .ok_or_else(|| windows::core::Error::from(D2DERR_RECREATE_TARGET))?;
         // SAFETY: Presenting the composition swapchain frame.
         unsafe {
-            self.gpu.swap_chain.Present(1, Default::default()).ok()?;
+            gpu.swap_chain.Present(1, Default::default()).ok()?;
             Ok(())
         }
     }
 
-    fn draw_text(&mut self, rect: Rect, text: &str, style: TextStyle, opacity: f32) {
+    fn draw_text(
+        &mut self,
+        dc: &ID2D1DeviceContext,
+        solid_brush: &ID2D1SolidColorBrush,
+        rect: Rect,
+        text: &str,
+        style: TextStyle,
+        opacity: f32,
+    ) {
         let Some(layout) = self.build_text_layout(text, style, rect.w.max(1.0), rect.h.max(1.0))
         else {
             return;
         };
         // SAFETY: Drawing text layout inside an active `BeginDraw()` frame using our reused solid brush.
         unsafe {
-            self.gpu
-                .solid_brush
-                .SetColor(&to_d2d_color(style.color, opacity));
-            self.gpu.dc.DrawTextLayout(
+            solid_brush.SetColor(&to_d2d_color(style.color, opacity));
+            dc.DrawTextLayout(
                 Vector2 {
                     X: rect.x,
                     Y: rect.y,
                 },
                 &layout,
-                &self.gpu.solid_brush,
+                solid_brush,
                 D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
             );
         }

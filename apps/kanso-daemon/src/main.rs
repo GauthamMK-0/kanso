@@ -1672,6 +1672,7 @@ fn main() {
                     );
                 }
                 OverlayEvent::DisplayChanged => {
+                    let _ = renderer.handle_display_change();
                     reposition_overlay_and_recapture(
                         &cfg,
                         &window,
@@ -1687,9 +1688,11 @@ fn main() {
                     let m = shell::primary_monitor_geometry();
                     monitor_info = format!("{} × {} @ {:.0}%", m.width_px, m.height_px, m.scale * 100.0);
                     if let Some(ref mut n) = notch {
+                        let _ = n.renderer.handle_display_change();
                         n.reposition(&notch_cfg, &cfg, m);
                     }
                     if let Some(ref mut st) = studio {
+                        let _ = st.renderer.handle_display_change();
                         st.dirty = true;
                     }
                     shell_sync.request(&cfg, true);
