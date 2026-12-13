@@ -748,8 +748,10 @@ mod win_imp {
         let iocp_raw = iocp as usize;
         let dir_handle_slot = Arc::new(Mutex::new(Some(dir_raw)));
         let dir_handle_bg = Arc::clone(&dir_handle_slot);
+        let (armed_tx, armed_rx) = std::sync::mpsc::sync_channel::<()>(1);
 
         let thread = thread::spawn(move || {
+            let mut armed_tx = Some(armed_tx);
             let dir_h = dir_raw as windows_sys::Win32::Foundation::HANDLE;
             let iocp_h = iocp_raw as windows_sys::Win32::Foundation::HANDLE;
             let mut buf = vec![0u8; buffer_bytes];
@@ -788,6 +790,9 @@ mod win_imp {
                     }
                 };
                 if issued == 0 {
+                    if let Some(tx_ready) = armed_tx.take() {
+                        let _ = tx_ready.send(());
+                    }
                     // SAFETY: Thread-local Win32 error code.
                     let err = unsafe { GetLastError() };
                     if !stop_bg.load(Ordering::Acquire) {
@@ -804,6 +809,9 @@ mod win_imp {
                     break 'outer;
                 }
                 irp_pending = true;
+                if let Some(tx_ready) = armed_tx.take() {
+                    let _ = tx_ready.send(());
+                }
 
                 loop {
                     if stop_bg.load(Ordering::Acquire) {
@@ -895,6 +903,10 @@ mod win_imp {
                 let _ = CloseHandle(dir_h);
             }
         });
+
+        // Wait until the worker thread has armed its initial ReadDirectoryChangesW IRP
+        // so callers never lose filesystem events created immediately after `start()` returns.
+        let _ = armed_rx.recv_timeout(std::time::Duration::from_secs(2));
 
         Ok(DirectoryWatcher {
             stop_flag,
