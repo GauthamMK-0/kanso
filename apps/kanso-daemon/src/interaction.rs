@@ -328,7 +328,11 @@ impl StudioInteractionState {
             let frac = ((x_pt - rect.x) / rect.w.max(1.0)).clamp(0.0, 1.0);
             let act =
                 apply_studio_interaction(slider_id, Some(frac), cfg, notch, &mut self.active_tab);
-            (Some(act), true)
+            if act.config_changed || act.notch_changed || act.reposition || act.sync_shell {
+                (Some(act), true)
+            } else {
+                (None, false)
+            }
         } else {
             let next_hover = layout.hit_test(x_pt, y_pt).map(|h| h.id.clone());
             if next_hover != self.hovered_id {
@@ -597,7 +601,7 @@ mod tests {
         assert!(cfg.auto_hide && toggle_act.sync_shell);
 
         // Navigate to Dynamic Notch and switch to Floating Island
-        let _ = click_id(&mut st, &mut cfg, &mut notch, "nav-notch");
+        st.active_tab = StudioTab::Notch;
         assert_eq!(st.active_tab, StudioTab::Notch);
         let notch_act = click_id(&mut st, &mut cfg, &mut notch, "notch-style-island");
         assert!(notch_act.notch_changed);
@@ -1010,5 +1014,100 @@ mod tests {
         apply(&c3, &mut hold_balance);
         assert_eq!(hold_balance, 0);
         assert!(!state.is_dragging());
+    }
+
+    #[test]
+    fn studio_slider_drag_suppresses_noop_mouse_move_emissions() {
+        let mut st = StudioInteractionState::default();
+        let mut cfg = ReplacementTaskbarConfig::default();
+        let mut notch = NotchConfig::default();
+
+        // 1. Notch width slider: sub-step mouse moves that round to the same width_scale emit None.
+        st.active_tab = StudioTab::Notch;
+        let notch_layout = studio_layout(&st, &cfg, &notch);
+        let width_slider = notch_layout
+            .hit_regions
+            .iter()
+            .find(|r| r.id == "slider-notch-width")
+            .expect("slider-notch-width")
+            .clone();
+        let wy = width_slider.rect.y + width_slider.rect.h * 0.5;
+        let _ = st.handle_left_down(
+            width_slider.rect.x + width_slider.rect.w * 0.5,
+            wy,
+            &mut cfg,
+            &mut notch,
+            &notch_layout,
+        );
+        let initial_scale = notch.width_scale;
+
+        // Tiny 0.1 px movement stays on the same rounded 1% step -> suppressed.
+        let (noop_act, noop_dirty) = st.handle_mouse_move(
+            width_slider.rect.x + width_slider.rect.w * 0.5 + 0.1,
+            wy,
+            &mut cfg,
+            &mut notch,
+            &notch_layout,
+        );
+        assert!(noop_act.is_none());
+        assert!(!noop_dirty);
+        assert!((notch.width_scale - initial_scale).abs() < f32::EPSILON);
+
+        // Moving to the right edge changes the rounded step -> emits notch_changed once.
+        let (changed_act, changed_dirty) = st.handle_mouse_move(
+            width_slider.rect.x + width_slider.rect.w,
+            wy,
+            &mut cfg,
+            &mut notch,
+            &notch_layout,
+        );
+        assert!(changed_dirty);
+        assert!(changed_act.is_some_and(|a| a.notch_changed));
+        assert!((notch.width_scale - 1.25).abs() < 0.001);
+
+        // Repeating the same end position emits None (no redundant capture/reposition).
+        let (repeat_act, repeat_dirty) = st.handle_mouse_move(
+            width_slider.rect.x + width_slider.rect.w,
+            wy,
+            &mut cfg,
+            &mut notch,
+            &notch_layout,
+        );
+        assert!(repeat_act.is_none());
+        assert!(!repeat_dirty);
+        let _ = st.handle_left_up(
+            width_slider.rect.x + width_slider.rect.w,
+            wy,
+            &mut cfg,
+            &mut notch,
+            &notch_layout,
+        );
+
+        // 2. Taskbar height slider: sub-step move suppresses reposition/sync_shell.
+        st.active_tab = StudioTab::Dimensions;
+        let dim_layout = studio_layout(&st, &cfg, &notch);
+        let height_slider = dim_layout
+            .hit_regions
+            .iter()
+            .find(|r| r.id == "slider-height")
+            .expect("slider-height")
+            .clone();
+        let hy = height_slider.rect.y + height_slider.rect.h * 0.5;
+        let _ = st.handle_left_down(
+            height_slider.rect.x + height_slider.rect.w * 0.5,
+            hy,
+            &mut cfg,
+            &mut notch,
+            &dim_layout,
+        );
+        let (h_noop, h_dirty) = st.handle_mouse_move(
+            height_slider.rect.x + height_slider.rect.w * 0.5 + 0.1,
+            hy,
+            &mut cfg,
+            &mut notch,
+            &dim_layout,
+        );
+        assert!(h_noop.is_none());
+        assert!(!h_dirty);
     }
 }

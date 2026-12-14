@@ -203,28 +203,43 @@ pub fn apply_studio_interaction(
             act.status_message = Some("Anchored taskbar to Top edge".to_owned());
         }
         "slider-height" => {
-            cfg.bar_height = (42.0 + t * 22.0).round();
-            act.config_changed = true;
-            act.reposition = true;
-            act.sync_shell = true;
+            let next = (42.0 + t * 22.0).round();
+            if (cfg.bar_height - next).abs() > f32::EPSILON {
+                cfg.bar_height = next;
+                act.config_changed = true;
+                act.reposition = true;
+                act.sync_shell = true;
+            }
         }
         "slider-radius" => {
-            cfg.corner_radius = (6.0 + t * 20.0).round();
-            act.config_changed = true;
+            let next = (6.0 + t * 20.0).round();
+            if (cfg.corner_radius - next).abs() > f32::EPSILON {
+                cfg.corner_radius = next;
+                act.config_changed = true;
+            }
         }
         "slider-margin" => {
-            cfg.margin = (t * 16.0).round();
-            act.config_changed = true;
-            act.reposition = true;
-            act.sync_shell = true;
+            let next = (t * 16.0).round();
+            if (cfg.margin - next).abs() > f32::EPSILON {
+                cfg.margin = next;
+                act.config_changed = true;
+                act.reposition = true;
+                act.sync_shell = true;
+            }
         }
         "slider-frost" => {
-            cfg.glass_frost = (t * 100.0).round() / 100.0;
-            act.config_changed = true;
+            let next = (t * 100.0).round() / 100.0;
+            if (cfg.glass_frost - next).abs() > f32::EPSILON {
+                cfg.glass_frost = next;
+                act.config_changed = true;
+            }
         }
         "slider-refraction" => {
-            cfg.glass_refraction = (t * 100.0).round() / 100.0;
-            act.config_changed = true;
+            let next = (t * 100.0).round() / 100.0;
+            if (cfg.glass_refraction - next).abs() > f32::EPSILON {
+                cfg.glass_refraction = next;
+                act.config_changed = true;
+            }
         }
         "toggle-hide-native" => {
             cfg.hide_native_taskbar = !cfg.hide_native_taskbar;
@@ -311,8 +326,11 @@ pub fn apply_studio_interaction(
             act.status_message = Some("Notch surface set to Liquid Glass".to_owned());
         }
         "slider-notch-width" => {
-            notch.width_scale = (0.85 + t * 0.40).clamp(0.85, 1.25);
-            act.notch_changed = true;
+            let next = (((0.85 + t * 0.40) * 100.0).round() / 100.0).clamp(0.85, 1.25);
+            if (notch.width_scale - next).abs() > f32::EPSILON {
+                notch.width_scale = next;
+                act.notch_changed = true;
+            }
         }
         "toggle-notch-hover" => {
             notch.expand_on_hover = !notch.expand_on_hover;
