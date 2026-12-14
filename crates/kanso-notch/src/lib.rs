@@ -267,6 +267,13 @@ impl NotchController {
         self.pinned_expanded
     }
 
+    /// Returns `true` when the controller has an active hover-expand or leave-collapse
+    /// delay countdown that requires periodic stepping to complete.
+    #[must_use]
+    pub const fn has_pending_timer(&self) -> bool {
+        self.hover_since_ms.is_some() || self.leave_since_ms.is_some()
+    }
+
     /// Toggles expansion (click on notch surface or `Win + A` summon/dismiss).
     ///
     /// If the notch is currently expanded (whether pinned OR hover-expanded), dismisses it

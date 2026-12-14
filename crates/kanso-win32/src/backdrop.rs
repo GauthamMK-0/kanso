@@ -42,6 +42,19 @@ impl DesktopStripCapturer {
         }
     }
 
+    /// Returns the cumulative number of `CreateDIBSection` allocations performed by this capturer.
+    #[must_use]
+    pub fn dib_alloc_count(&self) -> u64 {
+        #[cfg(target_os = "windows")]
+        {
+            self.inner.dib_alloc_count()
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            0
+        }
+    }
+
     /// Captures `[x, y, src_w, src_h]` into `out` (`dst_w × dst_h` raw `BGRA8`), returning `true`
     /// only when capture succeeds, contains visible pixels, and differs from `out`'s previous contents.
     #[allow(clippy::too_many_arguments)]
@@ -114,9 +127,13 @@ mod win_imp {
         bits: *mut u8,
         dst_w: u32,
         dst_h: u32,
+        dib_allocs: u64,
     }
 
     impl PersistentCapturer {
+        pub const fn dib_alloc_count(&self) -> u64 {
+            self.dib_allocs
+        }
         fn release_dib(&mut self) {
             if !self.mem_dc.is_null() && !self.prev_obj.is_null() {
                 // SAFETY: Restoring original GDI object before deleting our DIB bitmap.
@@ -231,6 +248,7 @@ mod win_imp {
                     self.bits = bits.cast::<u8>();
                     self.dst_w = dst_w;
                     self.dst_h = dst_h;
+                    self.dib_allocs = self.dib_allocs.saturating_add(1);
                 }
                 true
             }
@@ -463,5 +481,31 @@ mod tests {
         assert!(!cap.capture_bgra_into(0, 0, 100, 50, i32::MAX as u32 + 1, 2, &mut buf));
         assert!(capture_desktop_strip_rgba(0, 0, 100, 50, u32::MAX, 1).is_none());
         assert!(capture_desktop_strip_rgba(0, 0, 100, 50, 0x4000_0000, 4).is_none());
+    }
+
+    #[test]
+    fn dedicated_capturers_do_not_reallocate_dib_in_steady_state() {
+        let mut bar_cap = DesktopStripCapturer::new();
+        let mut notch_cap = DesktopStripCapturer::new();
+        let mut bar_buf = Vec::new();
+        let mut notch_buf = Vec::new();
+
+        for _ in 0..8 {
+            let _ = bar_cap.capture_bgra_into(0, 0, 320, 64, 160, 32, &mut bar_buf);
+            let _ = notch_cap.capture_bgra_into(0, 0, 192, 96, 96, 48, &mut notch_buf);
+        }
+
+        // Dedicated capturers allocate their DIB section at most once each (0 reallocations
+        // in steady state), whereas a single shared capturer would thrash on every alternation.
+        assert!(
+            bar_cap.dib_alloc_count() <= 1,
+            "bar capturer reallocated DIB in steady state: {}",
+            bar_cap.dib_alloc_count()
+        );
+        assert!(
+            notch_cap.dib_alloc_count() <= 1,
+            "notch capturer reallocated DIB in steady state: {}",
+            notch_cap.dib_alloc_count()
+        );
     }
 }

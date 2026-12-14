@@ -140,6 +140,9 @@ struct NotchHost {
     canvas_h_pt: f32,
     last_bounds: (i32, i32, i32, i32, i32),
     last_layout: LayoutResult,
+    backdrop_capturer: DesktopStripCapturer,
+    backdrop_scratch: Vec<u8>,
+    has_glass_backdrop: bool,
     dirty: bool,
     repaint_dirty: bool,
 }
@@ -198,6 +201,9 @@ impl NotchHost {
             canvas_h_pt: ch,
             last_bounds: (x, y, w, h, scale_i),
             last_layout: LayoutResult::default(),
+            backdrop_capturer: DesktopStripCapturer::new(),
+            backdrop_scratch: Vec::new(),
+            has_glass_backdrop: false,
             dirty: true,
             repaint_dirty: false,
         };
@@ -223,6 +229,7 @@ impl NotchHost {
             || cfg.surface != NotchSurface::LiquidGlass
             || bar_cfg.position == BarPosition::Top
         {
+            self.has_glass_backdrop = false;
             return;
         }
         let need_hide = !bar_cfg.hide_in_screenshots;
@@ -233,10 +240,19 @@ impl NotchHost {
         let (x, y, w, h, _, _) = Self::compute_bounds_px(cfg, monitor);
         let dst_w = (w as u32 / 2).clamp(160, 512);
         let dst_h = (h as u32 / 2).clamp(64, 192);
-        let mut cap = DesktopStripCapturer::new();
-        let mut scratch = Vec::new();
-        if cap.capture_bgra_into(x, y, w, h, dst_w, dst_h, &mut scratch) {
-            self.renderer.upload_backdrop_bgra(dst_w, dst_h, &scratch);
+        self.backdrop_scratch.clear();
+        if self.backdrop_capturer.capture_bgra_into(
+            x,
+            y,
+            w,
+            h,
+            dst_w,
+            dst_h,
+            &mut self.backdrop_scratch,
+        ) {
+            self.renderer
+                .upload_backdrop_bgra(dst_w, dst_h, &self.backdrop_scratch);
+            self.has_glass_backdrop = true;
             self.repaint_dirty = true;
         }
         if need_hide && self.controller.mode() != NotchMode::Hidden {
@@ -244,17 +260,20 @@ impl NotchHost {
         }
     }
 
+    /// Repositions the notch overlay if its physical bounds or scale changed.
+    ///
+    /// Returns `true` when bounds actually changed (and `capture_backdrop_if_glass` already ran).
     fn reposition(
         &mut self,
         cfg: &NotchConfig,
         bar_cfg: &ReplacementTaskbarConfig,
         monitor: MonitorGeometry,
-    ) {
+    ) -> bool {
         let (x, y, w, h, cw, ch) = Self::compute_bounds_px(cfg, monitor);
         let scale_i = (monitor.scale * 100.0).round() as i32;
         let next = (x, y, w, h, scale_i);
         if next == self.last_bounds {
-            return;
+            return false;
         }
         let (_, _, pw, ph, pscale) = self.last_bounds;
         let size_or_scale_changed = (w, h, scale_i) != (pw, ph, pscale);
@@ -267,6 +286,7 @@ impl NotchHost {
         }
         self.capture_backdrop_if_glass(cfg, bar_cfg, monitor);
         self.dirty = true;
+        true
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -769,6 +789,27 @@ fn telemetry_visibly_changed(prev: &SystemMetricsSnapshot, next: &SystemMetricsS
         || prev.battery_charging != next.battery_charging
 }
 
+/// Returns `true` when the settled Notch requires a 33 ms idle timer wake (active hover/collapse
+/// countdown, unpinned hover-expanded pointer tracking, or live playing media equalizer).
+///
+/// Pinned expanded Notches with no active playing media return `false` so the daemon enters
+/// `INFINITE` kernel sleep (`0%` idle CPU).
+fn notch_needs_idle_timer(
+    notch_cfg: &NotchConfig,
+    controller: &NotchController,
+    media_info: &MediaTrackInfo,
+) -> bool {
+    let mode = controller.mode();
+    let equalizer_active = notch_cfg.enabled
+        && notch_cfg.show_media
+        && media_info.is_active()
+        && media_info.is_playing
+        && mode != NotchMode::Hidden
+        && mode != NotchMode::MinimalIndicator;
+    let unpinned_expanded = mode == NotchMode::Expanded && !controller.is_pinned_expanded();
+    controller.has_pending_timer() || unpinned_expanded || equalizer_active
+}
+
 #[cfg(test)]
 fn entry_signature(entries: &[TaskbarEntry]) -> Vec<(String, String, bool, bool, usize)> {
     entries
@@ -977,7 +1018,10 @@ fn spawn_backdrop_capturer(
     std::thread::Builder::new()
         .name("kanso-backdrop-capturer".to_owned())
         .spawn(move || {
-            let mut capturer = DesktopStripCapturer::new();
+            // Dedicated capturers prevent alternating taskbar/notch dimensions from thrashing
+            // `CreateDIBSection` twice per capture cycle.
+            let mut bar_capturer = DesktopStripCapturer::new();
+            let mut notch_capturer = DesktopStripCapturer::new();
             let mut last_bgra: Vec<u8> = Vec::new();
             let mut last_notch_bgra: Vec<u8> = Vec::new();
             let started = Instant::now();
@@ -1019,7 +1063,7 @@ fn spawn_backdrop_capturer(
 
                     if capture_bar
                         && capture_strip_into(
-                            &mut capturer,
+                            &mut bar_capturer,
                             &cfg,
                             monitor,
                             &shared_backdrop,
@@ -1040,7 +1084,7 @@ fn spawn_backdrop_capturer(
                         let (nx, ny, nw, nh, _, _) = NotchHost::compute_bounds_px(&notch_cfg, monitor);
                         let dst_w = (nw as u32 / 2).clamp(160, 512);
                         let dst_h = (nh as u32 / 2).clamp(64, 192);
-                        if capturer.capture_bgra_into(
+                        if notch_capturer.capture_bgra_into(
                             nx,
                             ny,
                             nw,
@@ -1704,14 +1748,7 @@ fn main() {
             .as_ref()
             .is_some_and(|n| n.dirty || n.repaint_dirty || n.window.has_events());
         let notch_needs_timer = notch.as_ref().is_some_and(|n| {
-            n.input.hovered_surface
-                || n.controller.mode() == NotchMode::Expanded
-                || (notch_cfg.enabled
-                    && notch_cfg.show_media
-                    && media_info.is_active()
-                    && media_info.is_playing
-                    && n.controller.mode() != NotchMode::Hidden
-                    && n.controller.mode() != NotchMode::MinimalIndicator)
+            notch_needs_idle_timer(&notch_cfg, &n.controller, &media_info)
         });
         // While animating, pump messages non-blockingly so DXGI VSync `Present(1)` paces both
         // Reveal and Hide identically without double-waiting on Windows' ~15.6 ms timer quantum.
@@ -2561,8 +2598,15 @@ fn apply_studio_side_effects(
             if !notch_active {
                 n.controller.collapse();
             }
-            n.reposition(notch_cfg, cfg, mon);
-            if notch_active && notch_cfg.surface == NotchSurface::LiquidGlass {
+            if !notch_active || notch_cfg.surface != NotchSurface::LiquidGlass {
+                n.has_glass_backdrop = false;
+            }
+            let repositioned = n.reposition(notch_cfg, cfg, mon);
+            if !repositioned
+                && !n.has_glass_backdrop
+                && notch_active
+                && notch_cfg.surface == NotchSurface::LiquidGlass
+            {
                 n.capture_backdrop_if_glass(notch_cfg, cfg, mon);
             }
             n.dirty = true;
@@ -2993,5 +3037,64 @@ mod tests {
         );
         assert_eq!(parse_cli_args(["--watchdog", "1234"]).watchdog, None);
         assert!(parse_cli_args(["--no-watchdog"]).no_watchdog);
+    }
+
+    #[test]
+    fn pinned_expanded_notch_without_playing_media_enters_infinite_idle_wait() {
+        let cfg = NotchConfig::default();
+        let idle_media = MediaTrackInfo::default();
+        let paused_media = MediaTrackInfo {
+            has_session: true,
+            title: "Paused Track".to_owned(),
+            artist: "Artist".to_owned(),
+            is_playing: false,
+            ..Default::default()
+        };
+        let playing_media = MediaTrackInfo {
+            has_session: true,
+            title: "Playing Track".to_owned(),
+            artist: "Artist".to_owned(),
+            is_playing: true,
+            ..Default::default()
+        };
+
+        let mut ctrl = NotchController::new();
+        // Resting MinimalIndicator with no media -> INFINITE wait (false).
+        ctrl.step(&cfg, false, false, false, false, 0);
+        assert!(!notch_needs_idle_timer(&cfg, &ctrl, &idle_media));
+
+        // Pinned expanded with no media or paused media -> INFINITE wait (false).
+        ctrl.toggle_pinned();
+        ctrl.step(&cfg, false, false, false, false, 10);
+        assert_eq!(ctrl.mode(), NotchMode::Expanded);
+        assert!(ctrl.is_pinned_expanded());
+        assert!(!notch_needs_idle_timer(&cfg, &ctrl, &idle_media));
+        assert!(!notch_needs_idle_timer(&cfg, &ctrl, &paused_media));
+
+        // Pinned expanded WITH actively playing media -> needs equalizer timer (true).
+        assert!(notch_needs_idle_timer(&cfg, &ctrl, &playing_media));
+
+        // Dismissing back to resting -> INFINITE wait again (false).
+        ctrl.toggle_pinned();
+        ctrl.step(&cfg, false, false, false, false, 20);
+        assert!(!notch_needs_idle_timer(&cfg, &ctrl, &idle_media));
+
+        // Unpinned hover-expand countdown -> needs timer (true).
+        ctrl.step(&cfg, true, false, false, false, 100);
+        assert!(ctrl.has_pending_timer());
+        assert!(notch_needs_idle_timer(&cfg, &ctrl, &idle_media));
+
+        // Unpinned hover-expanded -> needs timer to track pointer leave / collapse (true).
+        ctrl.step(&cfg, true, false, false, false, 250);
+        assert_eq!(ctrl.mode(), NotchMode::Expanded);
+        assert!(!ctrl.is_pinned_expanded());
+        assert!(notch_needs_idle_timer(&cfg, &ctrl, &idle_media));
+
+        // After pointer leaves and collapse delay finishes -> INFINITE wait (false).
+        ctrl.step(&cfg, false, false, false, false, 300);
+        assert!(notch_needs_idle_timer(&cfg, &ctrl, &idle_media));
+        ctrl.step(&cfg, false, false, false, false, 600);
+        assert_ne!(ctrl.mode(), NotchMode::Expanded);
+        assert!(!notch_needs_idle_timer(&cfg, &ctrl, &idle_media));
     }
 }

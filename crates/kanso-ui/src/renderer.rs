@@ -7,7 +7,7 @@
 //! - DirectWrite `IDWriteTextLayout` measurement + OpenType `'tnum'` tabular figures
 //! - Automatic `D2DERR_RECREATE_TARGET` / `DXGI_ERROR_DEVICE_REMOVED` recovery
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
 
 use kanso_core::RgbaColor;
@@ -304,12 +304,16 @@ struct TextCacheKey {
 }
 
 const MAX_TEXT_LAYOUT_CACHE: usize = 256;
+const MAX_ICON_CACHE: usize = 256;
+const MAX_TEXT_FORMAT_CACHE: usize = 64;
 
 /// Hardware-accelerated D3D11 Liquid Glass + Direct2D + DirectComposition overlay renderer.
 pub struct D2dOverlayRenderer {
     hwnd: HWND,
     /// Declared BEFORE `gpu` so `ID2D1Bitmap1` icon textures always drop before their owning D2D/D3D11 device.
     icon_cache: HashMap<String, ID2D1Bitmap1>,
+    /// FIFO insertion order for bounded eviction of `icon_cache` and `icon_recovery_store`.
+    icon_order: VecDeque<String>,
     gpu: Option<GpuResources>,
     dwrite: IDWriteFactory,
     tabular_typography: Option<IDWriteTypography>,
@@ -360,6 +364,7 @@ impl D2dOverlayRenderer {
         Ok(Self {
             hwnd,
             icon_cache: HashMap::new(),
+            icon_order: VecDeque::new(),
             gpu: Some(gpu),
             dwrite,
             tabular_typography,
@@ -644,7 +649,14 @@ impl D2dOverlayRenderer {
         if width == 0 || height == 0 || bgra.len() < needed {
             return;
         }
-        self.last_backdrop = Some((width, height, bgra[..needed].to_vec()));
+        if let Some((ref mut prev_w, ref mut prev_h, ref mut buf)) = self.last_backdrop {
+            *prev_w = width;
+            *prev_h = height;
+            buf.clear();
+            buf.extend_from_slice(&bgra[..needed]);
+        } else {
+            self.last_backdrop = Some((width, height, bgra[..needed].to_vec()));
+        }
         if let Some(ref mut gpu) = self.gpu
             && let Some(ref mut lg) = gpu.liquid_glass
         {
@@ -677,22 +689,45 @@ impl D2dOverlayRenderer {
             let b = ((u16::from(px[2]) * a + 127) / 255) as u8;
             premul_bgra.extend_from_slice(&[b, g, r, px[3]]);
         }
-        self.upload_premul_bgra_bitmap(key.clone(), size, &premul_bgra);
+        // Keep the icon in `icon_recovery_store` when upload succeeded OR when the GPU is
+        // temporarily lost (`None`) so `recover_device` can restore it; skip only when a live
+        // `CreateBitmap` call explicitly failed (`Some(false)`).
+        if self.upload_premul_bgra_bitmap(key.clone(), size, &premul_bgra) == Some(false) {
+            return;
+        }
+        let is_new = !self.icon_recovery_store.contains_key(&key);
+        if is_new {
+            while self.icon_recovery_store.len() >= MAX_ICON_CACHE {
+                let Some(evicted) = self.icon_order.pop_front() else {
+                    self.icon_cache.clear();
+                    self.icon_recovery_store.clear();
+                    break;
+                };
+                self.icon_cache.remove(&evicted);
+                self.icon_recovery_store.remove(&evicted);
+            }
+            self.icon_order.push_back(key.clone());
+        }
         self.icon_recovery_store.insert(key, (size, premul_bgra));
     }
 
-    fn upload_premul_bgra_bitmap(&mut self, key: String, size: u32, premul_bgra: &[u8]) {
-        let Some(pitch) = size.checked_mul(4) else {
-            return;
-        };
-        let Some(expected) = (pitch as usize).checked_mul(size as usize) else {
-            return;
-        };
+    /// Uploads a premultiplied-BGRA icon bitmap into `icon_cache`.
+    ///
+    /// Returns `Some(true)` on success, `Some(false)` if `CreateBitmap` failed on a live GPU
+    /// (or dimensions were invalid), and `None` if `self.gpu` is temporarily absent during recovery.
+    fn upload_premul_bgra_bitmap(
+        &mut self,
+        key: String,
+        size: u32,
+        premul_bgra: &[u8],
+    ) -> Option<bool> {
+        let pitch = size.checked_mul(4)?;
+        let expected = (pitch as usize).checked_mul(size as usize)?;
         if size == 0 || premul_bgra.len() < expected {
-            return;
+            return Some(false);
         }
         let Some(ref gpu) = self.gpu else {
-            return;
+            return None;
         };
         // SAFETY: Creating a premultiplied-BGRA GPU bitmap for crisp icon rendering;
         // `premul_bgra` is bounds-checked for at least `size * size * 4` bytes.
@@ -717,6 +752,9 @@ impl D2dOverlayRenderer {
                 &props,
             ) {
                 self.icon_cache.insert(key, bmp);
+                Some(true)
+            } else {
+                Some(false)
             }
         }
     }
@@ -758,6 +796,9 @@ impl D2dOverlayRenderer {
                 TextAlign::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
                 TextAlign::Trailing => DWRITE_TEXT_ALIGNMENT_TRAILING,
             });
+            if self.text_formats.len() >= MAX_TEXT_FORMAT_CACHE {
+                self.text_formats.clear();
+            }
             self.text_formats.insert(key, fmt.clone());
             Some(fmt)
         }
@@ -1270,5 +1311,91 @@ mod tests {
                 RenderPassRun::D2d(4..5),
             ]
         );
+    }
+
+    #[test]
+    fn upload_backdrop_bgra_reuses_vec_without_reallocating() {
+        let win = crate::window::OverlayWindow::new_secondary(
+            "Kanso Backdrop Reuse Test",
+            -32_000,
+            -32_000,
+            160,
+            48,
+            1.0,
+            true,
+        )
+        .expect("secondary test window");
+        let mut renderer = D2dOverlayRenderer::new(win.hwnd(), 160, 48, 1.0)
+            .expect("renderer init");
+
+        let frame_a = vec![0x33u8; 160 * 48 * 4];
+        let frame_b = vec![0x77u8; 160 * 48 * 4];
+        renderer.upload_backdrop_bgra(160, 48, &frame_a);
+        let (ptr_before, cap_before) = {
+            let (_, _, buf) = renderer.last_backdrop.as_ref().expect("backdrop stored");
+            (buf.as_ptr(), buf.capacity())
+        };
+
+        for i in 0..10 {
+            let src = if i % 2 == 0 { &frame_b } else { &frame_a };
+            renderer.upload_backdrop_bgra(160, 48, src);
+            let (w, h, buf) = renderer.last_backdrop.as_ref().expect("backdrop stored");
+            assert_eq!((*w, *h), (160, 48));
+            assert_eq!(
+                buf.as_ptr(),
+                ptr_before,
+                "upload_backdrop_bgra reallocated Vec on unchanged dimensions"
+            );
+            assert_eq!(buf.capacity(), cap_before);
+        }
+    }
+
+    #[test]
+    fn icon_and_text_format_caches_are_bounded_and_skip_failed_uploads() {
+        let win = crate::window::OverlayWindow::new_secondary(
+            "Kanso Cache Bounds Test",
+            -32_000,
+            -32_000,
+            160,
+            48,
+            1.0,
+            true,
+        )
+        .expect("secondary test window");
+        let mut renderer = D2dOverlayRenderer::new(win.hwnd(), 160, 48, 1.0)
+            .expect("renderer init");
+
+        // Bounding icon_cache & icon_recovery_store at MAX_ICON_CACHE.
+        let rgba = vec![255u8; 4 * 4 * 4];
+        for i in 0..(MAX_ICON_CACHE + 25) {
+            renderer.upload_icon_rgba(format!("icon-{i}"), 4, &rgba);
+        }
+        assert!(renderer.icon_cache.len() <= MAX_ICON_CACHE);
+        assert!(renderer.icon_recovery_store.len() <= MAX_ICON_CACHE);
+        assert!(!renderer.has_icon("icon-0"), "oldest icon should be evicted");
+        assert!(
+            renderer.has_icon(&format!("icon-{}", MAX_ICON_CACHE + 24)),
+            "newest icon should remain cached"
+        );
+
+        // Bounding text_formats at MAX_TEXT_FORMAT_CACHE.
+        for i in 0..(MAX_TEXT_FORMAT_CACHE + 16) {
+            let style = TextStyle::new(8.0 + (i as f32) * 0.2, 500, RgbaColor::rgb(255, 255, 255));
+            let _ = renderer.get_or_create_text_format(style);
+        }
+        assert!(renderer.text_formats.len() <= MAX_TEXT_FORMAT_CACHE);
+
+        // Invalid/truncated uploads must NOT insert into icon_recovery_store, while uploads
+        // during transient device loss (`gpu == None`) remain cached (and bounded) for recovery.
+        let prev_store_len = renderer.icon_recovery_store.len();
+        renderer.upload_icon_rgba("bad-icon".to_owned(), 4, &[0u8; 4]);
+        assert!(!renderer.icon_recovery_store.contains_key("bad-icon"));
+        assert_eq!(renderer.icon_recovery_store.len(), prev_store_len);
+
+        renderer.icon_cache.clear();
+        renderer.gpu = None;
+        renderer.upload_icon_rgba("while-lost-icon".to_owned(), 4, &rgba);
+        assert!(renderer.icon_recovery_store.contains_key("while-lost-icon"));
+        assert!(renderer.icon_recovery_store.len() <= MAX_ICON_CACHE);
     }
 }
