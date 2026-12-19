@@ -613,6 +613,7 @@ mod win_imp {
         out_reparse_skips: &mut Vec<PathBuf>,
     ) -> Result<(), CrawlSkipReason> {
         let pattern = to_extended_pattern(dir);
+        // SAFETY: `WIN32_FIND_DATAW` is a plain-old-data Win32 struct valid when zero-initialized.
         let mut find_data: WIN32_FIND_DATAW = unsafe { MaybeUninit::zeroed().assume_init() };
         // SAFETY: `pattern` is NUL-terminated UTF-16 and `find_data` is valid writable memory.
         let handle = unsafe {
