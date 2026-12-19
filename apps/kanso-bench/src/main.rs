@@ -26,7 +26,7 @@ use kanso_taskbar::{
 };
 use kanso_ui::layout::compute_layout;
 use kanso_ui::renderer::D2dOverlayRenderer;
-use kanso_ui::window::OverlayWindow;
+use kanso_ui::window::{AppWindow, OverlayWindow};
 use kanso_ui::{Align, GlassAppearance, Insets, Spring, TextStyle, UiNode};
 use kanso_win32::{
     CpuMemMeasurement, DesktopWindow, DirectoryWatcher, PinnedShortcut, ResourceTimer,
@@ -116,11 +116,17 @@ fn parse_args_from<'a>(raw_iter: impl IntoIterator<Item = &'a str>) -> Result<Cl
                 args.skip_gpu = true;
                 i += 1;
             }
-            "--json" if i + 1 < raw.len() => {
+            "--json" => {
+                if i + 1 >= raw.len() {
+                    return Err("Missing value for --json".to_owned());
+                }
                 args.json_path = Some(PathBuf::from(raw[i + 1]));
                 i += 2;
             }
-            "--release-dir" if i + 1 < raw.len() => {
+            "--release-dir" => {
+                if i + 1 >= raw.len() {
+                    return Err("Missing value for --release-dir".to_owned());
+                }
                 args.release_dir = PathBuf::from(raw[i + 1]);
                 i += 2;
             }
@@ -538,13 +544,11 @@ fn main() {
         drop(renderer);
         drop(ov_win);
 
-        // Simulate on-demand Studio GPU window open + close memory reclamation
+        // Simulate on-demand Studio GPU window open + close memory reclamation using real `AppWindow`
         let before_studio = sample_process_resources();
         {
-            let st_win =
-                OverlayWindow::new("Kanso Bench Studio", -32000, -32000, 940, 640, 1.0, true)
-                    .expect("create offscreen Studio host");
-            st_win.set_visible(false);
+            let st_win = AppWindow::new("Kanso Bench Studio", 940.0, 640.0, 1.0, true)
+                .expect("create Studio AppWindow host");
             let mut st_ren =
                 D2dOverlayRenderer::new(st_win.hwnd(), 940, 640, 1.0).expect("studio renderer");
             let st_cmds = compute_layout(&build_bench_studio_tree(0, 940.0, 640.0), 940.0, 640.0).commands;
@@ -712,7 +716,7 @@ fn main() {
     // Taskbar order storage
     let order_path = bench_tmp.join("taskbar_order.txt");
     let legacy_path = bench_tmp.join("legacy_order.txt");
-    let order_lines: Vec<String> = entries_15.iter().map(|e| format!("entry:{}", e.id)).collect();
+    let order_lines: Vec<String> = entries_15.iter().map(|e| e.id.clone()).collect();
     let order_t0 = Instant::now();
     fs::write(&order_path, order_lines.join("\n") + "\n").expect("write order");
     let loaded_order = load_custom_order_from_paths(&order_path, &legacy_path);
