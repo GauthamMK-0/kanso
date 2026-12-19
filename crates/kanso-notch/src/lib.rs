@@ -3,6 +3,16 @@
 //!
 //! Zero Win32/GPU FFI so all state transitions, sizing, and fullscreen auto-hide rules are
 //! deterministically unit-testable.
+//!
+//! ```
+//! use kanso_notch::{NotchConfig, NotchController, NotchMode};
+//!
+//! let cfg = NotchConfig::default();
+//! let mut ctrl = NotchController::new();
+//! ctrl.toggle_pinned();
+//! ctrl.step(&cfg, false, false, false, false, 0);
+//! assert_eq!(ctrl.mode(), NotchMode::Expanded);
+//! ```
 
 /// Visual silhouette of the top-center notch overlay.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
