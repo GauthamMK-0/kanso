@@ -1507,4 +1507,67 @@ mod tests {
         assert_eq!(notch, NotchConfig::default());
         assert!(act.reposition && act.sync_shell && act.theme_changed && act.notch_changed);
     }
+
+    #[test]
+    fn studio_tabs_have_unique_hit_ids_and_slider_domain_clamp_parity() {
+        let cfg = ReplacementTaskbarConfig::default();
+        let notch = NotchConfig::default();
+        for tab in [
+            StudioTab::Appearance,
+            StudioTab::Dimensions,
+            StudioTab::ShellPrivacy,
+            StudioTab::Shortcuts,
+            StudioTab::Notch,
+            StudioTab::Modules,
+            StudioTab::Diagnostics,
+        ] {
+            let tree = build_studio_tree(tab, &cfg, &notch, None, "Ready", "1920x1080", 940.0, 640.0);
+            let layout = compute_layout(&tree, 940.0, 640.0);
+            let mut seen = std::collections::HashSet::new();
+            for hr in &layout.hit_regions {
+                assert!(
+                    seen.insert(hr.id.as_str()),
+                    "duplicate hit_id '{}' on StudioTab::{tab:?}",
+                    hr.id
+                );
+            }
+        }
+
+        // Slider min/max bounds must stay within domain clamps at t = 0.0 and t = 1.0.
+        let mut c = ReplacementTaskbarConfig::default();
+        let mut n = NotchConfig::default();
+        let mut t = StudioTab::Dimensions;
+        for &(id, min_ok, max_ok) in &[
+            ("slider-height", 42.0f32, 64.0f32),
+            ("slider-radius", 6.0, 26.0),
+            ("slider-margin", 0.0, 16.0),
+            ("slider-frost", 0.0, 1.0),
+            ("slider-refraction", 0.0, 1.0),
+            ("slider-notch-width", 0.85, 1.25),
+        ] {
+            let _ = apply_studio_interaction(id, Some(0.0), &mut c, &mut n, &mut t);
+            let v0 = match id {
+                "slider-height" => c.bar_height,
+                "slider-radius" => c.corner_radius,
+                "slider-margin" => c.margin,
+                "slider-frost" => c.glass_frost,
+                "slider-refraction" => c.glass_refraction,
+                "slider-notch-width" => n.width_scale,
+                _ => unreachable!(),
+            };
+            assert!((v0 - min_ok).abs() < 0.01, "{id} min mismatch: {v0} != {min_ok}");
+
+            let _ = apply_studio_interaction(id, Some(1.0), &mut c, &mut n, &mut t);
+            let v1 = match id {
+                "slider-height" => c.bar_height,
+                "slider-radius" => c.corner_radius,
+                "slider-margin" => c.margin,
+                "slider-frost" => c.glass_frost,
+                "slider-refraction" => c.glass_refraction,
+                "slider-notch-width" => n.width_scale,
+                _ => unreachable!(),
+            };
+            assert!((v1 - max_ok).abs() < 0.01, "{id} max mismatch: {v1} != {max_ok}");
+        }
+    }
 }

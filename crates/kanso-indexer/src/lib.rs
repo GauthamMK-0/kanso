@@ -9,6 +9,15 @@
 //! - Incremental keystroke prefix cache + cooperative cancellation
 //! - Zero-registry crash-safe `tempfile` + `memmap2` + 256-bit `blake3` `KIDX` v2 snapshot persistence
 //! - Watcher overflow reconciliation controller (`DirectorySyncController`)
+//!
+//! ```
+//! use kanso_indexer::{FileIndex, SearchMode, SearchSession, SortOrder};
+//!
+//! let idx = FileIndex::generate_synthetic(64);
+//! let mut session = SearchSession::new();
+//! let report = session.search(&idx, "config", SearchMode::Auto, SortOrder::Relevance, 10, None);
+//! assert!(report.scanned_candidates <= idx.len());
+//! ```
 
 pub mod engine;
 pub mod error;

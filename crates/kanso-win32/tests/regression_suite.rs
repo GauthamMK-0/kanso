@@ -277,3 +277,57 @@ fn telemetry_hotkeys_icons_backdrop_and_metrics() {
     let m = timer.finish();
     assert!(m.elapsed_ms >= 0.0);
 }
+
+#[test]
+fn mft_malformed_filename_attr_non_ascii_lnk_and_forward_slash_crawl() {
+    // 1. Non-ASCII UTF-16LE .lnk path stem extraction.
+    let non_ascii_utf16: Vec<u8> = "C:\\Users\\日本語\\App\\エディタ.exe"
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    assert_eq!(
+        extract_exe_stem_from_lnk_bytes(&non_ascii_utf16),
+        Some("エディタ".to_owned())
+    );
+
+    // 2. Malformed MFT record where resident $FILE_NAME has val_len > attr_len (must not panic/OOB).
+    let mut rec = vec![0u8; 1024];
+    rec[0..4].copy_from_slice(b"FILE");
+    rec[4..6].copy_from_slice(&48u16.to_le_bytes()); // USA offset
+    rec[6..8].copy_from_slice(&3u16.to_le_bytes()); // USA count (1 header + 2 sectors)
+    rec[20..22].copy_from_slice(&56u16.to_le_bytes()); // first attr offset
+    rec[22..24].copy_from_slice(&0x0001u16.to_le_bytes()); // IN_USE
+    rec[48..50].copy_from_slice(&0x1122u16.to_le_bytes()); // USA seq
+    rec[510..512].copy_from_slice(&0x1122u16.to_le_bytes());
+    rec[1022..1024].copy_from_slice(&0x1122u16.to_le_bytes());
+    // Attribute at offset 56: type = 0x30 ($FILE_NAME), attr_len = 80, non_resident = 0,
+    // val_len = 900 (> attr_len!), val_off = 24.
+    let a = 56;
+    rec[a..a + 4].copy_from_slice(&0x30u32.to_le_bytes());
+    rec[a + 4..a + 8].copy_from_slice(&80u32.to_le_bytes());
+    rec[a + 8] = 0; // resident
+    rec[a + 16..a + 20].copy_from_slice(&900u32.to_le_bytes()); // val_len > attr_len
+    rec[a + 20..a + 22].copy_from_slice(&24u16.to_le_bytes());
+    rec[a + 80..a + 84].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+    let mut parsed_out = Vec::new();
+    parse_mft_record(&mut rec, 42, 512, &mut parsed_out);
+    assert!(parsed_out.is_empty());
+
+    // 3. Forward-slash crawl + 1-char filename + DirectoryWatcher start/stop/drop cleanly.
+    let dir = std::env::temp_dir().join(format!("kanso_w32_fwd_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    std::fs::write(dir.join("a"), b"x").expect("write 1-char file");
+
+    let fwd_str = dir.to_string_lossy().replace('\\', "/");
+    let crawled = crawl_directory_parallel(std::path::Path::new(&fwd_str), 2)
+        .expect("crawl forward-slash path");
+    assert!(crawled.entries.iter().any(|r| r.name == "a"));
+
+    let (tx, _rx) = std::sync::mpsc::channel();
+    let mut watcher = DirectoryWatcher::start(dir.clone(), tx).expect("start watcher");
+    watcher.stop();
+    drop(watcher);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -3097,4 +3097,21 @@ mod tests {
         assert_ne!(ctrl.mode(), NotchMode::Expanded);
         assert!(!notch_needs_idle_timer(&cfg, &ctrl, &idle_media));
     }
+
+    #[test]
+    fn cli_flags_no_notch_settings_and_restore_compose_cleanly() {
+        let parsed = parse_cli_args(["--no-notch", "--settings", "--restore", "--top"]);
+        assert!(parsed.no_notch);
+        assert!(parsed.open_studio);
+        assert!(parsed.restore);
+        assert_eq!(parsed.config.position, BarPosition::Top);
+
+        let settings_only = parse_cli_args(["--settings"]);
+        assert!(settings_only.open_studio);
+        assert!(!settings_only.no_notch);
+        assert!(!settings_only.restore);
+
+        let empty = parse_cli_args(std::iter::empty());
+        assert!(!empty.open_studio && !empty.no_notch && !empty.restore && !empty.no_watchdog);
+    }
 }

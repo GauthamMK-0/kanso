@@ -411,3 +411,213 @@ fn metadata_dependent_queries_never_serve_stale_usn_entries_as_current() {
         Err(IndexerError::IncrementalSyncDisabled { .. })
     ));
 }
+
+#[test]
+fn date_modified_path_variants_fs_metadata_and_cross_index_session_isolation() {
+    use kanso_indexer::{FsMetadataProvider, MetadataProvider};
+
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(1_750_000_000u32, |d| d.as_secs().min(u64::from(u32::MAX)) as u32);
+
+    let idx_a = FileIndex::from_mft_records(
+        'C',
+        vec![
+            RawFileRecord {
+                file_id: 10,
+                parent_id: NTFS_ROOT_RECORD_ID,
+                name: "alpha".to_owned(),
+                size: 0,
+                mtime_unix_secs: now_secs,
+                flags: 0x01,
+            },
+            RawFileRecord {
+                file_id: 11,
+                parent_id: 10,
+                name: "beta".to_owned(),
+                size: 0,
+                mtime_unix_secs: now_secs,
+                flags: 0x01,
+            },
+            RawFileRecord {
+                file_id: 12,
+                parent_id: 11,
+                name: "recent_notes.md".to_owned(),
+                size: 2048,
+                mtime_unix_secs: now_secs,
+                flags: 0,
+            },
+            RawFileRecord {
+                file_id: 13,
+                parent_id: 11,
+                name: "archive_2019.md".to_owned(),
+                size: 1024,
+                mtime_unix_secs: 1_550_000_000, // 2019-02
+                flags: 0,
+            },
+        ],
+        None,
+    );
+
+    let mut session = SearchSession::new();
+
+    // dm:/modified: relative (Nd / Nh) and calendar date filters
+    let recent = session.search(&idx_a, "dm:>1d", SearchMode::Auto, SortOrder::Relevance, 10, None);
+    assert!(recent.results.iter().any(|r| r.name == "recent_notes.md"));
+    assert!(!recent.results.iter().any(|r| r.name == "archive_2019.md"));
+
+    let recent_h = session.search(&idx_a, "modified:>2h ext:md", SearchMode::Auto, SortOrder::Relevance, 10, None);
+    assert_eq!(recent_h.total_matches, 1);
+    assert_eq!(recent_h.results[0].name, "recent_notes.md");
+
+    let after_2022 = session.search(
+        &idx_a,
+        "modified:>2022-01-01 ext:md",
+        SearchMode::Auto,
+        SortOrder::Relevance,
+        10,
+        None,
+    );
+    assert_eq!(after_2022.total_matches, 1);
+    assert_eq!(after_2022.results[0].name, "recent_notes.md");
+
+    let before_2022 = session.search(
+        &idx_a,
+        "dm:<2022-01-01 ext:md",
+        SearchMode::Auto,
+        SortOrder::Relevance,
+        10,
+        None,
+    );
+    assert_eq!(before_2022.total_matches, 1);
+    assert_eq!(before_2022.results[0].name, "archive_2019.md");
+
+    // Forward-slash path: and trailing-backslash in: queries + multi-term
+    let fwd = session.search(
+        &idx_a,
+        "path:alpha/beta recent",
+        SearchMode::Auto,
+        SortOrder::Relevance,
+        10,
+        None,
+    );
+    assert_eq!(fwd.total_matches, 1);
+    assert_eq!(fwd.results[0].name, "recent_notes.md");
+
+    let trailing = session.search(
+        &idx_a,
+        "in:alpha\\beta\\ archive",
+        SearchMode::Auto,
+        SortOrder::Relevance,
+        10,
+        None,
+    );
+    assert_eq!(trailing.total_matches, 1);
+    assert_eq!(trailing.results[0].name, "archive_2019.md");
+
+    // Reusing the SAME SearchSession across a distinct FileIndex must never return stale results!
+    let idx_b = FileIndex::from_mft_records(
+        'D',
+        vec![RawFileRecord {
+            file_id: 50,
+            parent_id: NTFS_ROOT_RECORD_ID,
+            name: "completely_different.txt".to_owned(),
+            size: 128,
+            mtime_unix_secs: now_secs,
+            flags: 0,
+        }],
+        None,
+    );
+    let _ = session.search(&idx_a, "rec", SearchMode::Substring, SortOrder::Relevance, 10, None);
+    let cross = session.search(&idx_b, "recent", SearchMode::Substring, SortOrder::Relevance, 10, None);
+    assert_eq!(cross.total_matches, 0);
+    let hit_b = session.search(&idx_b, "different", SearchMode::Substring, SortOrder::Relevance, 10, None);
+    assert_eq!(hit_b.total_matches, 1);
+    assert_eq!(hit_b.results[0].name, "completely_different.txt");
+
+    // FsMetadataProvider reads live file size & mtime and errors cleanly on missing paths.
+    let tmp = std::env::temp_dir().join(format!("kanso_fs_meta_{}.tmp", std::process::id()));
+    fs::write(&tmp, b"hello metadata").expect("write tmp");
+    let provider = FsMetadataProvider;
+    let meta = provider
+        .fetch_metadata(tmp.to_str().expect("utf8 path"))
+        .expect("fetch live metadata");
+    assert_eq!(meta.size, 14);
+    assert!(meta.mtime_unix_secs > 0);
+    let _ = fs::remove_file(&tmp);
+    assert!(provider.fetch_metadata("C:\\kanso_nonexistent_path_xyz_999.bin").is_err());
+}
+
+#[test]
+fn tombstone_compaction_root_protection_idempotent_usn_and_oom_snapshot_rejection() {
+    let mut idx = FileIndex::from_mft_records(
+        'C',
+        vec![
+            RawFileRecord {
+                file_id: 200,
+                parent_id: NTFS_ROOT_RECORD_ID,
+                name: "keep.rs".to_owned(),
+                size: 512,
+                mtime_unix_secs: 1_750_000_000,
+                flags: 0,
+            },
+            RawFileRecord {
+                file_id: 201,
+                parent_id: NTFS_ROOT_RECORD_ID,
+                name: "ephemeral.log".to_owned(),
+                size: 256,
+                mtime_unix_secs: 1_750_000_000,
+                flags: 0,
+            },
+        ],
+        None,
+    );
+
+    // Deleting NTFS_ROOT_RECORD_ID must be ignored safely.
+    idx.apply_usn_events(
+        0,
+        &[UsnChangeEvent {
+            usn: 1,
+            file_id: NTFS_ROOT_RECORD_ID,
+            parent_id: NTFS_ROOT_RECORD_ID,
+            name: ".".to_owned(),
+            is_dir: true,
+            flags: 0x01,
+            reason: 0x200,
+            kind: UsnChangeKind::Delete,
+        }],
+    );
+    assert_eq!(idx.len() - idx.tombstone_count(), 3); // root + 2 files
+
+    // Idempotent USN delete replay: replaying the same delete twice stays consistent.
+    let del_ev = UsnChangeEvent {
+        usn: 2,
+        file_id: 201,
+        parent_id: NTFS_ROOT_RECORD_ID,
+        name: "ephemeral.log".to_owned(),
+        is_dir: false,
+        flags: 0,
+        reason: 0x200,
+        kind: UsnChangeKind::Delete,
+    };
+    idx.apply_usn_events(0, std::slice::from_ref(&del_ev));
+    idx.apply_usn_events(0, std::slice::from_ref(&del_ev));
+    assert_eq!(idx.len() - idx.tombstone_count(), 2);
+    assert_eq!(idx.tombstone_count(), 1);
+
+    // compact_tombstones() removes dead entries while preserving live records.
+    idx.compact_tombstones();
+    assert_eq!(idx.tombstone_count(), 0);
+    assert_eq!(idx.len(), 2);
+
+    // Crafted 136-byte snapshot header claiming entry_count = u32::MAX must be rejected without OOM.
+    let oom_path = std::env::temp_dir().join(format!("kanso_oom_snap_{}.bin", std::process::id()));
+    let mut header = vec![0u8; 136];
+    header[0..8].copy_from_slice(b"KANSOIDX");
+    header[8..12].copy_from_slice(&3u32.to_le_bytes()); // version
+    header[16..20].copy_from_slice(&u32::MAX.to_le_bytes()); // huge entry_count
+    fs::write(&oom_path, &header).expect("write crafted header");
+    assert!(MmapSnapshotView::open(&oom_path).is_err());
+    assert!(load_snapshot_mmap(&oom_path).is_err());
+    let _ = fs::remove_file(&oom_path);
+}
