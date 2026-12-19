@@ -538,12 +538,14 @@ impl D2dOverlayRenderer {
 
         let res = {
             let gpu = self.gpu.as_mut().expect("gpu verified Some above");
-            // SAFETY: Detaching D2D/D3D11 targets before resizing DXGI swapchain buffers.
+            // SAFETY: Detaching D2D/D3D11 targets and flushing deferred immediate-context releases
+            // BEFORE `IDXGISwapChain::ResizeBuffers` so backbuffer 0 has zero outstanding refs.
             unsafe {
                 gpu.dc.SetTarget(None);
                 gpu.target_bitmap = None;
                 gpu.rtv = None;
                 gpu.d3d_ctx.OMSetRenderTargets(None, None);
+                gpu.d3d_ctx.Flush();
                 if let Some(err) = injected_resize_err {
                     Err(err)
                 } else {
@@ -578,8 +580,14 @@ impl D2dOverlayRenderer {
                 if gpu.bind_swapchain_target(prev_scale).is_ok() {
                     true
                 } else {
-                    // SAFETY: Restoring previous valid swapchain dimensions after a failed resize.
+                    // SAFETY: Flushing deferred D3D11 releases and restoring previous valid
+                    // swapchain dimensions after a failed resize.
                     let rollback_res = unsafe {
+                        gpu.dc.SetTarget(None);
+                        gpu.target_bitmap = None;
+                        gpu.rtv = None;
+                        gpu.d3d_ctx.OMSetRenderTargets(None, None);
+                        gpu.d3d_ctx.Flush();
                         gpu.swap_chain.ResizeBuffers(
                             2,
                             prev_w,
@@ -605,14 +613,11 @@ impl D2dOverlayRenderer {
             return Err(err);
         }
 
-        let bind_and_commit = {
+        let bind_res = {
             let gpu = self.gpu.as_mut().expect("gpu verified Some above");
-            gpu.bind_swapchain_target(scale).and_then(|()| {
-                // SAFETY: Committing DirectComposition visual tree after resize.
-                unsafe { gpu.dcomp.Commit() }
-            })
+            gpu.bind_swapchain_target(scale)
         };
-        if let Err(err) = bind_and_commit {
+        if let Err(err) = bind_res {
             if is_device_lost(err.code()) {
                 self.width_px = width_px;
                 self.height_px = height_px;
@@ -625,16 +630,36 @@ impl D2dOverlayRenderer {
                 }
                 return recover_res;
             }
-            // ResizeBuffers succeeded, so update dimensions to match the live backbuffer and
-            // keep `self.gpu` intact (next render will retry binding if `rtv` is None).
+            // ResizeBuffers succeeded, so update dimensions to match the live backbuffer.
             self.width_px = width_px;
             self.height_px = height_px;
             return Err(err);
         }
 
+        // `bind_swapchain_target(scale)` succeeded (`dc.SetDpi(96 * scale)` is now active);
+        // keep `self.scale` synchronized even if `dcomp.Commit()` subsequently fails.
         self.width_px = width_px;
         self.height_px = height_px;
         self.scale = scale;
+
+        let commit_res = {
+            let gpu = self.gpu.as_mut().expect("gpu verified Some above");
+            // SAFETY: Committing DirectComposition visual tree after resize.
+            unsafe { gpu.dcomp.Commit() }
+        };
+        if let Err(err) = commit_res {
+            if is_device_lost(err.code()) {
+                let recover_res = self.recover_device();
+                if recover_res.is_err() {
+                    self.width_px = prev_w;
+                    self.height_px = prev_h;
+                    self.scale = prev_scale;
+                }
+                return recover_res;
+            }
+            return Err(err);
+        }
+
         Ok(())
     }
 
@@ -1397,5 +1422,33 @@ mod tests {
         renderer.upload_icon_rgba("while-lost-icon".to_owned(), 4, &rgba);
         assert!(renderer.icon_recovery_store.contains_key("while-lost-icon"));
         assert!(renderer.icon_recovery_store.len() <= MAX_ICON_CACHE);
+    }
+
+    #[test]
+    fn issue76_rapid_resize_and_scale_transitions_flush_and_stay_synced() {
+        let win = crate::window::OverlayWindow::new_secondary(
+            "Kanso Resize Flush Test",
+            -32_000,
+            -32_000,
+            240,
+            64,
+            1.0,
+            true,
+        )
+        .expect("secondary test window");
+        let mut renderer =
+            D2dOverlayRenderer::new(win.hwnd(), 240, 64, 1.0).expect("renderer init");
+
+        for (w, h, s) in [
+            (320u32, 80u32, 1.25f32),
+            (480, 96, 1.5),
+            (200, 60, 2.0),
+            (240, 64, 1.0),
+        ] {
+            renderer.resize(w, h, s).expect("resize with D3D11 Flush");
+            assert_eq!(renderer.dimensions_px(), (w, h));
+            assert!((renderer.scale() - s).abs() < 1e-4);
+            assert!(renderer.is_device_ready());
+        }
     }
 }
