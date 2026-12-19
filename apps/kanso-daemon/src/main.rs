@@ -2167,133 +2167,66 @@ fn main() {
                     AppWindowEvent::CaptureLost => {
                         let _ = st.state.handle_capture_lost();
                     }
-                    AppWindowEvent::MouseMove { x_pt, y_pt } => {
-                        let (act_opt, st_dirty) = st.state.handle_mouse_move(
-                            x_pt,
-                            y_pt,
-                            &mut cfg,
-                            &mut notch_cfg,
-                            &st.last_layout,
-                        );
+                    AppWindowEvent::MouseMove { x_pt, y_pt }
+                    | AppWindowEvent::LeftDown { x_pt, y_pt }
+                    | AppWindowEvent::LeftUp { x_pt, y_pt } => {
+                        let (act_opt, st_dirty) = match sev {
+                            AppWindowEvent::MouseMove { .. } => st.state.handle_mouse_move(
+                                x_pt,
+                                y_pt,
+                                &mut cfg,
+                                &mut notch_cfg,
+                                &st.last_layout,
+                            ),
+                            AppWindowEvent::LeftDown { .. } => st.state.handle_left_down(
+                                x_pt,
+                                y_pt,
+                                &mut cfg,
+                                &mut notch_cfg,
+                                &st.last_layout,
+                            ),
+                            AppWindowEvent::LeftUp { .. } => st.state.handle_left_up(
+                                x_pt,
+                                y_pt,
+                                &mut cfg,
+                                &mut notch_cfg,
+                                &st.last_layout,
+                            ),
+                            _ => unreachable!(),
+                        };
                         if st_dirty {
                             st.dirty = true;
                         }
                         if let Some(act) = act_opt {
-                            apply_studio_side_effects(
-                                &act,
-                                &cfg,
-                                &notch_cfg,
-                                &window,
-                                &mut renderer,
-                                notch.as_mut(),
-                                &shell_sync,
-                                &shared_config,
-                                &shared_notch_config,
-                                &shared_order,
-                                &shared_backdrop,
-                                &backdrop_gen,
-                                &mut uploaded_backdrop_gen,
-                                &hotkeys_enabled,
-                                &notch_hotkey_enabled,
-                                &notch_media_enabled,
-                                &auto_hide_revealed,
-                                &capture_allowed,
-                                &capture_gate,
-                                &mut bar_visible,
-                                &mut canvas_w_pt,
-                                &mut canvas_h_pt,
-                                &mut last_overlay_bounds,
-                                st,
-                                &mut dirty,
-                                &mut close_studio_now,
-                                &mut quit_from_studio,
-                            );
-                        }
-                    }
-                    AppWindowEvent::LeftDown { x_pt, y_pt } => {
-                        let (act_opt, st_dirty) = st.state.handle_left_down(
-                            x_pt,
-                            y_pt,
-                            &mut cfg,
-                            &mut notch_cfg,
-                            &st.last_layout,
-                        );
-                        if st_dirty {
-                            st.dirty = true;
-                        }
-                        if let Some(act) = act_opt {
-                            apply_studio_side_effects(
-                                &act,
-                                &cfg,
-                                &notch_cfg,
-                                &window,
-                                &mut renderer,
-                                notch.as_mut(),
-                                &shell_sync,
-                                &shared_config,
-                                &shared_notch_config,
-                                &shared_order,
-                                &shared_backdrop,
-                                &backdrop_gen,
-                                &mut uploaded_backdrop_gen,
-                                &hotkeys_enabled,
-                                &notch_hotkey_enabled,
-                                &notch_media_enabled,
-                                &auto_hide_revealed,
-                                &capture_allowed,
-                                &capture_gate,
-                                &mut bar_visible,
-                                &mut canvas_w_pt,
-                                &mut canvas_h_pt,
-                                &mut last_overlay_bounds,
-                                st,
-                                &mut dirty,
-                                &mut close_studio_now,
-                                &mut quit_from_studio,
-                            );
-                        }
-                    }
-                    AppWindowEvent::LeftUp { x_pt, y_pt } => {
-                        let (act_opt, st_dirty) = st.state.handle_left_up(
-                            x_pt,
-                            y_pt,
-                            &mut cfg,
-                            &mut notch_cfg,
-                            &st.last_layout,
-                        );
-                        if st_dirty {
-                            st.dirty = true;
-                        }
-                        if let Some(act) = act_opt {
-                            apply_studio_side_effects(
-                                &act,
-                                &cfg,
-                                &notch_cfg,
-                                &window,
-                                &mut renderer,
-                                notch.as_mut(),
-                                &shell_sync,
-                                &shared_config,
-                                &shared_notch_config,
-                                &shared_order,
-                                &shared_backdrop,
-                                &backdrop_gen,
-                                &mut uploaded_backdrop_gen,
-                                &hotkeys_enabled,
-                                &notch_hotkey_enabled,
-                                &notch_media_enabled,
-                                &auto_hide_revealed,
-                                &capture_allowed,
-                                &capture_gate,
-                                &mut bar_visible,
-                                &mut canvas_w_pt,
-                                &mut canvas_h_pt,
-                                &mut last_overlay_bounds,
-                                st,
-                                &mut dirty,
-                                &mut close_studio_now,
-                                &mut quit_from_studio,
-                            );
+                            let mut ctx = StudioEffectCtx {
+                                cfg: &cfg,
+                                notch_cfg: &notch_cfg,
+                                window: &window,
+                                renderer: &mut renderer,
+                                notch: notch.as_mut(),
+                                shell_sync: &shell_sync,
+                                shared_config: &shared_config,
+                                shared_notch_config: &shared_notch_config,
+                                shared_order: &shared_order,
+                                shared_backdrop: &shared_backdrop,
+                                backdrop_gen: &backdrop_gen,
+                                uploaded_backdrop_gen: &mut uploaded_backdrop_gen,
+                                hotkeys_enabled: &hotkeys_enabled,
+                                notch_hotkey_enabled: &notch_hotkey_enabled,
+                                notch_media_enabled: &notch_media_enabled,
+                                auto_hide_revealed: &auto_hide_revealed,
+                                capture_allowed: &capture_allowed,
+                                capture_gate: &capture_gate,
+                                bar_visible: &mut bar_visible,
+                                canvas_w_pt: &mut canvas_w_pt,
+                                canvas_h_pt: &mut canvas_h_pt,
+                                last_overlay_bounds: &mut last_overlay_bounds,
+                                studio: st,
+                                bar_dirty: &mut dirty,
+                                close_studio_now: &mut close_studio_now,
+                                quit_from_studio: &mut quit_from_studio,
+                            };
+                            apply_studio_side_effects(&act, &mut ctx);
                         }
                     }
                 }
@@ -2532,97 +2465,107 @@ fn reposition_overlay_and_recapture(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn apply_studio_side_effects(
-    act: &studio_view::StudioAction,
-    cfg: &ReplacementTaskbarConfig,
-    notch_cfg: &NotchConfig,
-    window: &OverlayWindow,
-    renderer: &mut D2dOverlayRenderer,
-    mut notch: Option<&mut NotchHost>,
-    shell_sync: &ShellSyncWorker,
-    shared_config: &Arc<Mutex<ReplacementTaskbarConfig>>,
-    shared_notch_config: &Arc<Mutex<NotchConfig>>,
-    shared_order: &Arc<Mutex<Vec<String>>>,
-    shared_backdrop: &Arc<Mutex<BackdropFrame>>,
-    backdrop_gen: &AtomicU64,
-    uploaded_backdrop_gen: &mut u64,
-    hotkeys_enabled: &Arc<AtomicBool>,
-    notch_hotkey_enabled: &Arc<AtomicBool>,
-    notch_media_enabled: &Arc<AtomicBool>,
-    auto_hide_revealed: &Arc<AtomicBool>,
-    capture_allowed: &Arc<AtomicBool>,
-    capture_gate: &Arc<Mutex<()>>,
-    bar_visible: &mut bool,
-    canvas_w_pt: &mut f32,
-    canvas_h_pt: &mut f32,
-    last_overlay_bounds: &mut (i32, i32, i32, i32, i32),
-    studio: &mut StudioHost,
-    bar_dirty: &mut bool,
-    close_studio_now: &mut bool,
-    quit_from_studio: &mut bool,
-) {
+/// Borrowed daemon state bundle for applying [`studio_view::StudioAction`] side effects.
+struct StudioEffectCtx<'a> {
+    cfg: &'a ReplacementTaskbarConfig,
+    notch_cfg: &'a NotchConfig,
+    window: &'a OverlayWindow,
+    renderer: &'a mut D2dOverlayRenderer,
+    notch: Option<&'a mut NotchHost>,
+    shell_sync: &'a ShellSyncWorker,
+    shared_config: &'a Arc<Mutex<ReplacementTaskbarConfig>>,
+    shared_notch_config: &'a Arc<Mutex<NotchConfig>>,
+    shared_order: &'a Arc<Mutex<Vec<String>>>,
+    shared_backdrop: &'a Arc<Mutex<BackdropFrame>>,
+    backdrop_gen: &'a AtomicU64,
+    uploaded_backdrop_gen: &'a mut u64,
+    hotkeys_enabled: &'a Arc<AtomicBool>,
+    notch_hotkey_enabled: &'a Arc<AtomicBool>,
+    notch_media_enabled: &'a Arc<AtomicBool>,
+    auto_hide_revealed: &'a Arc<AtomicBool>,
+    capture_allowed: &'a Arc<AtomicBool>,
+    capture_gate: &'a Arc<Mutex<()>>,
+    bar_visible: &'a mut bool,
+    canvas_w_pt: &'a mut f32,
+    canvas_h_pt: &'a mut f32,
+    last_overlay_bounds: &'a mut (i32, i32, i32, i32, i32),
+    studio: &'a mut StudioHost,
+    bar_dirty: &'a mut bool,
+    close_studio_now: &'a mut bool,
+    quit_from_studio: &'a mut bool,
+}
+
+fn sync_notch_side_effects(ctx: &mut StudioEffectCtx<'_>) {
+    let notch_active = ctx.notch_cfg.enabled && ctx.cfg.position != BarPosition::Top;
+    ctx.notch_hotkey_enabled.store(
+        notch_active && ctx.notch_cfg.enable_win_a_shortcut,
+        Ordering::Release,
+    );
+    ctx.notch_media_enabled
+        .store(notch_active && ctx.notch_cfg.show_media, Ordering::Release);
+    if let Ok(mut guard) = ctx.shared_notch_config.lock() {
+        *guard = ctx.notch_cfg.clone();
+    }
+    if let Some(ref mut n) = ctx.notch {
+        let mon = shell::primary_monitor_geometry();
+        if !notch_active {
+            n.controller.collapse();
+        }
+        if !notch_active || ctx.notch_cfg.surface != NotchSurface::LiquidGlass {
+            n.has_glass_backdrop = false;
+        }
+        let repositioned = n.reposition(ctx.notch_cfg, ctx.cfg, mon);
+        if !repositioned
+            && !n.has_glass_backdrop
+            && notch_active
+            && ctx.notch_cfg.surface == NotchSurface::LiquidGlass
+        {
+            n.capture_backdrop_if_glass(ctx.notch_cfg, ctx.cfg, mon);
+        }
+        n.dirty = true;
+    }
+}
+
+fn apply_studio_side_effects(act: &studio_view::StudioAction, ctx: &mut StudioEffectCtx<'_>) {
     if let Some(ref msg) = act.status_message {
-        studio.state.status_line = msg.clone();
+        ctx.studio.state.status_line = msg.clone();
     }
     if act.restore_and_quit {
-        *quit_from_studio = true;
+        *ctx.quit_from_studio = true;
         return;
     }
     if act.close_studio {
-        *close_studio_now = true;
+        *ctx.close_studio_now = true;
         return;
     }
     if act.reset_order
-        && let Ok(mut order) = shared_order.lock()
+        && let Ok(mut order) = ctx.shared_order.lock()
     {
         order.clear();
         save_custom_order(&order);
-        *bar_dirty = true;
+        *ctx.bar_dirty = true;
     }
     if act.tab_changed || act.config_changed || act.notch_changed || act.reset_order {
-        studio.dirty = true;
+        ctx.studio.dirty = true;
     }
     if act.notch_changed || act.reposition {
-        let notch_active = notch_cfg.enabled && cfg.position != BarPosition::Top;
-        notch_hotkey_enabled.store(
-            notch_active && notch_cfg.enable_win_a_shortcut,
-            Ordering::Release,
-        );
-        notch_media_enabled.store(notch_active && notch_cfg.show_media, Ordering::Release);
-        if let Ok(mut guard) = shared_notch_config.lock() {
-            *guard = notch_cfg.clone();
-        }
-        if let Some(ref mut n) = notch {
-            let mon = shell::primary_monitor_geometry();
-            if !notch_active {
-                n.controller.collapse();
-            }
-            if !notch_active || notch_cfg.surface != NotchSurface::LiquidGlass {
-                n.has_glass_backdrop = false;
-            }
-            let repositioned = n.reposition(notch_cfg, cfg, mon);
-            if !repositioned
-                && !n.has_glass_backdrop
-                && notch_active
-                && notch_cfg.surface == NotchSurface::LiquidGlass
-            {
-                n.capture_backdrop_if_glass(notch_cfg, cfg, mon);
-            }
-            n.dirty = true;
-        }
+        sync_notch_side_effects(ctx);
     }
     if !act.config_changed {
         return;
     }
     if act.screenshots_changed {
+        let window = ctx.window;
+        let notch = &mut ctx.notch;
+        let shared_config = ctx.shared_config;
+        let cfg = ctx.cfg;
         sequence_screenshot_exclusion_toggle(
             cfg.hide_in_screenshots,
-            capture_allowed,
-            capture_gate,
+            ctx.capture_allowed,
+            ctx.capture_gate,
             |exclude| {
                 window.set_exclude_from_capture(exclude);
-                if let Some(ref mut n) = notch {
+                if let Some(ref mut n) = *notch {
                     n.window.set_exclude_from_capture(exclude);
                 }
             },
@@ -2632,42 +2575,43 @@ fn apply_studio_side_effects(
                 }
             },
         );
-    } else if let Ok(mut guard) = shared_config.lock() {
-        *guard = cfg.clone();
+    } else if let Ok(mut guard) = ctx.shared_config.lock() {
+        *guard = ctx.cfg.clone();
     }
-    if !cfg.auto_hide {
-        *bar_visible = true;
-        auto_hide_revealed.store(true, Ordering::Release);
+    if !ctx.cfg.auto_hide {
+        *ctx.bar_visible = true;
+        ctx.auto_hide_revealed.store(true, Ordering::Release);
     }
     if act.hotkeys_changed {
-        hotkeys_enabled.store(cfg.enable_win_number_shortcuts, Ordering::Release);
+        ctx.hotkeys_enabled
+            .store(ctx.cfg.enable_win_number_shortcuts, Ordering::Release);
     }
     if act.theme_changed {
-        studio
+        ctx.studio
             .window
-            .set_dark_titlebar(cfg.theme != BarTheme::DaylightGlass);
-        if let Some(ref mut n) = notch {
+            .set_dark_titlebar(ctx.cfg.theme != BarTheme::DaylightGlass);
+        if let Some(ref mut n) = ctx.notch {
             n.dirty = true;
         }
     }
     if act.sync_shell {
-        shell_sync.request(cfg, false);
+        ctx.shell_sync.request(ctx.cfg, false);
     }
     if act.reposition {
         reposition_overlay_and_recapture(
-            cfg,
-            window,
-            renderer,
-            shared_backdrop,
-            backdrop_gen,
-            uploaded_backdrop_gen,
-            canvas_w_pt,
-            canvas_h_pt,
-            last_overlay_bounds,
-            *bar_visible,
+            ctx.cfg,
+            ctx.window,
+            ctx.renderer,
+            ctx.shared_backdrop,
+            ctx.backdrop_gen,
+            ctx.uploaded_backdrop_gen,
+            ctx.canvas_w_pt,
+            ctx.canvas_h_pt,
+            ctx.last_overlay_bounds,
+            *ctx.bar_visible,
         );
     }
-    *bar_dirty = true;
+    *ctx.bar_dirty = true;
 }
 
 #[cfg(test)]

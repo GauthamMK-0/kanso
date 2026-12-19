@@ -10,15 +10,7 @@ use kanso_win32::SystemMetricsSnapshot;
 
 use crate::bar_view::glass_for_config;
 
-fn truncate_chars(s: &str, max_chars: usize) -> String {
-    let mut chars = s.chars();
-    let head: String = chars.by_ref().take(max_chars).collect();
-    if chars.next().is_some() {
-        format!("{head}…")
-    } else {
-        head
-    }
-}
+use crate::bar_view::truncate_chars;
 
 /// Builds the animated **Kanso Notch** `UiNode` tree inside the fixed top-center overlay canvas.
 ///
@@ -224,7 +216,7 @@ fn build_idle_compact(
             TextStyle::new(11.5, 600, text_primary).tabular(),
         ))
         .child(UiNode::label(
-            format!("{:.0}%", telemetry.cpu_usage_pct),
+            format!("{:.0}%", telemetry.cpu_usage_pct.clamp(0.0, 100.0)),
             TextStyle::new(10.0, 500, text_muted).tabular(),
         ));
 
@@ -492,7 +484,7 @@ fn build_expanded_hub(
             .gap(6.0)
             .align_items(Align::Center)
             .child(metric_pill(
-                format!("CPU {:>2.0}%", telemetry.cpu_usage_pct),
+                format!("CPU {:>2.0}%", telemetry.cpu_usage_pct.clamp(0.0, 100.0)),
                 chip_bg,
                 border_col,
                 text_muted,
