@@ -1,0 +1,4 @@
+# Kanso complexity & maintainability thresholds (aligned with AGENTS.md & CONTRIBUTING.md)
+cognitive-complexity-threshold = 10
+too-many-arguments-threshold = 5
+too-many-lines-threshold = 60

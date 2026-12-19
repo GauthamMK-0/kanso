@@ -551,6 +551,7 @@ mod win_imp {
     }
 
     pub fn enumerate_taskbar_windows(exclude_pid: u32) -> Vec<DesktopWindow> {
+        // SAFETY: `GetForegroundWindow` is a read-only Win32 query with no pointer arguments.
         let foreground = unsafe { GetForegroundWindow() };
         let mut state = EnumState {
             exclude_pid,
@@ -566,6 +567,7 @@ mod win_imp {
     }
 
     pub fn enumerate_taskbar_windows_excluding(exclude_hwnds: &[isize]) -> Vec<DesktopWindow> {
+        // SAFETY: `GetForegroundWindow` is a read-only Win32 query with no pointer arguments.
         let foreground = unsafe { GetForegroundWindow() };
         let mut state = EnumState {
             exclude_pid: 0,
@@ -699,6 +701,34 @@ mod win_imp {
         }
     }
 
+    /// RAII guard for a caller-owned `IShellItemImageFactoryRaw` COM interface pointer.
+    struct ShellImageFactoryGuard(*mut IShellItemImageFactoryRaw);
+
+    impl Drop for ShellImageFactoryGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` is a live COM `IShellItemImageFactory` pointer owned by this guard.
+                unsafe {
+                    ((*(*self.0).lp_vtbl).release)(self.0);
+                }
+            }
+        }
+    }
+
+    /// RAII guard for a caller-owned Win32 `HBITMAP` handle.
+    struct HBitmapGuard(HBITMAP);
+
+    impl Drop for HBitmapGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` is a caller-owned GDI bitmap handle returned by Win32.
+                unsafe {
+                    DeleteObject(self.0);
+                }
+            }
+        }
+    }
+
     fn extract_shell_item_image_rgba(path: &str) -> Option<Vec<u8>> {
         if path.trim().is_empty() {
             return None;
@@ -718,13 +748,13 @@ mod win_imp {
         if hr < 0 || factory_ptr.is_null() {
             return None;
         }
-        let factory = factory_ptr.cast::<IShellItemImageFactoryRaw>();
+        let factory = ShellImageFactoryGuard(factory_ptr.cast::<IShellItemImageFactoryRaw>());
         let mut hbm: HBITMAP = null_mut();
         // `SIIGBF_BIGGERSIZEOK (0x01) | SIIGBF_ICONONLY (0x04)` = 0x05
-        // SAFETY: `factory` is a valid `IShellItemImageFactory`; releases when finished.
+        // SAFETY: `factory.0` is a valid `IShellItemImageFactory` released deterministically in `Drop`.
         let img_hr = unsafe {
-            ((*(*factory).lp_vtbl).get_image)(
-                factory,
+            ((*(*factory.0).lp_vtbl).get_image)(
+                factory.0,
                 SIZE {
                     cx: EXTRACT_SRC_SIZE,
                     cy: EXTRACT_SRC_SIZE,
@@ -733,18 +763,12 @@ mod win_imp {
                 &raw mut hbm,
             )
         };
-        unsafe {
-            ((*(*factory).lp_vtbl).release)(factory);
-        }
+        drop(factory);
         if img_hr < 0 || hbm.is_null() {
             return None;
         }
-        let out = hbitmap_to_rgba64(hbm);
-        // SAFETY: `hbm` returned by `GetImage` is caller-owned.
-        unsafe {
-            DeleteObject(hbm);
-        }
-        out
+        let hbm_guard = HBitmapGuard(hbm);
+        hbitmap_to_rgba64(hbm_guard.0)
     }
 
     fn render_hicon_dib(hicon: HICON, size: i32, bg_color_u32: u32) -> Option<Vec<u8>> {
@@ -881,6 +905,7 @@ mod win_imp {
             return None;
         }
         let rgba = hicon_to_rgba64(hicon, EXTRACT_SRC_SIZE);
+        // SAFETY: `hicon` was returned by `PrivateExtractIconsW` and is caller-owned.
         unsafe {
             DestroyIcon(hicon);
         }
@@ -1060,6 +1085,7 @@ mod tests {
             wparam: WPARAM,
             lparam: LPARAM,
         ) -> LRESULT {
+            // SAFETY: Standard default Win32 window procedure forwarding in test window.
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
 
@@ -1137,6 +1163,7 @@ mod tests {
             );
 
             // Minimized Studio must still remain in the taskbar and restore via `focus_window`.
+            // SAFETY: `studio.hwnd` is a live test HWND owned by `studio`.
             unsafe {
                 let _ = ShowWindow(studio.hwnd, SW_MINIMIZE);
             }
@@ -1148,6 +1175,7 @@ mod tests {
             assert!(studio_min.is_minimized);
 
             crate::actions::focus_window(studio.hwnd_raw());
+            // SAFETY: `studio.hwnd` is a live test HWND owned by `studio`.
             unsafe {
                 assert_eq!(IsIconic(studio.hwnd), 0);
             }
@@ -1192,6 +1220,7 @@ mod tests {
                 win.hwnd_raw(),
                 "C:\\Program Files\\Kanso\\kanso-daemon.exe",
             );
+            // SAFETY: `hicon` was created via `CreateIconIndirect` above and is owned by this test.
             unsafe {
                 let _ = DestroyIcon(hicon);
             }

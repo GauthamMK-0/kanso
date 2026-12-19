@@ -18,7 +18,7 @@ pub mod shell;
 pub mod telemetry;
 pub mod windows;
 
-pub use backdrop::{CapturedStrip, DesktopStripCapturer, bgra_has_non_black, capture_desktop_strip_rgba};
+pub use backdrop::{DesktopStripCapturer, bgra_has_non_black};
 pub use fs_crawl::{
     CrawlCompleteness, CrawlDiagnostics, CrawlError, CrawlSkipReason, CrawlSkipSample,
     CrawledEntry, CrawledTree, DEFAULT_WATCHER_BUFFER_BYTES, DirectoryWatchEvent,

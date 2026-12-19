@@ -132,6 +132,22 @@ fn build_left_cluster(pal: BarThemePalette, hovered_id: Option<&str>) -> UiNode 
         .child(taskview_btn)
 }
 
+/// Horizontal gap between adjacent app tiles in the dock.
+const DOCK_TILE_GAP_PT: f32 = 6.0;
+
+/// Logical square size of a dock app tile for a given bar height.
+#[must_use]
+pub fn dock_tile_size_pt(bar_height: f32) -> f32 {
+    (bar_height.clamp(42.0, 64.0) - 10.0).clamp(36.0, 46.0)
+}
+
+/// Center-to-center horizontal stride between adjacent dock tiles (used by drag-to-reorder).
+#[must_use]
+pub fn dock_tile_stride_pt(bar_height: f32) -> f32 {
+    dock_tile_size_pt(bar_height) + DOCK_TILE_GAP_PT
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_center_dock(
     entries: &[TaskbarEntry],
     hovered_id: Option<&str>,
@@ -140,7 +156,7 @@ fn build_center_dock(
     bar_h: f32,
     outer_radius: f32,
 ) -> UiNode {
-    let mut dock = UiNode::row().gap(6.0).align_items(Align::Center);
+    let mut dock = UiNode::row().gap(DOCK_TILE_GAP_PT).align_items(Align::Center);
     if entries.is_empty() {
         return dock.child(UiNode::label(
             "No open windows",
@@ -148,7 +164,7 @@ fn build_center_dock(
         ));
     }
 
-    let tile_sz = (bar_h - 10.0).clamp(36.0, 46.0);
+    let tile_sz = dock_tile_size_pt(bar_h);
     let icon_sz = (bar_h * 0.54).clamp(24.0, 30.0);
     let tile_radius = (outer_radius - 6.0).clamp(9.0, 13.0);
 
@@ -269,8 +285,8 @@ fn build_right_cluster(
     if cfg.show_system_metrics {
         let cpu_ram = format!(
             "CPU {:>2.0}% · RAM {:>2}%",
-            telemetry.cpu_usage_pct.clamp(0.0, 99.0),
-            telemetry.memory_load_pct.min(99)
+            telemetry.cpu_usage_pct.clamp(0.0, 100.0),
+            telemetry.memory_load_pct.min(100)
         );
         right = right
             .child(
@@ -351,7 +367,7 @@ fn build_right_cluster(
         .child(show_desktop)
 }
 
-fn truncate_tooltip(text: &str, max_chars: usize) -> String {
+pub fn truncate_chars(text: &str, max_chars: usize) -> String {
     let mut chars = text.chars();
     let head: String = chars.by_ref().take(max_chars).collect();
     if chars.next().is_some() {
@@ -423,7 +439,7 @@ fn build_tooltip_band(
             );
         }
 
-        let tip_text = truncate_tooltip(&entry.tooltip, 52);
+        let tip_text = truncate_chars(&entry.tooltip, 52);
         pill = pill.child(UiNode::label(
             tip_text,
             TextStyle::new(10.5, 550, pal.text),

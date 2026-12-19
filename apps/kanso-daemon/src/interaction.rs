@@ -78,8 +78,7 @@ impl TaskbarInteractionState {
                 drag.moved = true;
             }
             if drag.moved {
-                let tile_stride =
-                    (cfg.bar_height.clamp(42.0, 64.0) - 10.0).clamp(36.0, 46.0) + 6.0;
+                let tile_stride = crate::bar_view::dock_tile_stride_pt(cfg.bar_height);
                 let max_idx = entries.len().min(15).saturating_sub(1);
                 let delta_slots = (dx / tile_stride).round() as isize;
                 let target =
