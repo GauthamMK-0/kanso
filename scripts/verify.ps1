@@ -3,11 +3,14 @@
     Canonical one-command verification runner for Kanso (guards, lints, tests, build, and optional benchmarks).
 .PARAMETER Bench
     Also runs the release benchmark suite with budget checks (`scripts/run-benchmarks.ps1 -Mode quick -CheckBudgets`).
+.PARAMETER Coverage
+    Generates `target/coverage/lcov.info` via `cargo-llvm-cov` and enforces the >= 80% line-coverage gate on pure-Rust crates.
 .PARAMETER SkipBuild
     Skips the final `cargo build --workspace` step (tests and check still run).
 #>
 param(
     [switch]$Bench,
+    [switch]$Coverage,
     [switch]$SkipBuild
 )
 
@@ -67,6 +70,26 @@ try {
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     } else {
         Write-Host "[6/6] Skipped cargo build --workspace (-SkipBuild)." -ForegroundColor Yellow
+    }
+
+    if ($Coverage) {
+        Write-Host "[Coverage] Running cargo-llvm-cov (lcov.info + >= 80% pure-crate gate)..." -ForegroundColor Cyan
+        $covOk = $false
+        try {
+            $null = & cargo llvm-cov --version 2>$null
+            if ($LASTEXITCODE -eq 0) { $covOk = $true }
+        } catch {
+            $covOk = $false
+        }
+        if (-not $covOk) {
+            Write-Error "cargo-llvm-cov is not installed. Install with: cargo install cargo-llvm-cov; rustup component add llvm-tools-preview"
+            exit 1
+        }
+        New-Item -ItemType Directory -Force -Path (Join-Path $repoRoot "target\coverage") | Out-Null
+        cargo llvm-cov --workspace --lcov --output-path target/coverage/lcov.info
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        cargo llvm-cov report -p kanso-core -p kanso-taskbar -p kanso-notch -p kanso-indexer --fail-under-lines 80
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     }
 
     if ($Bench) {
