@@ -20,22 +20,22 @@ use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CW_USEDEFAULT, CreateIconIndirect, CreatePopupMenu, CreateWindowExW,
-    DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetClientRect,
-    GetCursorPos, GetWindowLongPtrW, GWL_EXSTYLE, GWLP_USERDATA, HICON, HMENU, HTCLIENT,
-    HTTRANSPARENT, ICON_BIG, ICON_SMALL, ICONINFO, IDC_ARROW, IsIconic, LoadCursorW, MF_CHECKED,
-    MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, MWMO_INPUTAVAILABLE,
-    MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW, PostMessageW, PostQuitMessage,
-    QS_ALLINPUT, RegisterClassExW, RegisterWindowMessageW, SW_HIDE, SW_RESTORE, SW_SHOW,
-    SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SendMessageW, SetForegroundWindow,
-    SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow, TPM_BOTTOMALIGN,
-    TPM_LEFTALIGN, TPM_RETURNCMD, TrackPopupMenuEx, TranslateMessage, WDA_EXCLUDEFROMCAPTURE,
-    WDA_NONE, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE,
-    WM_DPICHANGED, WM_ENDSESSION, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST,
-    WM_NULL, WM_QUIT, WM_RBUTTONUP, WM_SETICON, WM_SIZE, WM_USER, WNDCLASSEXW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT, WS_OVERLAPPEDWINDOW, WS_POPUP,
+    AdjustWindowRectEx, AppendMenuW, CW_USEDEFAULT, CreateIconIndirect, CreatePopupMenu,
+    CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW,
+    GetClientRect, GetCursorPos, GetWindowLongPtrW, GetWindowRect, GWL_EXSTYLE, GWLP_USERDATA,
+    HICON, HMENU, HTCLIENT, HTTRANSPARENT, ICON_BIG, ICON_SMALL, ICONINFO, IDC_ARROW, IsIconic,
+    LoadCursorW, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MINMAXINFO, MSG,
+    MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW, PostMessageW,
+    PostQuitMessage, QS_ALLINPUT, RegisterClassExW, RegisterWindowMessageW, SW_HIDE, SW_RESTORE,
+    SW_SHOW, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SendMessageW, SetForegroundWindow, SetWindowDisplayAffinity, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TrackPopupMenuEx,
+    TranslateMessage, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED,
+    WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_GETMINMAXINFO,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST, WM_NULL, WM_QUIT, WM_RBUTTONUP,
+    WM_SETICON, WM_SIZE, WM_USER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+    WS_OVERLAPPEDWINDOW, WS_POPUP,
 };
 use windows::core::{PCWSTR, Result as WinResult};
 
@@ -988,6 +988,7 @@ pub enum AppWindowEvent {
 
 struct AppWindowShared {
     scale: f32,
+    min_client_pt: Option<(f32, f32)>,
     tracking_leave: bool,
     releasing_capture: bool,
     events: Vec<AppWindowEvent>,
@@ -1051,6 +1052,7 @@ impl AppWindow {
 
             let shared_ptr = Box::into_raw(Box::new(RefCell::new(AppWindowShared {
                 scale,
+                min_client_pt: None,
                 tracking_leave: false,
                 releasing_capture: false,
                 events: Vec::new(),
@@ -1115,6 +1117,11 @@ impl AppWindow {
     #[must_use]
     pub fn scale(&self) -> f32 {
         self.shared().borrow().scale
+    }
+
+    /// Sets the minimum logical client size `(min_w_pt, min_h_pt)` enforced via `WM_GETMINMAXINFO`.
+    pub fn set_min_client_size_pt(&self, min_w_pt: f32, min_h_pt: f32) {
+        self.shared().borrow_mut().min_client_pt = Some((min_w_pt.max(1.0), min_h_pt.max(1.0)));
     }
 
     /// Brings the Studio window to the foreground, restoring it if minimized.
@@ -1202,6 +1209,56 @@ unsafe extern "system" fn app_wnd_proc(
         }
 
         match msg {
+            WM_GETMINMAXINFO => {
+                let (scale, min_client_pt) = {
+                    let st = shared.borrow();
+                    (st.scale, st.min_client_pt)
+                };
+                if let Some((min_w_pt, min_h_pt)) = min_client_pt
+                    && lparam.0 != 0
+                {
+                    let min_client_w = (min_w_pt * scale).ceil() as i32;
+                    let min_client_h = (min_h_pt * scale).ceil() as i32;
+                    let (mut win_rc, mut cli_rc) = (RECT::default(), RECT::default());
+                    let (nc_w, nc_h) = if GetWindowRect(hwnd, &mut win_rc).is_ok()
+                        && GetClientRect(hwnd, &mut cli_rc).is_ok()
+                        && cli_rc.right > cli_rc.left
+                        && cli_rc.bottom > cli_rc.top
+                    {
+                        (
+                            ((win_rc.right - win_rc.left) - (cli_rc.right - cli_rc.left)).max(0),
+                            ((win_rc.bottom - win_rc.top) - (cli_rc.bottom - cli_rc.top)).max(0),
+                        )
+                    } else {
+                        let mut adj = RECT {
+                            left: 0,
+                            top: 0,
+                            right: min_client_w,
+                            bottom: min_client_h,
+                        };
+                        if AdjustWindowRectEx(
+                            &mut adj,
+                            WS_OVERLAPPEDWINDOW,
+                            false,
+                            WS_EX_NOREDIRECTIONBITMAP,
+                        )
+                        .is_ok()
+                        {
+                            (
+                                ((adj.right - adj.left) - min_client_w).max(0),
+                                ((adj.bottom - adj.top) - min_client_h).max(0),
+                            )
+                        } else {
+                            (0, 0)
+                        }
+                    };
+                    let mmi = lparam.0 as *mut MINMAXINFO;
+                    (*mmi).ptMinTrackSize.x = min_client_w + nc_w;
+                    (*mmi).ptMinTrackSize.y = min_client_h + nc_h;
+                    return LRESULT(0);
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
             WM_SIZE => {
                 let (w, h) = lparam_u16_xy(lparam);
                 if w > 0 && h > 0 {
@@ -1645,5 +1702,34 @@ mod tests {
 
             populate_menu(HMENU::default(), &items);
         }
+    }
+
+    #[test]
+    fn app_window_enforces_min_client_size_via_wm_getminmaxinfo() {
+        let _guard = WIN32_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let app = AppWindow::new("Kanso MinMax Test", 940.0, 640.0, 1.0, true)
+            .expect("create AppWindow");
+        app.set_min_client_size_pt(760.0, 480.0);
+
+        let mut mmi = MINMAXINFO::default();
+        // SAFETY: Sending `WM_GETMINMAXINFO` with a valid stack `MINMAXINFO` to our own test HWND.
+        unsafe {
+            let _ = SendMessageW(
+                app.hwnd(),
+                WM_GETMINMAXINFO,
+                Some(WPARAM(0)),
+                Some(LPARAM((&raw mut mmi) as isize)),
+            );
+        }
+        assert!(
+            mmi.ptMinTrackSize.x >= 760,
+            "ptMinTrackSize.x {} < 760",
+            mmi.ptMinTrackSize.x
+        );
+        assert!(
+            mmi.ptMinTrackSize.y >= 480,
+            "ptMinTrackSize.y {} < 480",
+            mmi.ptMinTrackSize.y
+        );
     }
 }
