@@ -723,6 +723,161 @@ fn lparam_u16_xy(lp: LPARAM) -> (u32, u32) {
     (x, y)
 }
 
+/// Shared pointer/capture/leave event sink implemented by both `WindowShared` and `AppWindowShared`.
+trait PointerSink {
+    fn scale(&self) -> f32;
+    fn tracking_leave(&self) -> bool;
+    fn set_tracking_leave(&mut self, value: bool);
+    fn releasing_capture(&self) -> bool;
+    fn set_releasing_capture(&mut self, value: bool);
+    fn push_mouse_move(&mut self, x_pt: f32, y_pt: f32);
+    fn push_mouse_leave(&mut self);
+    fn push_left_down(&mut self, x_pt: f32, y_pt: f32);
+    fn push_left_up(&mut self, x_pt: f32, y_pt: f32);
+    fn push_capture_lost(&mut self);
+}
+
+impl PointerSink for WindowShared {
+    fn scale(&self) -> f32 {
+        self.scale
+    }
+    fn tracking_leave(&self) -> bool {
+        self.tracking_leave
+    }
+    fn set_tracking_leave(&mut self, value: bool) {
+        self.tracking_leave = value;
+    }
+    fn releasing_capture(&self) -> bool {
+        self.releasing_capture
+    }
+    fn set_releasing_capture(&mut self, value: bool) {
+        self.releasing_capture = value;
+    }
+    fn push_mouse_move(&mut self, x_pt: f32, y_pt: f32) {
+        self.events.push(OverlayEvent::MouseMove { x_pt, y_pt });
+    }
+    fn push_mouse_leave(&mut self) {
+        self.events.push(OverlayEvent::MouseLeave);
+    }
+    fn push_left_down(&mut self, x_pt: f32, y_pt: f32) {
+        self.events.push(OverlayEvent::LeftDown { x_pt, y_pt });
+    }
+    fn push_left_up(&mut self, x_pt: f32, y_pt: f32) {
+        self.events.push(OverlayEvent::LeftUp { x_pt, y_pt });
+    }
+    fn push_capture_lost(&mut self) {
+        self.events.push(OverlayEvent::CaptureLost);
+    }
+}
+
+impl PointerSink for AppWindowShared {
+    fn scale(&self) -> f32 {
+        self.scale
+    }
+    fn tracking_leave(&self) -> bool {
+        self.tracking_leave
+    }
+    fn set_tracking_leave(&mut self, value: bool) {
+        self.tracking_leave = value;
+    }
+    fn releasing_capture(&self) -> bool {
+        self.releasing_capture
+    }
+    fn set_releasing_capture(&mut self, value: bool) {
+        self.releasing_capture = value;
+    }
+    fn push_mouse_move(&mut self, x_pt: f32, y_pt: f32) {
+        self.events.push(AppWindowEvent::MouseMove { x_pt, y_pt });
+    }
+    fn push_mouse_leave(&mut self) {
+        self.events.push(AppWindowEvent::MouseLeave);
+    }
+    fn push_left_down(&mut self, x_pt: f32, y_pt: f32) {
+        self.events.push(AppWindowEvent::LeftDown { x_pt, y_pt });
+    }
+    fn push_left_up(&mut self, x_pt: f32, y_pt: f32) {
+        self.events.push(AppWindowEvent::LeftUp { x_pt, y_pt });
+    }
+    fn push_capture_lost(&mut self) {
+        self.events.push(AppWindowEvent::CaptureLost);
+    }
+}
+
+/// Unified pointer, mouse-leave, and capture state machine shared by `wnd_proc` and `app_wnd_proc`.
+///
+/// Enforces Invariant #6 (`releasing_capture` guard around `ReleaseCapture()`) and drops all
+/// `RefCell` borrows BEFORE invoking Win32 APIs that can synchronously re-enter the window proc.
+unsafe fn handle_pointer_message<S: PointerSink>(
+    hwnd: HWND,
+    msg: u32,
+    lparam: LPARAM,
+    shared: &RefCell<S>,
+) -> Option<LRESULT> {
+    // SAFETY: Caller invokes this from `wnd_proc` / `app_wnd_proc` with a live `hwnd` and
+    // `shared` state; no `RefCell` borrow is held across any re-entrant Win32 call.
+    unsafe {
+        match msg {
+            WM_MOUSEMOVE => {
+                let (cx, cy) = lparam_xy(lparam);
+                let need_track = {
+                    let mut st = shared.borrow_mut();
+                    let scale = st.scale();
+                    st.push_mouse_move(cx as f32 / scale, cy as f32 / scale);
+                    !st.tracking_leave()
+                };
+                if need_track {
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    if TrackMouseEvent(&mut tme).is_ok() {
+                        shared.borrow_mut().set_tracking_leave(true);
+                    }
+                }
+                Some(LRESULT(0))
+            }
+            WM_MOUSELEAVE => {
+                let mut st = shared.borrow_mut();
+                st.set_tracking_leave(false);
+                st.push_mouse_leave();
+                Some(LRESULT(0))
+            }
+            WM_LBUTTONDOWN => {
+                let (cx, cy) = lparam_xy(lparam);
+                SetCapture(hwnd);
+                let mut st = shared.borrow_mut();
+                let scale = st.scale();
+                st.push_left_down(cx as f32 / scale, cy as f32 / scale);
+                Some(LRESULT(0))
+            }
+            WM_LBUTTONUP => {
+                let (cx, cy) = lparam_xy(lparam);
+                shared.borrow_mut().set_releasing_capture(true);
+                let _ = ReleaseCapture();
+                let mut st = shared.borrow_mut();
+                st.set_releasing_capture(false);
+                let scale = st.scale();
+                st.push_left_up(cx as f32 / scale, cy as f32 / scale);
+                Some(LRESULT(0))
+            }
+            WM_CAPTURECHANGED => {
+                let mut st = shared.borrow_mut();
+                if !st.releasing_capture() {
+                    st.push_capture_lost();
+                }
+                Some(LRESULT(0))
+            }
+            WM_CANCELMODE => {
+                shared.borrow_mut().push_capture_lost();
+                Some(LRESULT(0))
+            }
+            _ => None,
+        }
+    }
+}
+
 unsafe extern "system" fn wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -743,6 +898,10 @@ unsafe extern "system" fn wnd_proc(
             return LRESULT(0);
         }
 
+        if let Some(res) = handle_pointer_message(hwnd, msg, lparam, shared) {
+            return res;
+        }
+
         match msg {
             WM_NCHITTEST => {
                 let (sx, sy) = lparam_xy(lparam);
@@ -759,69 +918,6 @@ unsafe extern "system" fn wnd_proc(
                 } else {
                     LRESULT(HTTRANSPARENT as isize)
                 }
-            }
-            WM_MOUSEMOVE => {
-                let (cx, cy) = lparam_xy(lparam);
-                let need_track = {
-                    let mut st = shared.borrow_mut();
-                    let x_pt = cx as f32 / st.scale;
-                    let y_pt = cy as f32 / st.scale;
-                    st.events.push(OverlayEvent::MouseMove { x_pt, y_pt });
-                    !st.tracking_leave
-                };
-                // Drop `RefCell` borrow BEFORE calling `TrackMouseEvent` to prevent re-entrant panics,
-                // and only mark `tracking_leave = true` if registration succeeded.
-                if need_track {
-                    let mut tme = TRACKMOUSEEVENT {
-                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                        dwFlags: TME_LEAVE,
-                        hwndTrack: hwnd,
-                        dwHoverTime: 0,
-                    };
-                    if TrackMouseEvent(&mut tme).is_ok() {
-                        shared.borrow_mut().tracking_leave = true;
-                    }
-                }
-                LRESULT(0)
-            }
-            WM_MOUSELEAVE => {
-                let mut st = shared.borrow_mut();
-                st.tracking_leave = false;
-                st.events.push(OverlayEvent::MouseLeave);
-                LRESULT(0)
-            }
-            WM_LBUTTONDOWN => {
-                let (cx, cy) = lparam_xy(lparam);
-                SetCapture(hwnd);
-                let mut st = shared.borrow_mut();
-                let x_pt = cx as f32 / st.scale;
-                let y_pt = cy as f32 / st.scale;
-                st.events.push(OverlayEvent::LeftDown { x_pt, y_pt });
-                LRESULT(0)
-            }
-            WM_LBUTTONUP => {
-                let (cx, cy) = lparam_xy(lparam);
-                // Suppress the synchronous `WM_CAPTURECHANGED` triggered by our own `ReleaseCapture()`
-                // so normal clicks never inject a spurious `CaptureLost` ahead of `LeftUp`.
-                shared.borrow_mut().releasing_capture = true;
-                let _ = ReleaseCapture();
-                let mut st = shared.borrow_mut();
-                st.releasing_capture = false;
-                let x_pt = cx as f32 / st.scale;
-                let y_pt = cy as f32 / st.scale;
-                st.events.push(OverlayEvent::LeftUp { x_pt, y_pt });
-                LRESULT(0)
-            }
-            WM_CAPTURECHANGED => {
-                let mut st = shared.borrow_mut();
-                if !st.releasing_capture {
-                    st.events.push(OverlayEvent::CaptureLost);
-                }
-                LRESULT(0)
-            }
-            WM_CANCELMODE => {
-                shared.borrow_mut().events.push(OverlayEvent::CaptureLost);
-                LRESULT(0)
             }
             WM_RBUTTONUP => {
                 let (cx, cy) = lparam_xy(lparam);
@@ -1101,68 +1197,11 @@ unsafe extern "system" fn app_wnd_proc(
         }
         let shared = &*ptr;
 
+        if let Some(res) = handle_pointer_message(hwnd, msg, lparam, shared) {
+            return res;
+        }
+
         match msg {
-            WM_MOUSEMOVE => {
-                let (cx, cy) = lparam_xy(lparam);
-                let need_track = {
-                    let mut st = shared.borrow_mut();
-                    let x_pt = cx as f32 / st.scale;
-                    let y_pt = cy as f32 / st.scale;
-                    st.events.push(AppWindowEvent::MouseMove { x_pt, y_pt });
-                    !st.tracking_leave
-                };
-                if need_track {
-                    let mut tme = TRACKMOUSEEVENT {
-                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                        dwFlags: TME_LEAVE,
-                        hwndTrack: hwnd,
-                        dwHoverTime: 0,
-                    };
-                    if TrackMouseEvent(&mut tme).is_ok() {
-                        shared.borrow_mut().tracking_leave = true;
-                    }
-                }
-                LRESULT(0)
-            }
-            WM_MOUSELEAVE => {
-                let mut st = shared.borrow_mut();
-                st.tracking_leave = false;
-                st.events.push(AppWindowEvent::MouseLeave);
-                LRESULT(0)
-            }
-            WM_LBUTTONDOWN => {
-                let (cx, cy) = lparam_xy(lparam);
-                SetCapture(hwnd);
-                let mut st = shared.borrow_mut();
-                let x_pt = cx as f32 / st.scale;
-                let y_pt = cy as f32 / st.scale;
-                st.events.push(AppWindowEvent::LeftDown { x_pt, y_pt });
-                LRESULT(0)
-            }
-            WM_LBUTTONUP => {
-                let (cx, cy) = lparam_xy(lparam);
-                // Suppress the synchronous `WM_CAPTURECHANGED` triggered by our own `ReleaseCapture()`
-                // so normal Studio clicks never wipe `pressed_id` before `LeftUp` arrives.
-                shared.borrow_mut().releasing_capture = true;
-                let _ = ReleaseCapture();
-                let mut st = shared.borrow_mut();
-                st.releasing_capture = false;
-                let x_pt = cx as f32 / st.scale;
-                let y_pt = cy as f32 / st.scale;
-                st.events.push(AppWindowEvent::LeftUp { x_pt, y_pt });
-                LRESULT(0)
-            }
-            WM_CAPTURECHANGED => {
-                let mut st = shared.borrow_mut();
-                if !st.releasing_capture {
-                    st.events.push(AppWindowEvent::CaptureLost);
-                }
-                LRESULT(0)
-            }
-            WM_CANCELMODE => {
-                shared.borrow_mut().events.push(AppWindowEvent::CaptureLost);
-                LRESULT(0)
-            }
             WM_SIZE => {
                 let (w, h) = lparam_u16_xy(lparam);
                 if w > 0 && h > 0 {
