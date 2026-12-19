@@ -60,8 +60,9 @@ const CMD_ENTRY_MOVE_RIGHT: u32 = 2006;
 
 /// On-demand **Kanso Studio** window state; dropped completely (`0 MB` idle RAM) when closed.
 struct StudioHost {
-    window: AppWindow,
+    /// Declared BEFORE `window` so D3D11/Direct2D/DirectComposition targets release before `DestroyWindow`.
     renderer: D2dOverlayRenderer,
+    window: AppWindow,
     state: StudioInteractionState,
     width_pt: f32,
     height_pt: f32,
@@ -128,8 +129,9 @@ impl StudioHost {
 
 /// Top-center morphing **Kanso Notch** overlay host (NotchPixel + MacBook Island).
 struct NotchHost {
-    window: OverlayWindow,
+    /// Declared BEFORE `window` so D3D11/Direct2D/DirectComposition targets release before `DestroyWindow`.
     renderer: D2dOverlayRenderer,
+    window: OverlayWindow,
     controller: NotchController,
     input: NotchInteractionState,
     spring_w: Spring,
@@ -278,12 +280,16 @@ impl NotchHost {
         }
         let (_, _, pw, ph, pscale) = self.last_bounds;
         let size_or_scale_changed = (w, h, scale_i) != (pw, ph, pscale);
-        self.last_bounds = next;
         self.canvas_w_pt = cw;
         self.canvas_h_pt = ch;
         self.window.set_bounds(x, y, w, h, monitor.scale);
-        if size_or_scale_changed {
-            let _ = self.renderer.resize(w as u32, h as u32, monitor.scale);
+        let resize_ok = if size_or_scale_changed {
+            self.renderer.resize(w as u32, h as u32, monitor.scale).is_ok()
+        } else {
+            true
+        };
+        if resize_ok {
+            self.last_bounds = next;
         }
         self.capture_backdrop_if_glass(cfg, bar_cfg, monitor);
         self.dirty = true;
@@ -2434,11 +2440,10 @@ fn reposition_overlay_and_recapture(
     }
     let (_, _, prev_w, prev_h, prev_scale_i) = *last_overlay_bounds;
     let size_or_scale_changed = (w, h, scale_i) != (prev_w, prev_h, prev_scale_i);
-    *last_overlay_bounds = next_bounds;
     *canvas_w_pt = cw;
     *canvas_h_pt = ch;
 
-    if !cfg.hide_in_screenshots {
+    let resize_ok = if !cfg.hide_in_screenshots {
         // Hide overlay briefly before recapturing the new edge strip so it never captures itself,
         // and reposition + resize BEFORE showing again so the bar never flashes at the old edge.
         window.set_visible(false);
@@ -2454,15 +2459,23 @@ fn reposition_overlay_and_recapture(
             *uploaded_backdrop_gen = bd.generation;
         }
         window.set_bounds(x, y, w, h, monitor.scale);
-        if size_or_scale_changed {
-            let _ = renderer.resize(w as u32, h as u32, monitor.scale);
-        }
+        let ok = if size_or_scale_changed {
+            renderer.resize(w as u32, h as u32, monitor.scale).is_ok()
+        } else {
+            true
+        };
         window.set_visible(bar_visible);
+        ok
     } else {
         window.set_bounds(x, y, w, h, monitor.scale);
         if size_or_scale_changed {
-            let _ = renderer.resize(w as u32, h as u32, monitor.scale);
+            renderer.resize(w as u32, h as u32, monitor.scale).is_ok()
+        } else {
+            true
         }
+    };
+    if resize_ok {
+        *last_overlay_bounds = next_bounds;
     }
 }
 
