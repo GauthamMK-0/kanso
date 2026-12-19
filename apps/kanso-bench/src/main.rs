@@ -33,7 +33,7 @@ use kanso_win32::{
     downsample_rgba_box, is_process_elevated, logical_cpu_count, sample_process_resources,
 };
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BenchMode {
     Quick,
     Standard,
@@ -74,6 +74,7 @@ impl BenchMode {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
 struct CliArgs {
     mode: BenchMode,
     json_path: Option<PathBuf>,
@@ -82,7 +83,7 @@ struct CliArgs {
     skip_gpu: bool,
 }
 
-fn parse_args() -> CliArgs {
+fn parse_args_from<'a>(raw_iter: impl IntoIterator<Item = &'a str>) -> Result<CliArgs, String> {
     let mut args = CliArgs {
         mode: BenchMode::Standard,
         json_path: None,
@@ -91,10 +92,10 @@ fn parse_args() -> CliArgs {
         skip_gpu: false,
     };
 
-    let raw: Vec<String> = std::env::args().skip(1).collect();
+    let raw: Vec<&str> = raw_iter.into_iter().collect();
     let mut i = 0usize;
     while i < raw.len() {
-        match raw[i].as_str() {
+        match raw[i] {
             "--quick" => {
                 args.mode = BenchMode::Quick;
                 i += 1;
@@ -116,26 +117,36 @@ fn parse_args() -> CliArgs {
                 i += 1;
             }
             "--json" if i + 1 < raw.len() => {
-                args.json_path = Some(PathBuf::from(&raw[i + 1]));
+                args.json_path = Some(PathBuf::from(raw[i + 1]));
                 i += 2;
             }
             "--release-dir" if i + 1 < raw.len() => {
-                args.release_dir = PathBuf::from(&raw[i + 1]);
+                args.release_dir = PathBuf::from(raw[i + 1]);
                 i += 2;
             }
-            "--help" | "-h" => {
-                println!(
-                    "kanso-bench [--quick|--standard|--full] [--json PATH] [--check-budgets] [--release-dir PATH] [--skip-gpu]"
-                );
-                std::process::exit(0);
-            }
             other => {
-                eprintln!("Unknown argument: {other}");
-                std::process::exit(2);
+                return Err(format!("Unknown argument: {other}"));
             }
         }
     }
-    args
+    Ok(args)
+}
+
+fn parse_args() -> CliArgs {
+    let raw: Vec<String> = std::env::args().skip(1).collect();
+    if raw.iter().any(|a| a == "--help" || a == "-h") {
+        println!(
+            "kanso-bench [--quick|--standard|--full] [--json PATH] [--check-budgets] [--release-dir PATH] [--skip-gpu]"
+        );
+        std::process::exit(0);
+    }
+    match parse_args_from(raw.iter().map(String::as_str)) {
+        Ok(args) => args,
+        Err(msg) => {
+            eprintln!("{msg}");
+            std::process::exit(2);
+        }
+    }
 }
 
 #[inline]
@@ -879,5 +890,74 @@ fn main() {
     if args.check_budgets && !all_passed {
         eprintln!("\nResource budget check FAILED.");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_args_from_handles_all_modes_flags_and_errors() {
+        let def = parse_args_from(std::iter::empty()).expect("default args");
+        assert_eq!(def.mode, BenchMode::Standard);
+        assert!(!def.check_budgets);
+        assert!(!def.skip_gpu);
+        assert_eq!(def.json_path, None);
+
+        let full = parse_args_from([
+            "--full",
+            "--check-budgets",
+            "--skip-gpu",
+            "--json",
+            "out/report.json",
+            "--release-dir",
+            "custom/release",
+        ])
+        .expect("full args");
+        assert_eq!(full.mode, BenchMode::Full);
+        assert!(full.check_budgets);
+        assert!(full.skip_gpu);
+        assert_eq!(full.json_path, Some(PathBuf::from("out/report.json")));
+        assert_eq!(full.release_dir, PathBuf::from("custom/release"));
+
+        let quick = parse_args_from(["--quick"]).expect("quick");
+        assert_eq!(quick.mode, BenchMode::Quick);
+        assert_eq!(quick.mode.as_str(), "quick");
+        assert_eq!(quick.mode.index_entries(), 50_000);
+        assert_eq!(quick.mode.gpu_frames(), 20);
+        assert_eq!(quick.mode.watch_ms(), 500);
+        assert_eq!(BenchMode::Standard.as_str(), "standard");
+        assert_eq!(BenchMode::Full.as_str(), "full");
+
+        assert!(parse_args_from(["--unknown-flag"]).is_err());
+        assert!(parse_args_from(["--json"]).is_err());
+        assert!(parse_args_from(["--release-dir"]).is_err());
+    }
+
+    #[test]
+    fn percentile_and_byte_helpers_handle_empty_and_boundary_inputs() {
+        assert_eq!(percentile_us(&[], 0.50), 0.0);
+        assert_eq!(percentile_us(&[42.0], 0.95), 42.0);
+        let samples = [10.0, 20.0, 30.0, 40.0, 50.0];
+        assert_eq!(percentile_us(&samples, 0.0), 10.0);
+        assert_eq!(percentile_us(&samples, 0.50), 30.0);
+        assert_eq!(percentile_us(&samples, 1.0), 50.0);
+        assert_eq!(percentile_us(&samples, 2.0), 50.0);
+
+        assert!((mb(1024 * 1024) - 1.0).abs() < 1e-6);
+        assert!((mb_i64(-(2 * 1024 * 1024)) + 2.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn bench_ui_tree_builders_produce_valid_layouts() {
+        let entries = sample_taskbar_entries();
+        let bar = build_bench_taskbar_tree(&entries, 1920.0, 92.0);
+        let bar_layout = compute_layout(&bar, 1920.0, 92.0);
+        assert!(!bar_layout.commands.is_empty());
+
+        let studio = build_bench_studio_tree(1, 940.0, 640.0);
+        let studio_layout = compute_layout(&studio, 940.0, 640.0);
+        assert!(!studio_layout.commands.is_empty());
     }
 }

@@ -529,3 +529,121 @@ impl LiquidGlassPass {
         true
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kanso_core::RgbaColor;
+    use windows::Win32::Foundation::HMODULE;
+    use windows::Win32::Graphics::Direct3D::{
+        D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_11_0,
+    };
+    use windows::Win32::Graphics::Direct3D11::{
+        D3D11_BIND_RENDER_TARGET, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION,
+        D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11CreateDevice,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+
+    #[test]
+    fn glass_constants_satisfy_d3d11_16_byte_alignment() {
+        assert_eq!(std::mem::size_of::<GlassConstants>() % 16, 0);
+        assert_eq!(std::mem::size_of::<GlassConstants>(), 128);
+    }
+
+    #[test]
+    fn liquid_glass_pass_handles_missing_backdrop_invalid_uploads_and_scissor_draw() {
+        let levels = [D3D_FEATURE_LEVEL_11_0];
+        let mut dev = None;
+        let mut ctx = None;
+        // SAFETY: Creating a headless D3D11 device (hardware or WARP fallback) for unit testing.
+        let created = unsafe {
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                Some(&levels),
+                D3D11_SDK_VERSION,
+                Some(&mut dev),
+                None,
+                Some(&mut ctx),
+            )
+            .or_else(|_| {
+                D3D11CreateDevice(
+                    None,
+                    D3D_DRIVER_TYPE_WARP,
+                    HMODULE::default(),
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                    Some(&levels),
+                    D3D11_SDK_VERSION,
+                    Some(&mut dev),
+                    None,
+                    Some(&mut ctx),
+                )
+            })
+        };
+        assert!(created.is_ok(), "D3D11 device creation must succeed");
+        let dev = dev.expect("d3d device");
+        let ctx = ctx.expect("d3d context");
+
+        let mut pass = LiquidGlassPass::new(&dev, &ctx).expect("HLSL LiquidGlassPass init");
+
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: 128,
+            Height: 64,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let mut tex = None;
+        let mut rtv = None;
+        // SAFETY: Valid D3D11 texture and RTV creation on our test device.
+        unsafe {
+            dev.CreateTexture2D(&desc, None, Some(&mut tex)).expect("rtv tex");
+            dev.CreateRenderTargetView(tex.as_ref().unwrap(), None, Some(&mut rtv))
+                .expect("rtv");
+        }
+        let rtv = rtv.expect("rtv");
+
+        let pill = (
+            Rect::new(10.0, 8.0, 100.0, 44.0),
+            16.0,
+            GlassAppearance {
+                blur_sigma_pt: 5.0,
+                bevel_pt: 14.0,
+                refraction: 0.7,
+                dispersion: 0.25,
+                vibrancy: 1.15,
+                tint: RgbaColor::new(20, 24, 34, 150),
+                specular_rim: RgbaColor::new(255, 255, 255, 110),
+                border: RgbaColor::new(255, 255, 255, 44),
+                border_width: 1.0,
+                shadow_alpha: 0.35,
+                is_dark: true,
+            },
+        );
+
+        // LiquidGlassPass seeds a built-in ambient fallback backdrop so pills are never invisible.
+        assert!(pass.draw_pills(&ctx, &rtv, 128, 64, 128.0, 64.0, 0.0, 1.0, &[pill]));
+
+        // Invalid/zero/truncated backdrop uploads must be ignored cleanly without clearing fallback.
+        pass.upload_backdrop(&dev, &ctx, 0, 32, &[0u8; 64]);
+        pass.upload_backdrop(&dev, &ctx, 32, 0, &[0u8; 64]);
+        pass.upload_backdrop(&dev, &ctx, 32, 32, &[0u8; 16]);
+        assert!(pass.draw_pills(&ctx, &rtv, 128, 64, 128.0, 64.0, 0.0, 1.0, &[pill]));
+
+        // Valid backdrop upload enables drawing (empty pills, zero opacity, nominal, and offscreen).
+        let bgra = vec![0x80u8; 64 * 32 * 4];
+        pass.upload_backdrop(&dev, &ctx, 64, 32, &bgra);
+        assert!(pass.draw_pills(&ctx, &rtv, 128, 64, 128.0, 64.0, 0.0, 1.0, &[]));
+        assert!(pass.draw_pills(&ctx, &rtv, 128, 64, 128.0, 64.0, 0.0, 0.0, &[pill]));
+        assert!(pass.draw_pills(&ctx, &rtv, 128, 64, 128.0, 64.0, 0.0, 1.0, &[pill]));
+        let offscreen = (Rect::new(-500.0, -500.0, 40.0, 40.0), 8.0, pill.2);
+        assert!(pass.draw_pills(&ctx, &rtv, 128, 64, 128.0, 64.0, 0.0, 1.0, &[offscreen]));
+    }
+}

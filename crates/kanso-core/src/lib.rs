@@ -2,6 +2,14 @@
 //!
 //! Provides shared color primitives ([`RgbaColor`], [`ThemeAccent`]), module reporting
 //! ([`ApplyReport`]), and the [`CustomizerModule`] lifecycle trait.
+//!
+//! ```
+//! use kanso_core::RgbaColor;
+//!
+//! let c = RgbaColor::rgb(56, 189, 248).with_alpha(0.5);
+//! assert_eq!(c.r, 56);
+//! assert_eq!(c.a, 128);
+//! ```
 
 /// Straight-alpha 8-bit RGBA color with conversion to Win32 `ABGR`, `COLORREF`, and normalized floats.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

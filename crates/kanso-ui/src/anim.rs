@@ -59,7 +59,11 @@ impl Spring {
             self.velocity = 0.0;
             return false;
         }
-        let dt = dt_sec.clamp(0.001, 0.033);
+        let dt = if dt_sec.is_finite() {
+            dt_sec.clamp(0.001, 0.033)
+        } else {
+            0.016
+        };
         // Semi-implicit Euler integration (two substeps for crisp high-stiffness stability).
         let sub_dt = dt * 0.5;
         for _ in 0..2 {
@@ -122,5 +126,20 @@ mod tests {
         // Both directions should settle smoothly within comparable frame counts (~15..45 frames).
         assert!((12..=50).contains(&reveal_frames), "reveal_frames={reveal_frames}");
         assert!((12..=50).contains(&hide_frames), "hide_frames={hide_frames}");
+    }
+
+    #[test]
+    fn spring_step_handles_nan_and_infinity_dt_safely() {
+        let mut s = Spring::snappy(0.0);
+        s.set_target(1.0);
+        for dt in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -1.0, 0.0] {
+            let _ = s.step(dt);
+            assert!(s.value.is_finite(), "spring value poisoned by dt={dt}");
+            assert!(s.velocity.is_finite(), "spring velocity poisoned by dt={dt}");
+        }
+        for _ in 0..120 {
+            s.step(1.0 / 60.0);
+        }
+        assert!((s.value - 1.0).abs() < 1e-3);
     }
 }

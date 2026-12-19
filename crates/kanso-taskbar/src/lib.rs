@@ -4,6 +4,14 @@
 //! themes ([`BarTheme`]), Liquid/Frozen Glass optical materials ([`GlassStyle`], [`GlassParams`]),
 //! positioning ([`BarPosition`]), configuration ([`ReplacementTaskbarConfig`]),
 //! and live pinned + running window merging ([`merge_taskbar_entries`]).
+//!
+//! ```
+//! use kanso_taskbar::{BarLayout, ReplacementTaskbarConfig};
+//!
+//! let cfg = ReplacementTaskbarConfig::default();
+//! assert_eq!(cfg.layout, BarLayout::SplitIslands);
+//! assert!(cfg.effective_margin() > 0.0);
+//! ```
 
 use kanso_core::RgbaColor;
 use kanso_win32::{DesktopWindow, MonitorGeometry, PinnedShortcut};
