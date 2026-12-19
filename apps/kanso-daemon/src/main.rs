@@ -78,6 +78,7 @@ impl StudioHost {
         let initial_scale = monitor.scale.max(1.0);
         let dark = cfg.theme != BarTheme::DaylightGlass;
         let window = AppWindow::new("Kanso Studio", 940.0, 640.0, initial_scale, dark).ok()?;
+        window.set_min_client_size_pt(STUDIO_MIN_WIDTH_PT, STUDIO_MIN_HEIGHT_PT);
         let scale = window.scale();
         let (w_px, h_px) = window.client_size_px();
         let renderer = D2dOverlayRenderer::new(window.hwnd(), w_px, h_px, scale).ok()?;
@@ -85,8 +86,8 @@ impl StudioHost {
             window,
             renderer,
             state: StudioInteractionState::default(),
-            width_pt: (w_px as f32 / scale).max(STUDIO_MIN_WIDTH_PT),
-            height_pt: (h_px as f32 / scale).max(STUDIO_MIN_HEIGHT_PT),
+            width_pt: (w_px as f32 / scale).max(1.0),
+            height_pt: (h_px as f32 / scale).max(1.0),
             scale,
             last_layout: LayoutResult::default(),
             dirty: true,
@@ -2146,16 +2147,16 @@ fn main() {
                         close_studio_now = true;
                     }
                     AppWindowEvent::Resized { width_px, height_px } => {
-                        st.width_pt = (width_px as f32 / st.scale).max(STUDIO_MIN_WIDTH_PT);
-                        st.height_pt = (height_px as f32 / st.scale).max(STUDIO_MIN_HEIGHT_PT);
+                        st.width_pt = (width_px as f32 / st.scale).max(1.0);
+                        st.height_pt = (height_px as f32 / st.scale).max(1.0);
                         let _ = st.renderer.resize(width_px, height_px, st.scale);
                         st.dirty = true;
                     }
                     AppWindowEvent::DpiChanged { scale } => {
                         st.scale = scale;
                         let (w_px, h_px) = st.window.client_size_px();
-                        st.width_pt = (w_px as f32 / scale).max(STUDIO_MIN_WIDTH_PT);
-                        st.height_pt = (h_px as f32 / scale).max(STUDIO_MIN_HEIGHT_PT);
+                        st.width_pt = (w_px as f32 / scale).max(1.0);
+                        st.height_pt = (h_px as f32 / scale).max(1.0);
                         let _ = st.renderer.resize(w_px, h_px, scale);
                         st.dirty = true;
                     }
@@ -2495,6 +2496,12 @@ struct StudioEffectCtx<'a> {
     quit_from_studio: &'a mut bool,
 }
 
+/// Returns `true` when editing taskbar glass/theme settings must also repaint the Dynamic Notch
+/// (because `NotchSurface::LiquidGlass` derives its optical parameters from `bar_cfg`).
+fn should_dirty_notch_on_bar_config_change(config_changed: bool, notch_cfg: &NotchConfig) -> bool {
+    config_changed && notch_cfg.enabled && notch_cfg.surface == NotchSurface::LiquidGlass
+}
+
 fn sync_notch_side_effects(ctx: &mut StudioEffectCtx<'_>) {
     let notch_active = ctx.notch_cfg.enabled && ctx.cfg.position != BarPosition::Top;
     ctx.notch_hotkey_enabled.store(
@@ -2593,6 +2600,10 @@ fn apply_studio_side_effects(act: &studio_view::StudioAction, ctx: &mut StudioEf
         if let Some(ref mut n) = ctx.notch {
             n.dirty = true;
         }
+    } else if should_dirty_notch_on_bar_config_change(act.config_changed, ctx.notch_cfg)
+        && let Some(ref mut n) = ctx.notch
+    {
+        n.dirty = true;
     }
     if act.sync_shell {
         ctx.shell_sync.request(ctx.cfg, false);
@@ -3057,5 +3068,23 @@ mod tests {
 
         let empty = parse_cli_args(std::iter::empty());
         assert!(!empty.open_studio && !empty.no_notch && !empty.restore && !empty.no_watchdog);
+    }
+
+    #[test]
+    fn issue86_bar_glass_edits_dirty_enabled_liquid_glass_notch_only() {
+        let mut notch = NotchConfig {
+            enabled: true,
+            surface: NotchSurface::LiquidGlass,
+            ..NotchConfig::default()
+        };
+        assert!(should_dirty_notch_on_bar_config_change(true, &notch));
+        assert!(!should_dirty_notch_on_bar_config_change(false, &notch));
+
+        notch.surface = NotchSurface::Obsidian;
+        assert!(!should_dirty_notch_on_bar_config_change(true, &notch));
+
+        notch.surface = NotchSurface::LiquidGlass;
+        notch.enabled = false;
+        assert!(!should_dirty_notch_on_bar_config_change(true, &notch));
     }
 }
