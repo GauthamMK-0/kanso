@@ -608,35 +608,29 @@ pub fn compute_window_region_rects(
     collapse_contained_rects(raw)
 }
 
-/// Drops any rectangle strictly contained within (or duplicate of) another rectangle so
+/// Drops any rectangle contained within an already-kept larger rectangle so
 /// `CreateRectRgn` / `CombineRgn` only processes minimal outer island/tooltip hulls.
+///
+/// Sorts by descending area and checks containment strictly against already-`kept` rectangles,
+/// which is acyclic by construction and guarantees no hull is ever dropped by epsilon cycles.
 #[must_use]
-pub fn collapse_contained_rects(rects: Vec<kanso_ui::Rect>) -> Vec<kanso_ui::Rect> {
+pub fn collapse_contained_rects(mut rects: Vec<kanso_ui::Rect>) -> Vec<kanso_ui::Rect> {
+    rects.sort_by(|a, b| (b.w * b.h).total_cmp(&(a.w * a.h)));
     let mut kept: Vec<kanso_ui::Rect> = Vec::with_capacity(rects.len().min(6));
-    'outer: for (i, &a) in rects.iter().enumerate() {
+    for a in rects {
         let a_r = a.x + a.w;
         let a_b = a.y + a.h;
-        for (j, &b) in rects.iter().enumerate() {
-            if i == j {
-                continue;
-            }
+        let covered = kept.iter().any(|b| {
             let b_r = b.x + b.w;
             let b_b = b.y + b.h;
-            let contained = a.x >= b.x - 0.01
+            a.x >= b.x - 0.01
                 && a.y >= b.y - 0.01
                 && a_r <= b_r + 0.01
-                && a_b <= b_b + 0.01;
-            if contained {
-                let identical = (a.x - b.x).abs() <= 0.01
-                    && (a.y - b.y).abs() <= 0.01
-                    && (a.w - b.w).abs() <= 0.01
-                    && (a.h - b.h).abs() <= 0.01;
-                if !identical || j < i {
-                    continue 'outer;
-                }
-            }
+                && a_b <= b_b + 0.01
+        });
+        if !covered {
+            kept.push(a);
         }
-        kept.push(a);
     }
     kept
 }
@@ -926,5 +920,59 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn collapse_contained_rects_never_drops_epsilon_close_or_chained_hulls() {
+        use kanso_ui::Rect;
+
+        let is_covered = |r: Rect, kept: &[Rect]| {
+            kept.iter().any(|k| {
+                r.x >= k.x - 0.01
+                    && r.y >= k.y - 0.01
+                    && (r.x + r.w) <= (k.x + k.w) + 0.01
+                    && (r.y + r.h) <= (k.y + k.h) + 0.01
+            })
+        };
+
+        // Exact issue #64 counterexample: opposite-edge 0.008 pt delta caused mutual containment
+        // with |w_a - w_b| = 0.016 > 0.01, previously dropping BOTH rects.
+        let a = Rect::new(10.0, 10.0, 100.0, 50.0);
+        let b = Rect::new(10.008, 10.0, 99.984, 50.0);
+        for input in [vec![a, b], vec![b, a]] {
+            let kept = collapse_contained_rects(input.clone());
+            assert_eq!(kept.len(), 1, "expected larger outer hull to survive: {kept:?}");
+            assert_eq!(kept[0], a);
+            for r in input {
+                assert!(is_covered(r, &kept), "rect {r:?} not covered by {kept:?}");
+            }
+        }
+
+        // 3-rectangle epsilon chain: shifting by 0.008 pt per step must remain non-empty
+        // and cover every input rectangle.
+        let r1 = Rect::new(20.0, 10.0, 100.0, 48.0);
+        let r2 = Rect::new(20.008, 10.0, 99.992, 48.0);
+        let r3 = Rect::new(20.016, 10.0, 99.984, 48.0);
+        let chain = vec![r3, r2, r1];
+        let kept_chain = collapse_contained_rects(chain.clone());
+        assert!(!kept_chain.is_empty());
+        for r in chain {
+            assert!(
+                is_covered(r, &kept_chain),
+                "chain rect {r:?} not covered by {kept_chain:?}"
+            );
+        }
+
+        // Disjoint islands and strict child containment work cleanly.
+        let island_l = Rect::new(0.0, 0.0, 120.0, 52.0);
+        let child_l = Rect::new(10.0, 6.0, 40.0, 40.0);
+        let island_r = Rect::new(500.0, 0.0, 140.0, 52.0);
+        let kept_islands = collapse_contained_rects(vec![child_l, island_l, island_r]);
+        assert_eq!(kept_islands.len(), 2);
+        assert!(is_covered(child_l, &kept_islands));
+        assert!(is_covered(island_l, &kept_islands));
+        assert!(is_covered(island_r, &kept_islands));
+
+        assert!(collapse_contained_rects(Vec::new()).is_empty());
     }
 }
