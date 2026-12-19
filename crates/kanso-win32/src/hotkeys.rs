@@ -306,25 +306,52 @@ mod win_imp {
     where
         F: Fn() + Send + Sync + 'static,
     {
-        let mut lc = LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner());
-        // Drop old Sender and join prior dispatch thread before installing the replacement.
-        *NOTCH_TX.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        if let Some(old) = lc.notch_dispatch_thread.take() {
-            let _ = old.join();
+        install_notch_toggle_handler_with(enabled, on_toggle, |rx, cb| {
+            std::thread::Builder::new()
+                .name("kanso-notch-hotkey-dispatch".to_owned())
+                .spawn(move || {
+                    while rx.recv().is_ok() {
+                        cb();
+                    }
+                })
+        });
+    }
+
+    pub(super) fn install_notch_toggle_handler_with<F, S>(
+        enabled: Arc<AtomicBool>,
+        on_toggle: F,
+        spawn_fn: S,
+    ) -> bool
+    where
+        F: Fn() + Send + Sync + 'static,
+        S: FnOnce(mpsc::Receiver<()>, F) -> std::io::Result<JoinHandle<()>>,
+    {
+        // Clear prior sender & enabled flag and move old JoinHandle out before dropping LIFECYCLE
+        // so joining never deadlocks if a callback re-enters any hotkeys lifecycle API.
+        let old = {
+            let mut lc = LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner());
+            *NOTCH_TX.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            *NOTCH_ENABLED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            NOTCH_KEY_HELD.store(false, Ordering::Release);
+            lc.notch_dispatch_thread.take()
+        };
+        if let Some(old_handle) = old {
+            let _ = old_handle.join();
         }
-        *NOTCH_ENABLED.lock().unwrap_or_else(|e| e.into_inner()) = Some(enabled);
 
         let (tx, rx) = mpsc::channel::<()>();
-        if let Ok(handle) = std::thread::Builder::new()
-            .name("kanso-notch-hotkey-dispatch".to_owned())
-            .spawn(move || {
-                while rx.recv().is_ok() {
-                    on_toggle();
-                }
-            })
-        {
-            *NOTCH_TX.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
-            lc.notch_dispatch_thread = Some(handle);
+        match spawn_fn(rx, on_toggle) {
+            Ok(handle) => {
+                let mut lc = LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner());
+                *NOTCH_TX.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
+                *NOTCH_ENABLED.lock().unwrap_or_else(|e| e.into_inner()) = Some(enabled);
+                lc.notch_dispatch_thread = Some(handle);
+                true
+            }
+            Err(_) => {
+                // Keep `NOTCH_ENABLED == None` so Win+A is never hijacked when spawn fails.
+                false
+            }
         }
     }
 
@@ -335,12 +362,26 @@ mod win_imp {
     where
         F: Fn(WinNumberHotkey) + Send + Sync + 'static,
     {
-        let mut lc = LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner());
+        try_start_win_number_hook_inner(enabled, on_trigger, Duration::from_secs(2), None)
+    }
 
-        // Replace any previous Win-number dispatch worker cleanly before publishing the new Sender.
-        *HOTKEY_TX.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        if let Some(old_dispatch) = lc.win_dispatch_thread.take() {
-            let _ = old_dispatch.join();
+    pub(super) fn try_start_win_number_hook_inner<F>(
+        enabled: Arc<AtomicBool>,
+        on_trigger: F,
+        startup_timeout: Duration,
+        pre_install_delay: Option<Duration>,
+    ) -> Result<(), HotkeyError>
+    where
+        F: Fn(WinNumberHotkey) + Send + Sync + 'static,
+    {
+        // Detach any prior dispatch thread while holding LIFECYCLE, then join outside the lock.
+        let old_dispatch = {
+            let mut lc = LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner());
+            *HOTKEY_TX.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            lc.win_dispatch_thread.take()
+        };
+        if let Some(old) = old_dispatch {
+            let _ = old.join();
         }
 
         let (tx, rx) = mpsc::channel::<WinNumberHotkey>();
@@ -353,24 +394,33 @@ mod win_imp {
             })
             .map_err(|e| HotkeyError::ThreadSpawnFailed(e.to_string()))?;
 
-        *HOOK_ENABLED.lock().unwrap_or_else(|e| e.into_inner()) = Some(enabled);
-        *HOTKEY_TX.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
-        lc.win_dispatch_thread = Some(dispatch_handle);
-
-        // If the OS hook thread is already active, we replaced the handler cleanly without
-        // spawning a duplicate hook thread.
-        if lc.hook_thread.is_some() && HOOK_THREAD_ID.load(Ordering::Acquire) != 0 {
-            return Ok(());
-        }
-        // Clean up any finished stale hook thread handle before spawning a new one.
-        if let Some(stale) = lc.hook_thread.take() {
+        // Check if an active hook thread already exists; otherwise detach any stale finished handle.
+        let stale_hook = {
+            let mut lc = LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner());
+            *HOOK_ENABLED.lock().unwrap_or_else(|e| e.into_inner()) = Some(enabled);
+            *HOTKEY_TX.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
+            lc.win_dispatch_thread = Some(dispatch_handle);
+            if lc.hook_thread.is_some() && HOOK_THREAD_ID.load(Ordering::Acquire) != 0 {
+                return Ok(());
+            }
+            lc.hook_thread.take()
+        };
+        if let Some(stale) = stale_hook {
             let _ = stale.join();
         }
 
+        let cancel_startup = Arc::new(AtomicBool::new(false));
+        let cancel_bg = cancel_startup.clone();
         let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<u32, u32>>(1);
-        let hook_handle = std::thread::Builder::new()
+        let hook_handle = match std::thread::Builder::new()
             .name("kanso-win-hotkey-hook".to_owned())
             .spawn(move || {
+                if let Some(delay) = pre_install_delay {
+                    std::thread::sleep(delay);
+                }
+                if cancel_bg.load(Ordering::Acquire) {
+                    return;
+                }
                 // SAFETY: `GetCurrentThreadId` returns this thread's OS ID.
                 let tid = unsafe { GetCurrentThreadId() };
                 // Force creation of this thread's Win32 message queue BEFORE reporting readiness
@@ -394,6 +444,16 @@ mod win_imp {
                 }
 
                 HOOK_THREAD_ID.store(tid, Ordering::Release);
+                // Re-check cooperative cancellation AFTER publishing `HOOK_THREAD_ID` so a timed-out
+                // starter can never deadlock waiting for a thread that entered `GetMessageW`.
+                if cancel_bg.load(Ordering::Acquire) {
+                    HOOK_THREAD_ID.store(0, Ordering::Release);
+                    // SAFETY: `hook` is a valid `HHOOK` returned by `SetWindowsHookExW`.
+                    unsafe {
+                        UnhookWindowsHookEx(hook);
+                    }
+                    return;
+                }
                 let _ = ready_tx.send(Ok(tid));
 
                 loop {
@@ -409,27 +469,38 @@ mod win_imp {
                     UnhookWindowsHookEx(hook);
                 }
                 HOOK_THREAD_ID.store(0, Ordering::Release);
-            })
-            .map_err(|e| {
-                // Roll back newly installed dispatch worker on hook-thread spawn failure.
-                *HOTKEY_TX.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                *HOOK_ENABLED.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                if let Some(d) = lc.win_dispatch_thread.take() {
+            }) {
+            Ok(h) => h,
+            Err(e) => {
+                let rollback_dispatch = {
+                    let mut lc = LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner());
+                    *HOTKEY_TX.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    *HOOK_ENABLED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    lc.win_dispatch_thread.take()
+                };
+                if let Some(d) = rollback_dispatch {
                     let _ = d.join();
                 }
-                HotkeyError::ThreadSpawnFailed(e.to_string())
-            })?;
+                return Err(HotkeyError::ThreadSpawnFailed(e.to_string()));
+            }
+        };
 
-        match ready_rx.recv_timeout(Duration::from_secs(2)) {
+        // Wait for hook readiness WITHOUT holding `LIFECYCLE`.
+        match ready_rx.recv_timeout(startup_timeout) {
             Ok(Ok(_tid)) => {
+                let mut lc = LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner());
                 lc.hook_thread = Some(hook_handle);
                 Ok(())
             }
             Ok(Err(os_err)) => {
                 let _ = hook_handle.join();
-                *HOTKEY_TX.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                *HOOK_ENABLED.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                if let Some(d) = lc.win_dispatch_thread.take() {
+                let rollback_dispatch = {
+                    let mut lc = LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner());
+                    *HOTKEY_TX.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    *HOOK_ENABLED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    lc.win_dispatch_thread.take()
+                };
+                if let Some(d) = rollback_dispatch {
                     let _ = d.join();
                 }
                 Err(HotkeyError::HookInstallFailed {
@@ -437,10 +508,30 @@ mod win_imp {
                 })
             }
             Err(_) => {
+                // Signal cooperative cancellation and post `WM_QUIT` if the hook thread already
+                // published `HOOK_THREAD_ID` before observing `cancel_startup`.
+                cancel_startup.store(true, Ordering::Release);
+                let mut tid = HOOK_THREAD_ID.swap(0, Ordering::AcqRel);
+                if tid == 0
+                    && let Ok(Ok(late_tid)) = ready_rx.try_recv()
+                {
+                    tid = late_tid;
+                }
+                if tid != 0 {
+                    // SAFETY: Posting `WM_QUIT` to our own hook thread whose message queue was
+                    // initialized prior to storing `HOOK_THREAD_ID`.
+                    unsafe {
+                        let _ = PostThreadMessageW(tid, WM_QUIT, 0, 0);
+                    }
+                }
                 let _ = hook_handle.join();
-                *HOTKEY_TX.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                *HOOK_ENABLED.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                if let Some(d) = lc.win_dispatch_thread.take() {
+                let rollback_dispatch = {
+                    let mut lc = LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner());
+                    *HOTKEY_TX.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    *HOOK_ENABLED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    lc.win_dispatch_thread.take()
+                };
+                if let Some(d) = rollback_dispatch {
                     let _ = d.join();
                 }
                 Err(HotkeyError::StartupInterrupted)
@@ -449,30 +540,42 @@ mod win_imp {
     }
 
     pub fn stop_win_number_hook() {
-        let mut lc = LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner());
-        *HOOK_ENABLED.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        *HOTKEY_TX.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        *NOTCH_TX.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        *NOTCH_ENABLED.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        NOTCH_KEY_HELD.store(false, Ordering::Release);
+        let (hook_handle, dispatch_handle, notch_handle) = {
+            let mut lc = LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner());
+            *HOOK_ENABLED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            *HOTKEY_TX.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            *NOTCH_TX.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            *NOTCH_ENABLED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            NOTCH_KEY_HELD.store(false, Ordering::Release);
 
-        let tid = HOOK_THREAD_ID.swap(0, Ordering::AcqRel);
-        if tid != 0 {
-            // SAFETY: Posting `WM_QUIT` to our own hook thread ID whose message queue was created
-            // prior to startup confirmation.
-            unsafe {
-                let _ = PostThreadMessageW(tid, WM_QUIT, 0, 0);
+            let tid = HOOK_THREAD_ID.swap(0, Ordering::AcqRel);
+            if tid != 0 {
+                // SAFETY: Posting `WM_QUIT` to our own hook thread ID whose message queue was created
+                // prior to startup confirmation.
+                unsafe {
+                    let _ = PostThreadMessageW(tid, WM_QUIT, 0, 0);
+                }
             }
+            (
+                lc.hook_thread.take(),
+                lc.win_dispatch_thread.take(),
+                lc.notch_dispatch_thread.take(),
+            )
+        };
+        if let Some(h) = hook_handle {
+            let _ = h.join();
         }
-        if let Some(hook_handle) = lc.hook_thread.take() {
-            let _ = hook_handle.join();
+        if let Some(h) = dispatch_handle {
+            let _ = h.join();
         }
-        if let Some(dispatch_handle) = lc.win_dispatch_thread.take() {
-            let _ = dispatch_handle.join();
+        if let Some(h) = notch_handle {
+            let _ = h.join();
         }
-        if let Some(notch_handle) = lc.notch_dispatch_thread.take() {
-            let _ = notch_handle.join();
-        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_notch_enabled_for_test() -> bool {
+        is_notch_enabled()
     }
 
     #[cfg(test)]
@@ -510,13 +613,14 @@ mod tests {
     }
 
     #[cfg(target_os = "windows")]
+    static HOTKEY_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[cfg(target_os = "windows")]
     #[test]
     fn hook_lifecycle_supports_repeated_start_replacement_disconnect_and_clean_stop() {
-        use std::sync::Mutex;
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::time::Duration;
 
-        static HOTKEY_TEST_LOCK: Mutex<()> = Mutex::new(());
         let _guard = HOTKEY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
         // Idempotent stop before any start.
@@ -603,6 +707,51 @@ mod tests {
         // Repeated stop after shutdown remains strictly idempotent.
         stop_win_number_hook();
         assert!(!is_hook_active());
+        assert!(!win_imp::has_live_threads());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn issue67_startup_timeout_cancels_cleanly_and_failed_notch_spawn_does_not_enable_hijack() {
+        use std::time::Duration;
+
+        let _guard = HOTKEY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        stop_win_number_hook();
+
+        // 1. Hook startup timeout must cooperatively cancel and roll back without deadlocking LIFECYCLE.
+        let enabled = Arc::new(AtomicBool::new(true));
+        let res = win_imp::try_start_win_number_hook_inner(
+            enabled.clone(),
+            |_| {},
+            Duration::from_millis(5),
+            Some(Duration::from_millis(40)),
+        );
+        assert_eq!(res, Err(HotkeyError::StartupInterrupted));
+        assert!(!is_hook_active());
+        assert!(!win_imp::has_live_threads());
+
+        // Subsequent normal start & stop must succeed immediately (LIFECYCLE not deadlocked).
+        try_start_win_number_hook(enabled.clone(), |_| {}).expect("normal start after timeout");
+        assert!(is_hook_active());
+        stop_win_number_hook();
+        assert!(!is_hook_active());
+
+        // 2. Failed notch dispatch thread spawn must NOT publish NOTCH_ENABLED (prevents Win+A hijack).
+        let notch_enabled = Arc::new(AtomicBool::new(true));
+        let ok = win_imp::install_notch_toggle_handler_with(
+            notch_enabled.clone(),
+            || {},
+            |_rx, _cb| Err(std::io::Error::other("simulated spawn failure")),
+        );
+        assert!(!ok);
+        assert!(!win_imp::is_notch_enabled_for_test());
+        assert!(!win_imp::has_live_threads());
+
+        // Successful notch dispatch spawn publishes NOTCH_ENABLED cleanly and tears down on stop.
+        set_notch_toggle_handler(notch_enabled, || {});
+        assert!(win_imp::is_notch_enabled_for_test());
+        stop_win_number_hook();
+        assert!(!win_imp::is_notch_enabled_for_test());
         assert!(!win_imp::has_live_threads());
     }
 }
